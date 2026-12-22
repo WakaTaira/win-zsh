@@ -1,0 +1,631 @@
+0008-absolute-paths
+
+先頭が '/' かどうかの判定を IS_ABSPATH へ置き換え、ドライブ名を根として扱う。
+
+  Src/Modules/files.c  +1 -1
+  Src/Zle/compctl.c  +1 -1
+  Src/builtin.c  +31 -11
+  Src/exec.c  +16 -12
+  Src/glob.c  +8 -0
+  Src/hashtable.c  +1 -1
+  Src/hist.c  +34 -13
+  Src/subst.c  +2 -2
+  Src/utils.c  +45 -18
+
+diff --git a/Src/Modules/files.c b/Src/Modules/files.c
+index a3fec1daa..be3c00485 100644
+--- a/Src/Modules/files.c
++++ b/Src/Modules/files.c
+@@ -395,7 +395,7 @@ recursivecmd(char *nam, int opt_noerr, int opt_recurse, int opt_safe,
+     init_dirsav(&ds);
+     if (opt_recurse || opt_safe) {
+ 	if ((ds.dirfd = open(".", O_RDONLY|O_NOCTTY)) < 0 &&
+-	    zgetdir(&ds) && *ds.dirname != '/')
++	    zgetdir(&ds) && !IS_ABSPATH(ds.dirname))
+ 	    ds.dirfd = open("..", O_RDONLY|O_NOCTTY);
+     }
+     for(; !errflag && !(err & 2) && *args; args++) {
+diff --git a/Src/Zle/compctl.c b/Src/Zle/compctl.c
+index 08355d1b9..72962737f 100644
+--- a/Src/Zle/compctl.c
++++ b/Src/Zle/compctl.c
+@@ -1991,7 +1991,7 @@ addmatch(char *s, char *t)
+     } else if (addwhat == CC_QUOTEFLAG || addwhat == -2  ||
+ 	      (addwhat == -3 && !(hn->flags & DISABLED)) ||
+ 	      (addwhat == -4 && (PM_TYPE(pm->node.flags) == PM_SCALAR) &&
+-	       !pm->level && (tt = pm->gsu.s->getfn(pm)) && *tt == '/') ||
++	       !pm->level && (tt = pm->gsu.s->getfn(pm)) && IS_ABSPATH(tt)) ||
+ 	      (addwhat == -9 && !(hn->flags & PM_UNSET) && !pm->level) ||
+ 	      (addwhat > 0 &&
+ 	       ((!(hn->flags & PM_UNSET) &&
+diff --git a/Src/builtin.c b/Src/builtin.c
+index 8329f59e3..8385f315e 100644
+--- a/Src/builtin.c
++++ b/Src/builtin.c
+@@ -996,6 +996,9 @@ cd_do_chdir(char *cnam, char *dest, int hard)
+     cygwin_conv_to_posix_path(dest, buf);
+ #endif
+     dest = buf;
++#endif
++#ifdef _WIN32
++    dest = wzsh_normalize_cd_path(dest);
+ #endif
+     nocdpath = dest[0] == '.' &&
+ 	(dest[1] == '/' || !dest[1] || (dest[1] == '.' &&
+@@ -1004,7 +1007,7 @@ cd_do_chdir(char *cnam, char *dest, int hard)
+     /*
+      * If we have an absolute path, use it as-is only
+      */
+-    if (*dest == '/') {
++    if (IS_ABSPATH(dest)) {
+ 	if ((ret = cd_try_chdir(NULL, dest, hard)))
+ 	    return ret;
+ 	zwarnnam(cnam, "%e: %s", errno, dest);
+@@ -1124,8 +1127,8 @@ cd_try_chdir(char *pfix, char *dest, int hard)
+ 
+     /* handle directory prefix */
+     if (pfix && *pfix) {
+-	if (*pfix == '/') {
+-#ifdef __CYGWIN__
++	if (IS_ABSPATH(pfix)) {
++#if defined(__CYGWIN__) || defined(_WIN32)
+ /* NB: Don't turn "/"+"bin" into "//"+"bin" by mistake!  "//bin" may *
+  * not be what user really wants (probably wants "/bin"), but        *
+  * "//bin" could be valid too (see fixdir())!  This is primarily for *
+@@ -1149,7 +1152,7 @@ cd_try_chdir(char *pfix, char *dest, int hard)
+ 	    buf[dlen + 1 + pfl] = '/';
+ 	    strcpy(buf + dlen + pfl + 2, dest);
+ 	}
+-    } else if (*dest == '/')
++    } else if (IS_ABSPATH(dest))
+ 	buf = ztrdup(dest);
+     else {
+ 	dlen = strlen(pwd);
+@@ -1174,7 +1177,7 @@ cd_try_chdir(char *pfix, char *dest, int hard)
+      * or a parent directory is renamed in the interim.
+      */
+     if (lchdir(buf, NULL, hard) &&
+-	(pfix || *dest == '/' || lchdir(unmeta(dest), NULL, hard))) {
++	(pfix || IS_ABSPATH(dest) || lchdir(unmeta(dest), NULL, hard))) {
+ 	free(buf);
+ 	return NULL;
+     }
+@@ -1297,7 +1300,7 @@ printdirstack(void)
+ int
+ fixdir(char *src)
+ {
+-    char *dest = src, *d0 = dest;
++    char *dest = src, *d0 = dest, *top = dest;
+ #ifdef __CYGWIN__
+     char *s0 = src;
+ #endif
+@@ -1319,6 +1322,23 @@ fixdir(char *src)
+     int chasedots = (src[0] == '.' && pwd[0] == '.' && pwd[1] == '\0' &&
+ 		     (src[1] == '/' || (src[1] == '.' && src[2] == '/'))) * 2;
+ 
++#ifdef _WIN32
++    if (IS_WIN_DRIVE(src)) {
++	*dest++ = *src++;
++	*dest++ = *src++;
++	d0 = dest;
++    } else if (src[0] == '/' && src[1] == '/' && src[2] && src[2] != '/') {
++	/* //server/share is the root of a network path */
++	int seps = 0;
++	*dest++ = *src++;
++	*dest++ = *src++;
++	while (*src && (*src != '/' || !seps++))
++	    if ((*dest++ = *src++) == Meta)
++		dest[-1] = *src++ ^ 32;
++	d0 = dest;
++    }
++#endif
++
+ /*** if have RFS superroot directory ***/
+ #ifdef HAVE_SUPERROOT
+     /* allow /.. segments to remain */
+@@ -1364,7 +1384,7 @@ fixdir(char *src)
+ 		     */
+ 		    struct stat st;
+ 		    *dest = '\0';
+-		    if (stat(d0, &st) < 0 || !S_ISDIR(st.st_mode)) {
++		    if (stat(top, &st) < 0 || !S_ISDIR(st.st_mode)) {
+ 			char *ptrd, *ptrs;
+ 			if (dest == src)
+ 			    *dest = '.';
+@@ -3091,7 +3111,7 @@ check_autoload(Shfunc shf, char *name, Options ops, int func)
+ 	}
+ 	if (getfpfunc(shf->node.nam, NULL, &dir_path, NULL, 1)) {
+ 	    dircache_set(&shf->filename, NULL);
+-	    if (*dir_path != '/') {
++	    if (!IS_ABSPATH(dir_path)) {
+ 		dir_path = zhtricat(metafy(zgetcwd(), -1, META_HEAPDUP),
+ 				    "/", dir_path);
+ 		dir_path = xsymlink(dir_path, 1);
+@@ -3150,7 +3170,7 @@ static void
+ add_autoload_function(Shfunc shf, char *funcname)
+ {
+     char *nam;
+-    if (*funcname == '/' && funcname[1] &&
++    if (IS_ABSPATH(funcname) && funcname[1] &&
+ 	(nam = strrchr(funcname, '/')) && nam[1] &&
+ 	(shf->node.flags & PM_UNDEFINED)) {
+ 	char *dir;
+@@ -3607,7 +3627,7 @@ bin_functions(char *name, char **argv, Options ops, int func)
+ 		removetrapnode(sigidx);
+ 	    }
+ 
+-	    if (**argv == '/') {
++	    if (IS_ABSPATH(*argv)) {
+ 		char *base = strrchr(*argv, '/') + 1;
+ 		if (*base &&
+ 		    (shf = (Shfunc) shfunctab->getnode(shfunctab, base))) {
+@@ -3994,7 +4014,7 @@ bin_whence(char *nam, char **argv, Options ops, int func)
+ 
+ 	/* Option -a is to search the entire path, *
+ 	 * rather than just looking for one match. */
+-	if (all && **argv != '/') {
++	if (all && !IS_ABSPATH(*argv)) {
+ 	    char **pp, *buf;
+ 
+ 	    pushheap();
+diff --git a/Src/exec.c b/Src/exec.c
+index 5b4370441..e4726cde3 100644
+--- a/Src/exec.c
++++ b/Src/exec.c
+@@ -474,7 +474,7 @@ zexecve(char *pth, char **argv, char **newenvp)
+ 	    unmetafy(*eep, NULL);
+     buf[0] = '_';
+     buf[1] = '=';
+-    if (*pth == '/')
++    if (IS_ABSPATH(pth))
+ 	strcpy(buf + 2, pth);
+     else
+ 	sprintf(buf + 2, "%s/%s", unmeta(pwd), pth);
+@@ -844,7 +844,7 @@ execute(LinkList args, int flags, int defpath)
+ 			ee = zexecve(arg0, argv, newenvp);
+ 			if (isgooderr(ee, *pp))
+ 			    eno = ee;
+-		    } else if (**pp != '/') {
++		    } else if (!IS_ABSPATH(*pp)) {
+ 			z = buf;
+ 			struncpy(&z, *pp, sizeof(buf) - 1);
+ 			*z++ = '/';
+@@ -950,7 +950,7 @@ findcmd(char *arg0, int docopy, int default_path)
+ 	    }
+ 	} else {
+ 	    for (pp = path; pp < cn->u.name; pp++) {
+-		if (**pp != '/') {
++		if (!IS_ABSPATH(*pp)) {
+ 		    z = buf;
+ 		    if (**pp) {
+ 			struncpy(&z, *pp, sizeof(buf) - 1);
+@@ -1030,12 +1034,16 @@ isreallycom(Cmdnam cn)
+ int
+ isrelative(char *s)
+ {
+-    if (*s != '/')
++#ifdef _WIN32
++    if (IS_WIN_DRIVE(s))
++	s += 2;
++#endif
++    if (!IS_DIRSEP(*s))
+ 	return 1;
+     for (; *s; s++)
+-	if (*s == '.' && s[-1] == '/' &&
+-	    (s[1] == '/' || s[1] == '\0' ||
+-	     (s[1] == '.' && (s[2] == '/' || s[2] == '\0'))))
++	if (*s == '.' && IS_DIRSEP(s[-1]) &&
++	    (IS_DIRSEP(s[1]) || s[1] == '\0' ||
++	     (s[1] == '.' && (IS_DIRSEP(s[2]) || s[2] == '\0'))))
+ 	    return 1;
+     return 0;
+ }
+@@ -1048,10 +1056,10 @@ hashcmd(char *arg0, char **pp)
+     char *s, buf[MAXCMDLEN];
+     char **pq;
+ 
+-    if ((*arg0 == '/') || !strncmp(arg0, "./", 2) || !strncmp(arg0, "../", 3))
++    if (IS_ABSPATH(arg0) || !strncmp(arg0, "./", 2) || !strncmp(arg0, "../", 3))
+         return NULL;
+     for (; *pp; pp++)
+-	if (**pp == '/') {
++	if (IS_ABSPATH(*pp)) {
+ 	    s = buf;
+ 	    struncpy(&s, *pp, sizeof(buf) - 1);
+ 	    *s++ = '/';
+@@ -5696,7 +5722,7 @@ loadautofn(Shfunc shf, int fksh, int autol, int current_fpath)
+     pushheap();
+ 
+     noaliases = (shf->node.flags & PM_UNALIASED);
+-    if (shf->filename && shf->filename[0] == '/' &&
++    if (shf->filename && IS_ABSPATH(shf->filename) &&
+ 	(shf->node.flags & PM_LOADDIR))
+     {
+ 	char *spec_path[2];
+@@ -6388,7 +6425,7 @@ cancd(char *s)
+     (s[1] == '/' || !s[1] || (s[1] == '.' && (s[2] == '/' || !s[1])));
+     char *t;
+ 
+-    if (*s != '/') {
++    if (!IS_ABSPATH(s)) {
+ 	char sbuf[MAXCMDLEN], **cp;
+ 
+ 	if (cancd2(s))
+@@ -6435,7 +6472,7 @@ cancd2(char *s)
+      * the physical path.  If either is set, we test the physical path.
+      */
+     if (!isset(CHASEDOTS) && !isset(CHASELINKS)) {
+-	if (*s != '/')
++	if (!IS_ABSPATH(s))
+ 	    us = tricat(pwd[1] ? pwd : "", "/", s);
+ 	else
+ 	    us = ztrdup(s);
+diff --git a/Src/glob.c b/Src/glob.c
+index 89dc6859b..3219899e2 100644
+--- a/Src/glob.c
++++ b/Src/glob.c
+@@ -814,6 +814,14 @@ parsepat(char *str)
+ 	str++;
+ 	pathbuf[0] = '/';
+ 	pathbuf[pathpos = 1] = '\0';
++#ifdef _WIN32
++    } else if (IS_WIN_DRIVE(str)) {
++	pathbuf[0] = str[0];
++	pathbuf[1] = ':';
++	pathbuf[2] = '/';
++	pathbuf[pathpos = 3] = '\0';
++	str += 3;
++#endif
+     } else			/* pattern is relative to pwd */
+ 	pathbuf[pathpos = 0] = '\0';
+ 
+diff --git a/Src/hashtable.c b/Src/hashtable.c
+index 75b06c4ad..a74c3001e 100644
+--- a/Src/hashtable.c
++++ b/Src/hashtable.c
+@@ -1579,7 +1590,7 @@ dircache_set(char **name, char *value)
+ 	 * As the function path has been resolved to a particular
+ 	 * location, we'll store it as an absolute path.
+ 	 */
+-	if (*value != '/') {
++	if (!IS_ABSPATH(value)) {
+ 	    value = zhtricat(metafy(zgetcwd(), -1, META_HEAPDUP),
+ 			     "/", value);
+ 	    value = xsymlink(value, 1);
+diff --git a/Src/hist.c b/Src/hist.c
+index 4be7ed75b..39cca9a8a 100644
+--- a/Src/hist.c
++++ b/Src/hist.c
+@@ -928,7 +928,7 @@ histsubchar(int c)
+ 		sline = casemodify(sline, CASMOD_UPPER);
+ 		break;
+ 	    case 'P':
+-		if (*sline != '/') {
++		if (!IS_ABSPATH(sline)) {
+ 		    char *here = zgetcwd();
+ 		    if (here[strlen(here)-1] != '/')
+ 			sline = zhtricat(metafy(here, -1, META_HEAPDUP), "/", sline);
+@@ -1865,12 +1865,12 @@ hcomsearch(char *str)
+ int
+ chabspath(char **junkptr)
+ {
+-    char *current, *dest;
++    char *current, *dest, *root;
+ 
+     if (!**junkptr)
+ 	return 1;
+ 
+-    if (**junkptr != '/') {
++    if (!IS_ABSPATH(*junkptr)) {
+ 	char *here = zgetcwd();
+ 	if (here[strlen(here)-1] != '/')
+ 	    *junkptr = zhtricat(metafy(here, -1, META_HEAPDUP), "/", *junkptr);
+@@ -1878,8 +1878,9 @@ chabspath(char **junkptr)
+ 	    *junkptr = dyncat(here, *junkptr);
+     }
+ 
+-    current = *junkptr;
+-    dest = *junkptr;
++    root = *junkptr + (IS_WIN_DRIVE(*junkptr) ? 2 : 0);
++    current = root;
++    dest = root;
+ 
+ #ifdef HAVE_SUPERROOT
+     while (*current == '/' && current[1] == '.' && current[2] == '.' &&
+@@ -1894,39 +1895,39 @@ chabspath(char **junkptr)
+     for (;;) {
+ 	if (*current == '/') {
+ #ifdef __CYGWIN__
+-	    if (current == *junkptr && current[1] == '/')
++	    if (current == root && current[1] == '/')
+ 		*dest++ = *current++;
+ #endif
+ 	    *dest++ = *current++;
+ 	    while (*current == '/')
+ 		current++;
+ 	} else if (!*current) {
+-	    while (dest > *junkptr + 1 && dest[-1] == '/')
++	    while (dest > root + 1 && dest[-1] == '/')
+ 		dest--;
+ 	    *dest = '\0';
+ 	    break;
+ 	} else if (current[0] == '.' && current[1] == '.' &&
+ 		   (!current[2] || current[2] == '/')) {
+-		if (current == *junkptr || dest == *junkptr) {
++		if (current == root || dest == root) {
+ 		    *dest++ = '.';
+ 		    *dest++ = '.';
+ 		    current += 2;
+-		} else if (dest > *junkptr + 2 &&
++		} else if (dest > root + 2 &&
+ 			   !strncmp(dest - 3, "../", 3)) {
+ 		    *dest++ = '.';
+ 		    *dest++ = '.';
+ 		    current += 2;
+-		} else if (dest > *junkptr + 1) {
++		} else if (dest > root + 1) {
+ 		    *dest = '\0';
+ 		    for (dest--;
+-			 dest > *junkptr + 1 && dest[-1] != '/';
++			 dest > root + 1 && dest[-1] != '/';
+ 			 dest--);
+ 		    if (dest[-1] != '/')
+ 			dest--;
+ 		    current += 2;
+ 		    if (*current == '/')
+ 			current++;
+-		} else if (dest == *junkptr + 1) {
++		} else if (dest == root + 1) {
+ 		    /* This might break with Cygwin's leading double slashes? */
+ 		    current += 2;
+ 		} else {
+@@ -1984,7 +1985,7 @@ chrealpath(char **junkptr, char mode, int use_heap)
+      * Notice that this means you cannot pass relative paths into this
+      * function!
+      */
+-    if (**junkptr != '/')
++    if (!IS_ABSPATH(*junkptr))
+ 	return 0;
+ 
+     untokenize(*junkptr);
+@@ -2045,6 +2046,26 @@ remtpath(char **junkptr, int count)
+ {
+     char *str = strend(*junkptr);
+ 
++    if (IS_WIN_DRIVE(*junkptr)) {
++	/* "C:/" is a root of its own: work on what follows "C:" */
++	char *tail = dupstring(*junkptr + 2);
++	int ret;
++
++	/*
++	 * The parent of a drive root is "/", so that the common loop
++	 * "while [[ $dir != / ]]; do dir=${dir:h}; done" terminates.
++	 */
++	if (!count && !tail[strspn(tail, "/\\")]) {
++	    *junkptr = dupstring("/");
++	    return 0;
++	}
++	ret = remtpath(&tail, count);
++
++	(*junkptr)[2] = '\0';
++	*junkptr = dyncat(*junkptr, tail);
++	return ret;
++    }
++
+     /* ignore trailing slashes */
+     while (str >= *junkptr && IS_DIRSEP(*str))
+ 	--str;
+diff --git a/Src/subst.c b/Src/subst.c
+index f45192622..461b31dde 100644
+--- a/Src/subst.c
++++ b/Src/subst.c
+@@ -4531,7 +4531,7 @@ modify(char **str, char **ptr, int inbrace)
+ 			}
+ 			break;
+ 		    case 'P':
+-			if (*copy != '/') {
++			if (!IS_ABSPATH(copy)) {
+ 			    char *here = zgetcwd();
+ 			    if (here[strlen(here)-1] != '/')
+ 				copy = zhtricat(metafy(here, -1, META_HEAPDUP), "/", copy);
+@@ -4618,7 +4618,7 @@ modify(char **str, char **ptr, int inbrace)
+ 		    }
+ 		    break;
+ 		case 'P':
+-		    if (**str != '/') {
++		    if (!IS_ABSPATH(*str)) {
+ 			char *here = zgetcwd();
+ 			if (here[strlen(here)-1] != '/')
+ 			    *str = zhtricat(metafy(here, -1, META_HEAPDUP), "/", *str);
+diff --git a/Src/utils.c b/Src/utils.c
+index 44ad6b9f9..38be1871a 100644
+--- a/Src/utils.c
++++ b/Src/utils.c
+@@ -792,7 +792,7 @@ findpwd(char *s)
+ {
+     char *t;
+ 
+-    if (*s == '/')
++    if (IS_ABSPATH(s))
+ 	return xsymlink(s, 0);
+     s = tricat((pwd[1]) ? pwd : "", "/", s);
+     t = xsymlink(s, 0);
+@@ -810,7 +810,7 @@ ispwd(char *s)
+     struct stat sbuf, tbuf;
+ 
+     /* POSIX: environment PWD must be absolute */
+-    if (*s != '/')
++    if (!IS_ABSPATH(s))
+ 	return 0;
+ 
+     if (stat((s = unmeta(s)), &sbuf) == 0 && stat(".", &tbuf) == 0)
+@@ -884,7 +884,7 @@ xsymlinks(char *s)
+ 
+ 	    if (!strcmp(xbuf, "/"))
+ 		continue;
+-	    if (!*xbuf)
++	    if (!strchr(xbuf, '/'))
+ 		continue;
+ 	    p = xbuf + xbuflen;
+ 	    while (*--p != '/')
+@@ -923,7 +923,7 @@ xsymlinks(char *s)
+ 		 * full path is in xbuf.
+ 		 */
+ 		zulong len = xbuflen;
+-		if (*xbuf3 == '/')
++		if (IS_ABSPATH(xbuf3))
+ 		    strcpy(xbuf, xbuf3);
+ 		else if ((len += strlen(xbuf3) + 1) < sizeof(xbuf)) {
+ 		    strcpy(xbuf + xbuflen, "/");
+@@ -969,7 +969,7 @@ xsymlinks(char *s)
+ mod_export char *
+ xsymlink(char *s, int heap)
+ {
+-    if (*s != '/')
++    if (!IS_ABSPATH(s))
+ 	return NULL;
+     *xbuf = '\0';
+     if (!chrealpath(&s, 'P', heap)) {
+@@ -979,15 +979,26 @@ xsymlink(char *s, int heap)
+     return s;
+ }
+ 
++/* Set xbuf to the root of the absolute path s; return the rest of s */
++
++static char *
++xbuf_root(char *s)
++{
++    int len = IS_WIN_DRIVE(s) ? 2 : 0;
++
++    memcpy(xbuf, s, len);
++    xbuf[len] = '\0';
++    return s + len + 1;
++}
++
+ /**/
+ void
+ print_if_link(char *s, int all)
+ {
+-    if (*s == '/') {
++    if (IS_ABSPATH(s)) {
+ 	if (all) {
+-	    char *start = s + 1;
++	    char *start = xbuf_root(s);
+ 	    char xbuflink[PATH_MAX+1];
+-	    *xbuf = '\0';
+ 	    for (;;) {
+ 		if (xsymlinks(start) > 0) {
+ 		    printf(" -> ");
+@@ -995,8 +1006,7 @@ print_if_link(char *s, int all)
+ 		    if (!*xbuf)
+ 			break;
+ 		    strcpy(xbuflink, xbuf);
+-		    start = xbuflink + 1;
+-		    *xbuf = '\0';
++		    start = xbuf_root(xbuflink);
+ 		} else {
+ 		    break;
+ 		}
+@@ -1207,7 +1217,7 @@ adduserdir(char *s, char *t, int flags, int always)
+ 	    !nameddirtab->getnode2(nameddirtab, s))
+ 	return;
+ 
+-    if (!t || *t != '/' || strlen(t) >= PATH_MAX) {
++    if (!t || !IS_ABSPATH(t) || strlen(t) >= PATH_MAX) {
+ 	/* We can't use this value as a directory, so simply remove *
+ 	 * the corresponding entry in the hash table, if any.       */
+ 	HashNode hn = nameddirtab->removenode(nameddirtab, s);
+@@ -1258,7 +1268,7 @@ getnameddir(char *name)
+      * return the new value.                                           */
+     if ((pm = (Param) paramtab->getnode(paramtab, name)) &&
+ 	    (PM_TYPE(pm->node.flags) == PM_SCALAR) &&
+-	    (str = getsparam(name)) && *str == '/') {
++	    (str = getsparam(name)) && IS_ABSPATH(str)) {
+ 	pm->node.flags |= PM_NAMEDDIR;
+ 	adduserdir(name, str, 0, 1);
+ 	return str;
+@@ -2841,7 +2865,7 @@ checkrmall(char *s)
+     int count = 0;
+     if (!shout)
+ 	return 1;
+-    if (*s != '/') {
++    if (!IS_ABSPATH(s)) {
+ 	if (pwd[1])
+ 	    s = zhtricat(pwd, "/", s);
+ 	else
+@@ -3624,7 +3648,11 @@ colonsplit(char *s, int uniq)
+     char *t, **ret, **ptr, **p;
+ 
+     for (t = s, ct = 0; *t; t++) /* count number of colons */
++#ifdef _WIN32
++	if (*t == ':' || *t == ';')
++#else
+ 	if (*t == ':')
++#endif
+ 	    ct++;
+     ptr = ret = (char **) zalloc(sizeof(char *) * (ct + 2));
+ 
+@@ -3632,7 +3660,11 @@ colonsplit(char *s, int uniq)
+     do {
+ 	s = t;
+         /* move t to point at next colon */
++#ifdef _WIN32
++	for (; *t && *t != ';' && (*t != ':' || wzsh_is_drive_colon(s, t)); t++);
++#else
+ 	for (; *t && *t != ':'; t++);
++#endif
+ 	if (uniq)
+ 	    for (p = ret; p < ptr; p++)
+ 		if ((int)strlen(*p) == t - s && ! strncmp(*p, s, t - s))
+@@ -4528,6 +4560,10 @@ spname(char *oldname)
+      * NULL is returned only if the first component cannot be corrected; *
+      * otherwise a copy of oldname with a corrected prefix is returned.  *
+      * Rationale for this, if there ever was any, has been forgotten.    */
++    if (IS_WIN_DRIVE(old)) {
++	*new++ = *old++;
++	*new++ = *old++;
++    }
+     for (;;) {
+ 	while (*old == '/') {
+             if (new >= newname + sizeof(newname) - 1)
+@@ -7376,10 +7412,10 @@ lchdir(char const *path, struct dirsav *d, int hard)
+ 	d = &ds;
+     }
+ #ifdef HAVE_LSTAT
+-    if ((*path == '/' || !hard) &&
++    if ((IS_ABSPATH(path) || !hard) &&
+ 	(d != &ds || hard)){
+ #else
+-    if (*path == '/') {
++    if (IS_ABSPATH(path)) {
+ #endif
+ 	level = -1;
+ #ifndef HAVE_FCHDIR
+@@ -7414,11 +7450,16 @@ lchdir(char const *path, struct dirsav *d, int hard)
+     if (d->dirfd < 0) {
+ 	close_dir = 1;
+         if ((d->dirfd = open(".", O_RDONLY | O_NOCTTY)) < 0 &&
+-	    zgetdir(d) && *d->dirname != '/')
++	    zgetdir(d) && !IS_ABSPATH(d->dirname))
+ 	    d->dirfd = open("..", O_RDONLY | O_NOCTTY);
+     }
+ #endif
+-    if (*path == '/')
++    if (IS_WIN_DRIVE(path)) {
++	char root[] = { path[0], ':', '/', '\0' };
++	if (chdir(root) < 0)
++	    zwarn("failed to chdir(%s): %e", root, errno);
++	path += 3;
++    } else if (*path == '/')
+ 	if (chdir("/") < 0)
+ 	    zwarn("failed to chdir(/): %e", errno);
+     for(;;) {
+@@ -7525,7 +7566,7 @@ restoredir(struct dirsav *d)
+     int err = 0;
+     struct stat sbuf;
+ 
+-    if (d->dirname && *d->dirname == '/')
++    if (d->dirname && IS_ABSPATH(d->dirname))
+ 	return chdir(d->dirname);
+ #ifdef HAVE_FCHDIR
+     if (d->dirfd >= 0) {

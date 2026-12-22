@@ -1,0 +1,976 @@
+/*
+ * shim_fd.c - 二層ファイルディスクリプタ管理 (CRT FD + wzsh_fd_meta)・パイプ・poll/select・mmap
+ */
+#include "winzsh_internal.h"
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+/* FD から基底の Win32 HANDLE を安全に取得する */
+HANDLE wzsh_fd_get_handle(int fd) {
+    if (fd < 0 || fd >= WZSH_MAX_FDS) return INVALID_HANDLE_VALUE;
+    if (g_fd_meta[fd].type == WZSH_FD_NONE) {
+        /* CRT が暗黙に開いた FD がある場合のフォールバック */
+        intptr_t osf = _get_osfhandle(fd);
+        if (osf == -1 || osf == -2) return INVALID_HANDLE_VALUE;
+        return (HANDLE)osf;
+    }
+    intptr_t osf = _get_osfhandle(fd);
+    if (osf == -1 || osf == -2) return INVALID_HANDLE_VALUE;
+    return (HANDLE)osf;
+}
+
+/* FD メタデータを登録し、fork 継承のため NT ハンドルの HANDLE_FLAG_INHERIT を有効化する */
+void wzsh_fd_register(int fd, wzsh_fd_type_t type, int cloexec, int fl_flags) {
+    if (fd < 0 || fd >= WZSH_MAX_FDS) return;
+    ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
+    g_fd_meta[fd].type = type;
+    g_fd_meta[fd].cloexec = cloexec ? 1 : 0;
+    g_fd_meta[fd].fl_flags = fl_flags;
+
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h && h != INVALID_HANDLE_VALUE) {
+        SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    }
+}
+
+/*
+ * コンソール系 FD の中身を複製へ差し替え、元のハンドルは開いたまま残す。
+ * OS は起動時のハンドル値を記憶し、FreeConsole で閉じる。CRT に所有させておくと、FD を閉じた後に
+ * 同じ値を再利用したパイプ等が、fork 先の FreeConsole で閉じられてしまう。
+ */
+static void reserve_original_console_handle(int fd) {
+    HANDLE orig = (HANDLE)_get_osfhandle(fd), copy = NULL;
+    HANDLE self = GetCurrentProcess();
+    if (!DuplicateHandle(self, orig, self, &copy, 0, TRUE, DUPLICATE_SAME_ACCESS)) return;
+    int tmp = _open_osfhandle((intptr_t)copy, _O_BINARY | (fd == 0 ? _O_RDONLY : 0));
+    if (tmp < 0) {
+        CloseHandle(copy);
+        return;
+    }
+    /* _dup2 が行う「旧ハンドルを閉じる」処理から元のハンドルを守る */
+    SetHandleInformation(orig, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    _dup2(tmp, fd);
+    SetHandleInformation(orig, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+    _close(tmp);
+    SetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE,
+                 (HANDLE)_get_osfhandle(fd));
+}
+
+/* 起動時点で開いている FD の種別を判別して登録する */
+static void register_inherited_fd(int fd) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    int access = fd == 0 ? O_RDONLY : fd <= 2 ? O_WRONLY : O_RDWR;
+    DWORD mode = 0, events = 0;
+    if (GetConsoleMode(h, &mode)) {
+        int input = fd == 0 || (fd > 2 && GetNumberOfConsoleInputEvents(h, &events));
+        if (fd <= 2) reserve_original_console_handle(fd);
+        wzsh_fd_register(fd, input ? WZSH_FD_CONSOLE_IN : WZSH_FD_CONSOLE_OUT, 0, access);
+    } else {
+        DWORD type = GetFileType(h);
+        wzsh_fd_register(fd, type == FILE_TYPE_PIPE ? WZSH_FD_PIPE : type == FILE_TYPE_CHAR ? WZSH_FD_DEVNULL : WZSH_FD_FILE,
+                         0, access);
+    }
+    _setmode(fd, _O_BINARY);
+}
+
+/* 標準入出力 (FD 0, 1, 2) を用意し、親から引き継いだ FD を登録する */
+void wzsh_fd_init_stdio(void) {
+    ZeroMemory(g_fd_meta, sizeof(g_fd_meta));
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    for (int fd = 0; fd <= 2; fd++) {
+        intptr_t osf = _get_osfhandle(fd);
+        if (osf == -1 || osf == -2 || (HANDLE)osf == NULL) {
+            /* ConPTY 配下で STARTF_USESTDHANDLES=NULL 起動された場合は CONIN$/CONOUT$ へ接続 */
+            const wchar_t *dev = (fd == 0) ? L"CONIN$" : L"CONOUT$";
+            HANDLE hCon = CreateFileW(dev, GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+            if (hCon != INVALID_HANDLE_VALUE) {
+                int tmp = _open_osfhandle((intptr_t)hCon, _O_BINARY | (fd == 0 ? _O_RDONLY : 0));
+                if (tmp >= 0) {
+                    if (tmp != fd) { _dup2(tmp, fd); _close(tmp); }
+                    if (fd == 0) SetStdHandle(STD_INPUT_HANDLE, wzsh_fd_get_handle(0));
+                    if (fd == 1) SetStdHandle(STD_OUTPUT_HANDLE, wzsh_fd_get_handle(1));
+                    if (fd == 2) SetStdHandle(STD_ERROR_HANDLE, wzsh_fd_get_handle(2));
+                    osf = _get_osfhandle(fd);
+                } else {
+                    CloseHandle(hCon);
+                }
+            }
+        }
+        if (osf == -1 || osf == -2 || (HANDLE)osf == NULL) continue;
+        register_inherited_fd(fd);
+    }
+    /* 親から番号付きで引き継いだ FD 3 以降 (CRT が起動時に復元済み) */
+    for (int fd = 3; fd < WZSH_MAX_FDS; fd++) {
+        if (_get_osfhandle(fd) != -1) register_inherited_fd(fd);
+    }
+}
+
+/* コンソールに接続された FD を 1 つでも保持しているか判定する */
+int wzsh_fd_has_console(void) {
+    for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
+        if (g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN || g_fd_meta[fd].type == WZSH_FD_CONSOLE_OUT) return 1;
+    }
+    return 0;
+}
+
+static const DWORD s_std_ids[3] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
+
+static int is_console_fd(int fd) {
+    return g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN || g_fd_meta[fd].type == WZSH_FD_CONSOLE_OUT;
+}
+
+/*
+ * コンソールを切り離す前に、コンソール系 FD のハンドルを閉じて標準ハンドル欄も空にする。
+ * FreeConsole は OS が記憶しているハンドルを閉じるため、CRT に値を残すと無効値になる。その値が
+ * 新しいハンドルへ再利用されると、張り替え時の「旧ハンドルを閉じる」処理が無関係なハンドルを閉じる。
+ * 種別は g_fd_meta に残し、wzsh_fd_rebind_console_after_fork() が開き直す対象とする。
+ */
+void wzsh_fd_release_console(void) {
+    for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
+        if (is_console_fd(fd)) _close(fd);
+    }
+    for (int fd = 0; fd <= 2; fd++) SetStdHandle(s_std_ids[fd], NULL);
+}
+
+/* 閉じてあるコンソール系 FD を、付け替え先のコンソールで開き直す */
+static int reopen_console_fd(int fd) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    int input = g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN;
+    HANDLE h = CreateFileW(input ? L"CONIN$" : L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int tmp = _open_osfhandle((intptr_t)h, _O_BINARY | (input ? _O_RDONLY : 0));
+    if (tmp < 0) {
+        CloseHandle(h);
+        return -1;
+    }
+    if (tmp == fd) return 0;
+    int rc = _dup2(tmp, fd);
+    _close(tmp);
+    if (rc == 0) SetHandleInformation((HANDLE)_get_osfhandle(fd), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    return rc;
+}
+
+/*
+ * fork 後の子で AttachConsole を終えた後に、コンソール系 FD を開き直して標準ハンドル欄を実際の FD に合わせる。
+ * AttachConsole が欄に置いたハンドルは閉じない。OS は値を記憶し続けて次の FreeConsole で閉じるため、
+ * 空けた番号がパイプ等に再利用されると、孫プロセスでそれが閉じられてしまう。
+ */
+void wzsh_fd_rebind_console_after_fork(void) {
+    for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
+        if (is_console_fd(fd) && reopen_console_fd(fd) != 0) ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
+    }
+    for (int fd = 0; fd <= 2; fd++) {
+        HANDLE h = wzsh_fd_get_handle(fd);
+        SetStdHandle(s_std_ids[fd], h == INVALID_HANDLE_VALUE ? NULL : h);
+    }
+}
+
+/* 複製元の FD の登録情報を複製先へ写す */
+static void copy_fd_meta(int from, int to, int cloexec) {
+    wzsh_fd_meta_t meta = g_fd_meta[from];
+    wzsh_fd_register(to, meta.type, cloexec, meta.fl_flags);
+    meta.cloexec = cloexec ? 1 : 0;
+    g_fd_meta[to] = meta;
+}
+
+/* FD の中身を別のハンドルへ差し替える。登録情報は変えない */
+static void replace_fd_handle(int fd, HANDLE h) {
+    int tmp = h && h != INVALID_HANDLE_VALUE ? _open_osfhandle((intptr_t)h, _O_BINARY) : -1;
+    if (tmp < 0) return;
+    _dup2(tmp, fd);
+    _close(tmp);
+    SetHandleInformation((HANDLE)_get_osfhandle(fd), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+}
+
+/*
+ * Unix の端末 FD は読み書き両用だが、Win32 では入力と出力のハンドルが別である。
+ * 端末 FD が標準入出力へ複製されるとき、CRT や外部プログラムが直接使えるよう向きを合わせる。
+ */
+static void retarget_tty_direction(int fd) {
+    wzsh_fd_type_t t = g_fd_meta[fd].type;
+    int want_write = fd != 0;
+    if (t == WZSH_FD_PTY_SLAVE) {
+        replace_fd_handle(fd, wzsh_pty_dup_slave_handle(fd, want_write));
+    } else if ((t == WZSH_FD_CONSOLE_IN && want_write) || (t == WZSH_FD_CONSOLE_OUT && !want_write)) {
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+        replace_fd_handle(fd, CreateFileW(want_write ? L"CONOUT$" : L"CONIN$", GENERIC_READ | GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL));
+        g_fd_meta[fd].type = want_write ? WZSH_FD_CONSOLE_OUT : WZSH_FD_CONSOLE_IN;
+    }
+}
+
+/* 指定番号以上の最小の空き FD スロットへ複製する (F_DUPFD 共通実装) */
+static int dup_to_min_fd(int oldfd, int min_fd, int cloexec) {
+    if (oldfd < 0 || oldfd >= WZSH_MAX_FDS || min_fd < 0 || min_fd >= WZSH_MAX_FDS) {
+        errno = EBADF;
+        return -1;
+    }
+    HANDLE hOrig = wzsh_fd_get_handle(oldfd);
+    if (hOrig == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+
+    int target = -1;
+    for (int fd = min_fd; fd < WZSH_MAX_FDS; fd++) {
+        if (g_fd_meta[fd].type == WZSH_FD_NONE && _get_osfhandle(fd) == -1) {
+            target = fd;
+            break;
+        }
+    }
+    if (target < 0) {
+        errno = EMFILE;
+        return -1;
+    }
+
+    if (_dup2(oldfd, target) < 0) {
+        return -1;
+    }
+    copy_fd_meta(oldfd, target, cloexec);
+    return target;
+}
+
+int wzsh_dup(int oldfd) {
+    return dup_to_min_fd(oldfd, 0, 0);
+}
+
+int wzsh_dup2(int oldfd, int newfd) {
+    if (oldfd < 0 || oldfd >= WZSH_MAX_FDS || newfd < 0 || newfd >= WZSH_MAX_FDS) {
+        errno = EBADF;
+        return -1;
+    }
+    if (wzsh_fd_get_handle(oldfd) == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    if (oldfd == newfd) {
+        g_fd_meta[newfd].cloexec = 0;
+        return newfd;
+    }
+    wzsh_pty_on_close(newfd);
+    wzsh_lock_on_close(newfd);
+    if (_dup2(oldfd, newfd) < 0) {
+        return -1;
+    }
+    copy_fd_meta(oldfd, newfd, 0);
+    if (newfd <= 2) retarget_tty_direction(newfd);
+    if (newfd == 0) SetStdHandle(STD_INPUT_HANDLE, wzsh_fd_get_handle(0));
+    if (newfd == 1) SetStdHandle(STD_OUTPUT_HANDLE, wzsh_fd_get_handle(1));
+    if (newfd == 2) SetStdHandle(STD_ERROR_HANDLE, wzsh_fd_get_handle(2));
+    return newfd;
+}
+
+int wzsh_close(int fd) {
+    if (fd < 0 || fd >= WZSH_MAX_FDS) {
+        errno = EBADF;
+        return -1;
+    }
+    if (g_fd_meta[fd].type == WZSH_FD_NONE && _get_osfhandle(fd) == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    wzsh_pty_on_close(fd);
+    wzsh_lock_on_close(fd);
+    ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
+    return _close(fd);
+}
+
+/* 指定名の名前付きパイプを作り、継承可能な読み取り側・書き込み側ハンドルの組を返す */
+int wzsh_create_pipe_pair(const wchar_t *name, HANDLE *out_read, HANDLE *out_write) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    *out_read = *out_write = NULL;
+    HANDLE hRead = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND,
+                                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                    1, 65536, 65536, 0, &sa);
+    if (hRead == INVALID_HANDLE_VALUE) {
+        wzsh_win32_err_to_errno(GetLastError());
+        return -1;
+    }
+    HANDLE hWrite = CreateFileW(name, GENERIC_WRITE, 0, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hWrite == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        CloseHandle(hRead);
+        wzsh_win32_err_to_errno(err);
+        return -1;
+    }
+    *out_read = hRead;
+    *out_write = hWrite;
+    return 0;
+}
+
+int wzsh_pipe(int pipefd[2]) {
+    if (!pipefd) {
+        errno = EFAULT;
+        return -1;
+    }
+    /*
+     * kernelbase.dll!CreatePipe は初回呼び出し時に非継承ハンドルで \Device\NamedPipe\ を
+     * キャッシュするため、RtlCloneUserProcess 後の子プロセス内で ERROR_INVALID_HANDLE (EBADF) を起こす。
+     * CreateNamedPipeW + CreateFileW で直接フルパス指定することで任意階層の fork 子でも確実に動作させる。
+     */
+    static volatile LONG s_anon_seq = 0;
+    wchar_t pname[128];
+    LONG seq = InterlockedIncrement(&s_anon_seq);
+    _snwprintf(pname, 128, L"\\\\.\\pipe\\winzsh-anon-%lu-%ld-%llu",
+               (unsigned long)GetCurrentProcessId(), (long)seq, (unsigned long long)GetTickCount64());
+    HANDLE hRead, hWrite;
+    if (wzsh_create_pipe_pair(pname, &hRead, &hWrite) != 0) return -1;
+
+    int rfd = _open_osfhandle((intptr_t)hRead, _O_RDONLY | _O_BINARY);
+    if (rfd < 0) {
+        CloseHandle(hRead);
+        CloseHandle(hWrite);
+        errno = EMFILE;
+        return -1;
+    }
+    int wfd = _open_osfhandle((intptr_t)hWrite, _O_BINARY);
+    if (wfd < 0) {
+        _close(rfd);
+        CloseHandle(hWrite);
+        errno = EMFILE;
+        return -1;
+    }
+    wzsh_fd_register(rfd, WZSH_FD_PIPE, 0, O_RDONLY);
+    wzsh_fd_register(wfd, WZSH_FD_PIPE, 0, O_WRONLY);
+    pipefd[0] = rfd;
+    pipefd[1] = wfd;
+    return 0;
+}
+
+/* open() 実装: 仮想デバイス・Named Pipe FIFO・FILE_SHARE_DELETE 付き通常ファイルを開く */
+int wzsh_open(const char *pathname, int flags, ...) {
+    mode_t mode = 0666;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    (void)mode;
+
+    if (!pathname) {
+        errno = EFAULT;
+        return -1;
+    }
+
+    int cloexec = (flags & O_CLOEXEC) ? 1 : 0;
+    int pty_fd = wzsh_pty_open(pathname, flags);
+    if (pty_fd != WZSH_PTY_NOT_MINE) return pty_fd;
+    int fifo_fd = wzsh_fifo_open_server(pathname, flags, cloexec);
+    if (fifo_fd != WZSH_FIFO_NOT_MINE) return fifo_fd;
+
+    int device_fd = wzsh_device_open(pathname, flags, cloexec);
+    if (device_fd != WZSH_DEVICE_NOT_MINE) return device_fd;
+
+    wchar_t wpath[MAX_PATH * 2];
+    int dev_fd = -1;
+    wzsh_special_path_t sp = wzsh_path_to_win32(pathname, wpath, MAX_PATH * 2, &dev_fd);
+
+    if (sp == WZSH_PATH_DEV_FD) {
+        return dup_to_min_fd(dev_fd, 0, cloexec);
+    }
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    if (sp == WZSH_PATH_DEV_NULL) {
+        HANDLE hNul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+        if (hNul == INVALID_HANDLE_VALUE) {
+            wzsh_win32_err_to_errno(GetLastError());
+            return -1;
+        }
+        int fd = _open_osfhandle((intptr_t)hNul, _O_BINARY);
+        if (fd < 0) { CloseHandle(hNul); errno = EMFILE; return -1; }
+        wzsh_fd_register(fd, WZSH_FD_DEVNULL, cloexec, flags);
+        return fd;
+    }
+
+    if (sp == WZSH_PATH_DEV_TTY) {
+        int acc = flags & O_ACCMODE;
+        const wchar_t *con_name = (acc == O_WRONLY) ? L"CONOUT$" : L"CONIN$";
+        wzsh_fd_type_t ctype = (acc == O_WRONLY) ? WZSH_FD_CONSOLE_OUT : WZSH_FD_CONSOLE_IN;
+        /* O_RDWR で /dev/tty を開いた場合 (zsh の SHTTY!): 入出力両対応のため CONIN$ を軸にし write 時に CONOUT$ へルーティング */
+        HANDLE hCon = CreateFileW(con_name, GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+        if (hCon == INVALID_HANDLE_VALUE) {
+            errno = ENXIO;
+            return -1;
+        }
+        int fd = _open_osfhandle((intptr_t)hCon, _O_BINARY);
+        if (fd < 0) { CloseHandle(hCon); errno = EMFILE; return -1; }
+        wzsh_fd_register(fd, ctype, cloexec, flags);
+        return fd;
+    }
+
+    /* Named Pipe パス (//./pipe/...) へのクライアント接続オープン */
+    if (wcsncmp(wpath, L"\\\\.\\pipe\\", 9) == 0) {
+        /* 親プロセス自身の余剰サーバハンドルが接続枠を塞がないよう先に解放 */
+        wzsh_release_pending_fifo_by_path(pathname);
+        DWORD access_mask = 0;
+        int acc = flags & O_ACCMODE;
+        if (acc == O_RDONLY) access_mask = GENERIC_READ;
+        else if (acc == O_WRONLY) access_mask = GENERIC_WRITE;
+        else access_mask = GENERIC_READ | GENERIC_WRITE;
+
+        HANDLE hCli = INVALID_HANDLE_VALUE;
+        for (int retry = 0; retry < 100; retry++) {
+            hCli = CreateFileW(wpath, access_mask, 0, &sa, OPEN_EXISTING, 0, NULL);
+            if (hCli != INVALID_HANDLE_VALUE) break;
+            DWORD err = GetLastError();
+            if (err == ERROR_PIPE_BUSY) {
+                WaitNamedPipeW(wpath, 50);
+                continue;
+            }
+            if (err == ERROR_FILE_NOT_FOUND && retry < 20) {
+                Sleep(10);
+                continue;
+            }
+            break;
+        }
+        if (hCli == INVALID_HANDLE_VALUE) {
+            wzsh_win32_err_to_errno(GetLastError());
+            return -1;
+        }
+        int fd = _open_osfhandle((intptr_t)hCli, _O_BINARY);
+        if (fd < 0) { CloseHandle(hCli); errno = EMFILE; return -1; }
+        wzsh_fd_register(fd, WZSH_FD_PIPE, cloexec, flags);
+        return fd;
+    }
+
+    /* 通常ファイル */
+    DWORD desired = 0;
+    int acc = flags & O_ACCMODE;
+    if (acc == O_RDONLY) desired = GENERIC_READ;
+    else if (acc == O_WRONLY) {
+        /*
+         * O_APPEND 時は FILE_WRITE_DATA を外し FILE_APPEND_DATA のみを付与することで、
+         * 外部 Win32 プロセス (cat.exe >>file 等) の書き込みも NT カーネルレベルで原子的に末尾追記させる。
+         */
+        desired = (flags & O_APPEND)
+            ? (FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | STANDARD_RIGHTS_WRITE | SYNCHRONIZE)
+            : GENERIC_WRITE;
+    } else {
+        desired = (flags & O_APPEND)
+            ? (GENERIC_READ | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | STANDARD_RIGHTS_WRITE | SYNCHRONIZE)
+            : (GENERIC_READ | GENERIC_WRITE);
+    }
+
+    DWORD disp = OPEN_EXISTING;
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) disp = CREATE_NEW;
+    else if ((flags & (O_CREAT | O_TRUNC)) == (O_CREAT | O_TRUNC)) disp = CREATE_ALWAYS;
+    else if (flags & O_CREAT) disp = OPEN_ALWAYS;
+    else if (flags & O_TRUNC) disp = TRUNCATE_EXISTING;
+
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    DWORD fattr = FILE_ATTRIBUTE_NORMAL;
+    if (flags & O_NOFOLLOW) fattr |= FILE_FLAG_OPEN_REPARSE_POINT;
+
+    HANDLE hFile = CreateFileW(wpath, desired, share, &sa, disp, fattr, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        /* ディレクトリに対する O_RDONLY オープンへの対応 */
+        if (acc == O_RDONLY && (err == ERROR_ACCESS_DENIED)) {
+            DWORD dattr = GetFileAttributesW(wpath);
+            if (dattr != INVALID_FILE_ATTRIBUTES && (dattr & FILE_ATTRIBUTE_DIRECTORY)) {
+                hFile = CreateFileW(wpath, GENERIC_READ, share, &sa, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            }
+        }
+        if (hFile == INVALID_HANDLE_VALUE) {
+            wzsh_win32_err_to_errno(err);
+            return -1;
+        }
+    }
+
+    int crt_flags = _O_BINARY;
+    if (acc == O_RDONLY) crt_flags |= _O_RDONLY;
+    else if (flags & O_APPEND) crt_flags |= _O_APPEND;
+
+    int fd = _open_osfhandle((intptr_t)hFile, crt_flags);
+    if (fd < 0) {
+        CloseHandle(hFile);
+        errno = EMFILE;
+        return -1;
+    }
+    wzsh_fd_register(fd, WZSH_FD_FILE, cloexec, flags);
+    return fd;
+}
+
+/*
+ * パイプのポーリング 1 回分の待機。シグナルイベントでも起きる。
+ * 通常の待機は 15.6ms 単位に丸められ $(...) が遅くなるため、高分解能タイマーを使い、
+ * 待ち始めは 0.2ms、長く待つほど 5ms まで間隔を延ばす。
+ */
+void wzsh_wait_poll_tick(unsigned idle) {
+    static HANDLE s_timer;
+    static DWORD s_timer_owner;
+    if (s_timer_owner != g_real_pid) {
+        /* タイマーは非継承であるため、fork した子では作り直す */
+        s_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        s_timer_owner = g_real_pid;
+    }
+    HANDLE waits[2];
+    DWORD n = 0;
+    LARGE_INTEGER due;
+    due.QuadPart = idle < 50 ? -2000 : idle < 100 ? -10000 : -50000;
+    if (s_timer && SetWaitableTimer(s_timer, &due, 0, NULL, NULL, FALSE)) waits[n++] = s_timer;
+    if (g_my_sig_event) waits[n++] = g_my_sig_event;
+    if (n) {
+        WaitForMultipleObjects(n, waits, FALSE, 5);
+    } else {
+        Sleep(1);
+    }
+}
+
+ssize_t wzsh_read(int fd, void *buf, size_t count) {
+    if (fd < 0 || fd >= WZSH_MAX_FDS || !buf) {
+        errno = (fd < 0 || fd >= WZSH_MAX_FDS) ? EBADF : EFAULT;
+        return -1;
+    }
+    if (count == 0) return 0;
+
+    wzsh_fd_type_t t = g_fd_meta[fd].type;
+    if (t == WZSH_FD_CONSOLE_IN) {
+        return wzsh_console_read(fd, buf, count);
+    }
+    if (t == WZSH_FD_PTY_SLAVE) return wzsh_pty_slave_read(fd, buf, count);
+    if (t == WZSH_FD_PTY_MASTER) return wzsh_pty_master_read(fd, buf, count);
+    if (t == WZSH_FD_DEVNULL) {
+        return 0;
+    }
+    if (wzsh_is_device_type(t)) return wzsh_device_read(t, buf, count);
+
+    HANDLE h = wzsh_fd_get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+
+    /* パイプの O_NONBLOCK またはシグナル割り込み可能読み取り */
+    if (t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER) {
+        for (unsigned idle = 0;;) {
+            if (wzsh_check_signals() > 0) {
+                errno = EINTR;
+                return -1;
+            }
+            DWORD avail = 0;
+            BOOL ok_peek = PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL);
+            if (!ok_peek) {
+                DWORD err = GetLastError();
+                if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_NO_DATA) {
+                    return 0;
+                }
+                /* PeekNamedPipe 非対応のハンドルでは直接 ReadFile へフォールバックする */
+                break;
+            }
+            if (avail > 0) {
+                DWORD to_read = (count > 0x7fffffff) ? 0x7fffffff : (DWORD)count;
+                if (to_read > avail) to_read = avail;
+                DWORD got = 0;
+                if (!ReadFile(h, buf, to_read, &got, NULL)) {
+                    DWORD err = GetLastError();
+                    if (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA) return 0;
+                    wzsh_win32_err_to_errno(err);
+                    return -1;
+                }
+                return (ssize_t)got;
+            }
+            if (g_fd_meta[fd].fl_flags & O_NONBLOCK) {
+                errno = EAGAIN;
+                return -1;
+            }
+            wzsh_wait_poll_tick(idle++);
+        }
+    }
+
+    DWORD to_read = (count > 0x7fffffff) ? 0x7fffffff : (DWORD)count;
+    DWORD got = 0;
+    if (!ReadFile(h, buf, to_read, &got, NULL)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF || err == ERROR_NO_DATA) {
+            return 0;
+        }
+        wzsh_win32_err_to_errno(err);
+        return -1;
+    }
+    return (ssize_t)got;
+}
+
+ssize_t wzsh_write(int fd, const void *buf, size_t count) {
+    if (fd < 0 || fd >= WZSH_MAX_FDS || (!buf && count > 0)) {
+        errno = (fd < 0 || fd >= WZSH_MAX_FDS) ? EBADF : EFAULT;
+        return -1;
+    }
+    if (count == 0) return 0;
+
+    wzsh_fd_type_t t = g_fd_meta[fd].type;
+    if (t == WZSH_FD_CONSOLE_OUT || t == WZSH_FD_CONSOLE_IN) {
+        return wzsh_console_write(fd, buf, count);
+    }
+    if (t == WZSH_FD_PTY_SLAVE) return wzsh_pty_slave_write(fd, buf, count);
+    if (t == WZSH_FD_PTY_MASTER) return wzsh_pty_master_write(fd, buf, count);
+    if (t == WZSH_FD_DEVNULL) {
+        return (ssize_t)count;
+    }
+    if (wzsh_is_device_type(t)) return wzsh_device_write(t, count);
+
+    HANDLE h = wzsh_fd_get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+
+    if (t == WZSH_FD_FILE && (g_fd_meta[fd].fl_flags & O_APPEND)) {
+        LARGE_INTEGER zero = {0};
+        SetFilePointerEx(h, zero, NULL, FILE_END);
+    }
+
+    DWORD to_write = (count > 0x7fffffff) ? 0x7fffffff : (DWORD)count;
+    DWORD written = 0;
+    if (!WriteFile(h, buf, to_write, &written, NULL)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA || err == ERROR_PIPE_NOT_CONNECTED) {
+            wzsh_raise(SIGPIPE);
+            errno = EPIPE;
+            return -1;
+        }
+        wzsh_win32_err_to_errno(err);
+        return -1;
+    }
+    return (ssize_t)written;
+}
+
+off_t wzsh_lseek(int fd, off_t offset, int whence) {
+    HANDLE h = wzsh_fd_get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    if (g_fd_meta[fd].type == WZSH_FD_PIPE || g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN ||
+        g_fd_meta[fd].type == WZSH_FD_CONSOLE_OUT) {
+        errno = ESPIPE;
+        return -1;
+    }
+    DWORD method = (whence == SEEK_SET) ? FILE_BEGIN :
+                   (whence == SEEK_CUR) ? FILE_CURRENT : FILE_END;
+    LARGE_INTEGER li, newpos;
+    li.QuadPart = offset;
+    if (!SetFilePointerEx(h, li, &newpos, method)) {
+        wzsh_win32_err_to_errno(GetLastError());
+        return -1;
+    }
+    return (off_t)newpos.QuadPart;
+}
+
+int wzsh_ftruncate(int fd, off_t length) {
+    HANDLE h = wzsh_fd_get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    LARGE_INTEGER orig, target;
+    LARGE_INTEGER zero = {0};
+    if (!SetFilePointerEx(h, zero, &orig, FILE_CURRENT)) {
+        wzsh_win32_err_to_errno(GetLastError());
+        return -1;
+    }
+    target.QuadPart = length;
+    if (!SetFilePointerEx(h, target, NULL, FILE_BEGIN) || !SetEndOfFile(h)) {
+        wzsh_win32_err_to_errno(GetLastError());
+        return -1;
+    }
+    SetFilePointerEx(h, orig, NULL, FILE_BEGIN);
+    return 0;
+}
+
+/* fcntl() 実装: F_DUPFD / FD_CLOEXEC / O_NONBLOCK / ファイルロック (LockFileEx) */
+int wzsh_fcntl(int fd, int cmd, ...) {
+    if (fd < 0 || fd >= WZSH_MAX_FDS || wzsh_fd_get_handle(fd) == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    va_list ap;
+    va_start(ap, cmd);
+    int res = -1;
+
+    switch (cmd) {
+    case F_DUPFD: {
+        int min_fd = va_arg(ap, int);
+        res = dup_to_min_fd(fd, min_fd, 0);
+        break;
+    }
+    case F_DUPFD_CLOEXEC: {
+        int min_fd = va_arg(ap, int);
+        res = dup_to_min_fd(fd, min_fd, 1);
+        break;
+    }
+    case F_GETFD:
+        res = g_fd_meta[fd].cloexec ? FD_CLOEXEC : 0;
+        break;
+    case F_SETFD: {
+        int arg = va_arg(ap, int);
+        g_fd_meta[fd].cloexec = (arg & FD_CLOEXEC) ? 1 : 0;
+        res = 0;
+        break;
+    }
+    case F_GETFL:
+        res = g_fd_meta[fd].fl_flags;
+        break;
+    case F_SETFL: {
+        int arg = va_arg(ap, int);
+        g_fd_meta[fd].fl_flags = (g_fd_meta[fd].fl_flags & O_ACCMODE) | (arg & ~O_ACCMODE);
+        res = 0;
+        break;
+    }
+    case F_GETLK: {
+        struct flock *fl = va_arg(ap, struct flock *);
+        if (fl) fl->l_type = F_UNLCK;
+        res = 0;
+        break;
+    }
+    case F_SETLK:
+    case F_SETLKW:
+        res = wzsh_fcntl_lock(fd, cmd, va_arg(ap, struct flock *));
+        break;
+    default:
+        errno = EINVAL;
+        break;
+    }
+
+    va_end(ap);
+    return res;
+}
+
+/* 単一 FD の読み書き可能状態をノンブロッキング検査する */
+static short probe_fd_events(int fd, short events) {
+    if (fd < 0 || fd >= WZSH_MAX_FDS) return POLLNVAL;
+    HANDLE h = wzsh_fd_get_handle(fd);
+    if (h == INVALID_HANDLE_VALUE) return POLLNVAL;
+
+    short rev = 0;
+    wzsh_fd_type_t t = g_fd_meta[fd].type;
+
+    if (events & POLLIN) {
+        if (t == WZSH_FD_CONSOLE_IN) {
+            if (wzsh_console_input_ready(h)) rev |= POLLIN;
+        } else if (t == WZSH_FD_PTY_MASTER || t == WZSH_FD_PTY_SLAVE) {
+            int n = wzsh_pty_readable(fd);
+            if (n != 0) rev |= n > 0 ? POLLIN : POLLIN | POLLHUP;
+        } else if (t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+                rev |= POLLHUP | POLLIN;
+            } else if (avail > 0) {
+                rev |= POLLIN;
+            }
+        } else {
+            rev |= POLLIN;
+        }
+    }
+    if (events & POLLOUT) {
+        rev |= POLLOUT;
+    }
+    return rev;
+}
+
+int wzsh_poll(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
+    DWORD start_tick = GetTickCount();
+    for (;;) {
+        if (wzsh_check_signals() > 0) {
+            errno = EINTR;
+            return -1;
+        }
+
+        int ready_count = 0;
+        for (nfds_t i = 0; i < nfds; i++) {
+            fds[i].revents = 0;
+            if (fds[i].fd < 0) continue;
+            short r = probe_fd_events(fds[i].fd, fds[i].events);
+            fds[i].revents = r;
+            if (r != 0) ready_count++;
+        }
+        if (ready_count > 0 || timeout == 0) {
+            return ready_count;
+        }
+
+        DWORD wait_ms = 10;
+        if (timeout > 0) {
+            DWORD elapsed = GetTickCount() - start_tick;
+            if (elapsed >= (DWORD)timeout) return 0;
+            DWORD rem = (DWORD)timeout - elapsed;
+            if (rem < wait_ms) wait_ms = rem;
+        }
+        if (g_my_sig_event) {
+            if (WaitForSingleObject(g_my_sig_event, wait_ms) == WAIT_OBJECT_0) {
+                if (wzsh_check_signals() > 0) {
+                    errno = EINTR;
+                    return -1;
+                }
+            }
+        } else {
+            Sleep(wait_ms);
+        }
+    }
+}
+
+int wzsh_select(int nfds, wzsh_fd_set *readfds, wzsh_fd_set *writefds,
+                wzsh_fd_set *exceptfds, struct timeval *timeout) {
+    if (nfds < 0 || nfds > WZSH_FD_SETSIZE) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct wzsh_pollfd pfds[256];
+    nfds_t pcnt = 0;
+    for (int fd = 0; fd < nfds && pcnt < 256; fd++) {
+        short ev = 0;
+        if (readfds && WZSH_FD_ISSET(fd, readfds)) ev |= POLLIN;
+        if (writefds && WZSH_FD_ISSET(fd, writefds)) ev |= POLLOUT;
+        if (exceptfds && WZSH_FD_ISSET(fd, exceptfds)) ev |= POLLPRI;
+        if (ev) {
+            pfds[pcnt].fd = fd;
+            pfds[pcnt].events = ev;
+            pfds[pcnt].revents = 0;
+            pcnt++;
+        }
+    }
+
+    int tms = -1;
+    if (timeout) {
+        tms = (int)(timeout->tv_sec * 1000 + (timeout->tv_usec + 999) / 1000);
+        if (tms < 0) tms = 0;
+    }
+
+    int rc = wzsh_poll(pfds, pcnt, tms);
+    if (rc < 0) return -1;
+
+    if (readfds) WZSH_FD_ZERO(readfds);
+    if (writefds) WZSH_FD_ZERO(writefds);
+    if (exceptfds) WZSH_FD_ZERO(exceptfds);
+
+    int total = 0;
+    for (nfds_t i = 0; i < pcnt; i++) {
+        int fd = pfds[i].fd;
+        short rev = pfds[i].revents;
+        if (rev & POLLNVAL) {
+            errno = EBADF;
+            return -1;
+        }
+        if (readfds && (rev & (POLLIN | POLLHUP | POLLERR))) {
+            WZSH_FD_SET(fd, readfds);
+            total++;
+        }
+        if (writefds && (rev & POLLOUT)) {
+            WZSH_FD_SET(fd, writefds);
+            total++;
+        }
+    }
+    return total;
+}
+
+/* mmap / munmap / msync 実装 (VirtualAlloc + ファイルマップ対応) */
+void *wzsh_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    (void)addr;
+    if (length == 0) { errno = EINVAL; return MAP_FAILED; }
+
+    if ((flags & MAP_ANONYMOUS) || fd < 0) {
+        DWORD flProtect = (prot & PROT_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
+        void *p = VirtualAlloc(NULL, length, MEM_RESERVE | MEM_COMMIT, flProtect);
+        if (!p) { errno = ENOMEM; return MAP_FAILED; }
+        return p;
+    }
+
+    HANDLE hFile = wzsh_fd_get_handle(fd);
+    if (hFile == INVALID_HANDLE_VALUE) { errno = EBADF; return MAP_FAILED; }
+
+    DWORD flProtect = (prot & PROT_WRITE)
+        ? ((flags & MAP_SHARED) ? PAGE_READWRITE : PAGE_WRITECOPY)
+        : PAGE_READONLY;
+    HANDLE hMap = CreateFileMappingW(hFile, NULL, flProtect, 0, 0, NULL);
+    if (!hMap) {
+        wzsh_win32_err_to_errno(GetLastError());
+        return MAP_FAILED;
+    }
+
+    DWORD access = (prot & PROT_WRITE)
+        ? ((flags & MAP_SHARED) ? FILE_MAP_WRITE : FILE_MAP_COPY)
+        : FILE_MAP_READ;
+    DWORD off_hi = (DWORD)((uint64_t)offset >> 32);
+    DWORD off_lo = (DWORD)((uint64_t)offset & 0xffffffff);
+    void *view = MapViewOfFile(hMap, access, off_hi, off_lo, length);
+    CloseHandle(hMap);
+    if (!view) {
+        wzsh_win32_err_to_errno(GetLastError());
+        return MAP_FAILED;
+    }
+    return view;
+}
+
+int wzsh_munmap(void *addr, size_t length) {
+    (void)length;
+    if (!addr || addr == MAP_FAILED) { errno = EINVAL; return -1; }
+    if (!UnmapViewOfFile(addr)) {
+        if (!VirtualFree(addr, 0, MEM_RELEASE)) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int wzsh_msync(void *addr, size_t length, int flags) {
+    (void)flags;
+    FlushViewOfFile(addr, length);
+    return 0;
+}
+
+/*
+ * fdopen() 実装:
+ * zsh の SHTTY (/dev/tty を O_RDWR で開いた FD) は入力待機の都合上 CONIN$ を保持しているため、
+ * shout = fdopen(SHTTY, "w") で書き込みストリームを作る際は専用の CONOUT$ FD を割り当てて結合する。
+ * これにより CRT の fwrite/fprintf/fflush(shout) が直接 CONOUT$ へ出力される。
+ */
+FILE *wzsh_fdopen(int fd, const char *mode) {
+    if (fd < 0 || fd >= WZSH_MAX_FDS || !mode) {
+        errno = EINVAL;
+        return NULL;
+    }
+    if (g_fd_meta[fd].type == WZSH_FD_PTY_SLAVE && (mode[0] == 'w' || mode[0] == 'a')) {
+        replace_fd_handle(fd, wzsh_pty_dup_slave_handle(fd, 1));
+        return _fdopen(fd, mode);
+    }
+    if (g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN && (mode[0] == 'w' || mode[0] == 'a')) {
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+        HANDLE hOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+        if (hOut != INVALID_HANDLE_VALUE) {
+            int tmp_fd = _open_osfhandle((intptr_t)hOut, _O_BINARY);
+            if (tmp_fd >= 0) {
+                wzsh_fd_register(tmp_fd, WZSH_FD_CONSOLE_OUT, 1, O_WRONLY);
+                int hi_fd = dup_to_min_fd(tmp_fd, 10, 1);
+                if (hi_fd >= 0 && hi_fd != tmp_fd) {
+                    wzsh_close(tmp_fd);
+                } else {
+                    hi_fd = tmp_fd;
+                }
+                FILE *fp = _fdopen(hi_fd, mode);
+                if (fp) return fp;
+                wzsh_close(hi_fd);
+            } else {
+                CloseHandle(hOut);
+            }
+        }
+    }
+    return _fdopen(fd, mode);
+}
+
+/* fclose() 実装: CRT が背後で FD を閉じる際に g_fd_meta スロットも同期解放する */
+int wzsh_fclose(FILE *fp) {
+    if (!fp) {
+        errno = EINVAL;
+        return EOF;
+    }
+    int fd = _fileno(fp);
+    int flush_rc = wzsh_fflush(fp); /* 切断されたパイプなら、ここで SIGPIPE になる */
+    int rc = (fclose)(fp);
+    if (fd >= 0 && fd < WZSH_MAX_FDS) {
+        ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
+    }
+    return flush_rc ? flush_rc : rc;
+}

@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""shmdump.py - 稼働中の win-zsh セッションの共有プロセステーブルを表示する診断ツール
+
+Slot と Shm は win32/include/winzsh_internal.h の wzsh_proc_slot_t と wzsh_shm_t に一致させる必要がある。
+食い違いは、構造体の大きさを含む magic の照合で検出する。
+
+使い方: python tools/shmdump.py [root_pid ...]   (省略時は全 zsh.exe を走査)
+"""
+
+import ctypes as C
+import json
+import subprocess
+import sys
+from ctypes import wintypes as W
+
+STATES = {0: "UNUSED", 1: "RUNNING", 2: "STOPPED", 3: "EXITED", 4: "SIGNALED"}
+
+
+class Slot(C.Structure):
+    _fields_ = [
+        ("in_use", W.LONG),
+        ("pid", W.DWORD),
+        ("ppid", W.DWORD),
+        ("pgid", W.DWORD),
+        ("win32_exec_pid", W.DWORD),
+        ("exec_is_shell", C.c_int),
+        ("exec_new_group", C.c_int),
+        ("suspended_pid", W.DWORD),
+        ("state", C.c_int),
+        ("exit_code", C.c_int),
+        ("term_sig", C.c_int),
+        ("stop_sig", C.c_int),
+        ("stop_reported", C.c_int),
+        ("cont_reported", C.c_int),
+        ("pending", C.c_uint64),
+        ("ignored", C.c_uint64),
+        ("caught", C.c_uint64),
+        ("birth_seq", W.LONG),
+        ("fifo_waiting", C.c_int),
+        ("utime", C.c_uint64),
+        ("stime", C.c_uint64),
+    ]
+
+
+class Termios(C.Structure):
+    _fields_ = [
+        ("flags", C.c_uint * 4),
+        ("line", C.c_ubyte),
+        ("cc", C.c_ubyte * 32),
+        ("speeds", C.c_uint * 2),
+    ]
+
+
+class Pty(C.Structure):
+    _fields_ = [
+        ("id", C.c_int),
+        ("owner_pid", W.DWORD),
+        ("fg_pgid", W.DWORD),
+        ("eof_count", W.LONG),
+        ("tio", Termios),
+        ("winsize", C.c_ushort * 4),
+        ("line_len", C.c_uint32),
+        ("line", C.c_ubyte * 4096),
+    ]
+
+
+class Shm(C.Structure):
+    _fields_ = [
+        ("magic", C.c_uint32),
+        ("lock", W.LONG),
+        ("fifo_seq", W.LONG),
+        ("root_pid", W.DWORD),
+        ("console_owner_pid", W.DWORD),
+        ("fg_pgid", W.DWORD),
+        ("sentinel", C.c_uint64),
+        ("broker_pid", W.DWORD),
+        ("broker_pipe", C.c_wchar * 128),
+        ("shm_name", C.c_wchar * 128),
+        ("procs", Slot * 512),
+        ("pty_serial", C.c_uint32),
+        ("ptys", Pty * 16),
+    ]
+
+
+k32 = C.WinDLL("kernel32", use_last_error=True)
+k32.OpenFileMappingW.restype = W.HANDLE
+k32.OpenFileMappingW.argtypes = [W.DWORD, W.BOOL, W.LPCWSTR]
+k32.OpenProcess.restype = W.HANDLE
+k32.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+k32.MapViewOfFile.restype = C.c_void_p
+k32.MapViewOfFile.argtypes = [W.HANDLE, W.DWORD, W.DWORD, W.DWORD, C.c_size_t]
+
+
+def live_zsh():
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='zsh.exe'\" | "
+        "select ProcessId,ParentProcessId,CommandLine,ThreadCount | ConvertTo-Json"
+    )
+    out = subprocess.run(
+        ["pwsh", "-NoProfile", "-c", ps], capture_output=True, text=True
+    ).stdout
+    data = json.loads(out) if out.strip() else []
+    return data if isinstance(data, list) else [data]
+
+
+def os_state(pid):
+    """Win32 から見た実際の生死を返す (共有表の状態との食い違いを見つけるため)。"""
+    h = k32.OpenProcess(0x1000, False, pid)
+    if not h:
+        return "gone"
+    code = W.DWORD()
+    k32.GetExitCodeProcess(W.HANDLE(h), C.byref(code))
+    k32.CloseHandle(W.HANDLE(h))
+    return "alive" if code.value == 259 else f"dead({code.value:#x})"
+
+
+def dump(root):
+    h = k32.OpenFileMappingW(4, False, f"Local\\winzsh-shm-{root}")
+    if not h:
+        return
+    shm = C.cast(k32.MapViewOfFile(h, 4, 0, 0, 0), C.POINTER(Shm)).contents
+    if shm.magic != 0x575A0000 ^ C.sizeof(Shm):
+        print(f"== shm root={root}: 構造体の定義が zsh.exe と異なるため表示できない")
+        return
+    print(
+        f"== shm root={root} lock={shm.lock} console={shm.console_owner_pid} fg={shm.fg_pgid}"
+    )
+    for s in shm.procs:
+        if s.in_use:
+            print(
+                f"  pid={s.pid} ppid={s.ppid} pgid={s.pgid} exec={s.win32_exec_pid} {STATES.get(s.state)}"
+                f" ec={s.exit_code} sig={s.term_sig} pend={s.pending:#x} ign={s.ignored:#x} caught={s.caught:#x} os={os_state(s.pid)}"
+            )
+    for p in shm.ptys:
+        if p.id:
+            print(
+                f"  pty id={p.id} owner={p.owner_pid} fg={p.fg_pgid} os={os_state(p.owner_pid)}"
+            )
+
+
+if __name__ == "__main__":
+    procs = live_zsh()
+    for p in procs:
+        print(
+            p["ProcessId"], "<-", p["ParentProcessId"], (p["CommandLine"] or "")[:150]
+        )
+    for r in [int(a) for a in sys.argv[1:]] or [p["ProcessId"] for p in procs]:
+        dump(r)

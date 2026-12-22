@@ -1,0 +1,116 @@
+cmake_minimum_required(VERSION 3.20)
+project(win_zsh C)
+
+set(CMAKE_C_STANDARD 11)
+# 2GB を超えるファイルのため off_t を 64bit にする (本体と shim で必ず揃える)
+add_compile_definitions(_FILE_OFFSET_BITS=64)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# 別の版を試すときは -DZSH_UPSTREAM_DIR=... で差し替える (scripts/sync_upstream.py try が使う)
+set(ZSH_UPSTREAM_DIR "${CMAKE_SOURCE_DIR}/upstream/zsh" CACHE PATH "パッチ適用済みの本家 zsh ソース")
+set(WIN32_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/win32/include")
+set(GEN_DIR "${CMAKE_BINARY_DIR}/generated")
+set(SHARE_FN_DIR "${CMAKE_BINARY_DIR}/share/zsh/functions")
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+# CMake 構成時に zsh の自動生成コード一式を作成する
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_zsh_code.py"
+            --zsh-root "${ZSH_UPSTREAM_DIR}"
+            --win32-inc "${WIN32_INCLUDE_DIR}"
+            --out-dir "${GEN_DIR}"
+            --share-dir "${SHARE_FN_DIR}"
+            --cc "${CMAKE_C_COMPILER}"
+    RESULT_VARIABLE GEN_RC
+)
+if(NOT GEN_RC EQUAL 0)
+    message(FATAL_ERROR "gen_zsh_code.py failed with code ${GEN_RC}")
+endif()
+
+include("${GEN_DIR}/generated_sources.cmake")
+
+# Win32 / NT POSIX 互換層 (shim) ライブラリ
+file(GLOB WINZSH_SHIM_SOURCES "${CMAKE_SOURCE_DIR}/win32/src/*.c")
+add_library(winzsh_shim STATIC ${WINZSH_SHIM_SOURCES})
+target_include_directories(winzsh_shim PRIVATE "${WIN32_INCLUDE_DIR}")
+target_compile_options(winzsh_shim PRIVATE -O2 -funsigned-char -Wall -Wextra -Wno-unused-parameter)
+
+# 本家 zsh 本体 (静的モジュール一式統合)
+add_executable(zsh ${ZSH_GENERATED_SOURCES} "${ZSH_UPSTREAM_DIR}/Src/zsh.rc")
+
+target_include_directories(zsh BEFORE PRIVATE
+    "${WIN32_INCLUDE_DIR}"
+    "${GEN_DIR}"
+    "${GEN_DIR}/Src"
+    "${GEN_DIR}/Src/Builtins"
+    "${GEN_DIR}/Src/Modules"
+    "${GEN_DIR}/Src/Zle"
+    "${ZSH_UPSTREAM_DIR}/Src"
+    "${ZSH_UPSTREAM_DIR}/Src/Builtins"
+    "${ZSH_UPSTREAM_DIR}/Src/Modules"
+    "${ZSH_UPSTREAM_DIR}/Src/Zle"
+)
+
+target_compile_definitions(zsh PRIVATE
+    HAVE_CONFIG_H=1
+)
+
+target_compile_options(zsh PRIVATE
+    -O2
+    -funsigned-char
+    -include "${WIN32_INCLUDE_DIR}/winzsh_compat.h"
+    -Wno-unused-parameter
+    -Wno-sign-compare
+    -Wno-implicit-fallthrough
+    -fno-strict-aliasing
+)
+
+target_link_options(zsh PRIVATE
+    -Xlinker --stack=8388608,8388608
+)
+
+target_link_libraries(zsh PRIVATE
+    winzsh_shim
+    ws2_32
+    advapi32
+    user32
+    ntdll
+)
+
+# ConPTY 対話統合テスト実行バイナリ
+add_executable(test_conpty_interactive "${CMAKE_SOURCE_DIR}/tests/test_conpty_interactive.c")
+target_compile_options(test_conpty_interactive PRIVATE -O2 -municode)
+target_link_options(test_conpty_interactive PRIVATE -municode)
+target_link_libraries(test_conpty_interactive PRIVATE kernel32)
+
+# ztst.zsh 用の MSYS2 非依存ネイティブ diff / chmod / grep / sed / ln / rm ヘルパー
+add_executable(diff "${CMAKE_SOURCE_DIR}/tests/ztst_diff.c")
+set_target_properties(diff PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/ztst_helpers")
+target_compile_options(diff PRIVATE -O2)
+
+add_executable(chmod "${CMAKE_SOURCE_DIR}/tests/ztst_chmod.c")
+set_target_properties(chmod PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/ztst_helpers")
+target_compile_options(chmod PRIVATE -O2 -municode)
+target_link_options(chmod PRIVATE -municode)
+
+add_executable(grep "${CMAKE_SOURCE_DIR}/tests/ztst_grep.c" "${CMAKE_SOURCE_DIR}/win32/src/shim_regex.c")
+set_target_properties(grep PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/ztst_helpers")
+target_include_directories(grep PRIVATE "${WIN32_INCLUDE_DIR}")
+target_compile_options(grep PRIVATE -O2)
+
+add_executable(sed "${CMAKE_SOURCE_DIR}/tests/ztst_sed.c" "${CMAKE_SOURCE_DIR}/win32/src/shim_regex.c")
+set_target_properties(sed PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/ztst_helpers")
+target_include_directories(sed PRIVATE "${WIN32_INCLUDE_DIR}")
+target_compile_options(sed PRIVATE -O2)
+
+foreach(helper diff chmod grep sed)
+    target_sources(${helper} PRIVATE "${CMAKE_SOURCE_DIR}/tests/ztst_noglob.c")
+endforeach()
+
+foreach(helper ln rm)
+    add_executable(${helper} "${CMAKE_SOURCE_DIR}/tests/ztst_${helper}.c" "${CMAKE_SOURCE_DIR}/tests/ztst_noglob.c")
+    set_target_properties(${helper} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/ztst_helpers")
+    target_include_directories(${helper} PRIVATE "${WIN32_INCLUDE_DIR}")
+    target_link_libraries(${helper} PRIVATE winzsh_shim ws2_32 advapi32 user32 ntdll)
+endforeach()

@@ -1,0 +1,66 @@
+{
+  "説明": "Windows の制約により失敗することが分かっている検査。cases は 検査名 → 理由。run_tests.py --check が参照する",
+  "suites": {
+    "A01grammar": {
+      "status": "fail",
+      "cases": {
+        "`exec' with -l option": "argv[0] の表示が '-C:/...' になる。期待値が Unix のパス形式に依存している"
+      }
+    },
+    "B01cd": {
+      "status": "fail",
+      "cases": {
+        "cd . with moved PWD": "Windows では使用中 (カレント) のディレクトリの名前を変更できない"
+      }
+    },
+    "B13whence": {
+      "status": "fail",
+      "cases": {
+        "whence symlink resolution": "chmod +x だけで拡張子の無い空ファイルを実行可能にする検査。Windows に実行ビットは無い"
+      }
+    },
+    "C02cond": {
+      "status": "fail",
+      "cases": {
+        "-g cond": "setgid ビットが無い",
+        "-k cond": "sticky ビットが無い",
+        "-u cond": "setuid ビットが無い",
+        "-p cond": "ファイルシステム上に FIFO を作れない",
+        "-r cond": "chmod a-r による読み取り禁止を表現していない (Windows では ACL)"
+      }
+    },
+    "D02glob": {
+      "status": "fail",
+      "cases": {
+        "exclusions regression test": "/*~... の除外パターンが、ドライブ名で始まる絶対パスを想定していない",
+        "names inside unreadable directories can be globbed if searchable": "読めないディレクトリを chmod で作れない (Windows では ACL)",
+        "glob files in readable directories inside unreadable directories": "同上"
+      }
+    },
+    "D03procsubst": {
+      "status": "fail",
+      "cases": {
+        "proc subst fd in forked subshell closed in parent": "mkfifo コマンドを使う検査。ファイルシステム上に FIFO を作れない",
+        "proc subst fd in forked subshell closed in parent (external command)": "tee >(...) を使う検査。名前付きパイプは切り詰め (TRUNCATE_EXISTING 等) を受け付けず、MSYS 製の tee はこの方法で開く"
+      }
+    },
+    "V06parameter": {
+      "status": "fail",
+      "cases": {
+        "workers/54617: $commands look-up with no_hash_list_all": "chmod +x だけで実行可能にする検査。Windows に実行ビットは無い"
+      }
+    },
+    "V10private": {
+      "status": "fail",
+      "cases": {
+        "typeset still works with zsh/param/private module loaded": "master (5.9.3 より後) のみ。検査が作業ディレクトリ名を作る際、/c/... と C:/... の表記が混ざる"
+      }
+    },
+    "Y01completion": {
+      "status": "fail",
+      "cases": {
+        "ignore backslashes when sorting completion matches": "'\\\\foo' と '|foo' という名前のファイルを NTFS では作れない"
+      }
+    }
+  }
+}

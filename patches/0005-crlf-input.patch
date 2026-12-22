@@ -1,0 +1,69 @@
+0005-crlf-input
+
+CRLF で書かれたスクリプト・関数ファイルと、CRLF を出力する外部プログラムを受け入れる。
+
+  Src/exec.c  +21 -0
+  Src/input.c  +4 -0
+
+diff --git a/Src/exec.c b/Src/exec.c
+index 5b4370441..e4726cde3 100644
+--- a/Src/exec.c
++++ b/Src/exec.c
+@@ -4838,6 +4850,12 @@ readoutput(int in, int qt, int *readerror)
+ 	}
+ 	for (bufptr = inbuf; bufptr < inbuf + readret; bufptr++) {
+ 	    c = *bufptr;
++#ifdef _WIN32
++	    if (c == '\n' && cnt > 0 && ptr[-1] == '\r') {
++		ptr[-1] = '\n';
++		continue;
++	    }
++#endif
+ 	    if (imeta(c)) {
+ 		*ptr++ = Meta;
+ 		c ^= 32;
+@@ -4860,7 +4878,11 @@ readoutput(int in, int qt, int *readerror)
+     if (readerror)
+ 	*readerror = readret < 0 ? errno : 0;
+     close(in);
++#ifdef _WIN32
++    while (cnt && (ptr[-1] == '\n' || ptr[-1] == '\r'))
++#else
+     while (cnt && ptr[-1] == '\n')
++#endif
+ 	ptr--, cnt--;
+     *ptr = '\0';
+     if (qt) {
+@@ -6272,6 +6298,17 @@ getfpfunc(char *s, int *ksh, char **fdir, char **alt_path, int test_only)
+ 		    char *oldscriptname = scriptname;
+ 
+ 		    close(fd);
++#ifdef _WIN32
++		    {
++			off_t ri, wi = 0;
++			for (ri = 0; ri < rlen; ri++) {
++			    if (d[ri] == '\r' && ri + 1 < rlen && d[ri + 1] == '\n')
++				continue;
++			    d[wi++] = d[ri];
++			}
++			rlen = wi;
++		    }
++#endif
+ 		    d[rlen] = '\0';
+ 		    d = metafy(d, rlen, META_REALLOC);
+ 
+diff --git a/Src/input.c b/Src/input.c
+index d7f9baf69..d9944552c 100644
+--- a/Src/input.c
++++ b/Src/input.c
+@@ -281,6 +281,10 @@ shingetline(void)
+ 	if (c < 0 || c == '\n') {
+ 	    winch_block();
+ 	    restore_queue_signals(q);
++#ifdef _WIN32
++	    if (c == '\n' && p > buf && p[-1] == '\r')
++		p--;
++#endif
+ 	    if (c == '\n')
+ 		*p++ = '\n';
+ 	    if (p > buf) {

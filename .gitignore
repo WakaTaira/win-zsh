@@ -1,0 +1,6 @@
+# ビルドの成果物と試験用の取得物
+/build/
+# 公式リポジトリの clone (取得方法は UPSTREAM.md、変更は patches/ が持つ)
+/upstream/
+__pycache__/
+/poc/*.exe

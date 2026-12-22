@@ -1,0 +1,3 @@
+# 改行を LF に固定する。CRLF に変換されると、パッチが当たらず、シバンも壊れる
+* text=auto eol=lf
+patches/**/*.patch -text

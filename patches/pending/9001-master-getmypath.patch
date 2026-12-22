@@ -1,0 +1,18 @@
+9001-master-getmypath
+
+5.9.3 より後に加わった getmypath() ($ZSH_EXEPATH の算出) の絶対パス判定を IS_ABSPATH にする。
+基準版にこの関数が無いため、新しい版を試すときだけ適用する。
+
+diff --git a/Src/init.c b/Src/init.c
+index 001efffc6..1faab3121 100644
+--- a/Src/init.c
++++ b/Src/init.c
+@@ -987,7 +987,7 @@ getmypath(const char *name, const char *cwd)
+     /* guess the absolute pathname of 'name' */
+     if (name[namelen-1] == '/')    /* name should not end with '/' */
+ 	return NULL;
+-    else if (name[0] == '/') {
++    else if (IS_ABSPATH(name)) {
+ 	/* name is already an absolute pathname */
+ 	return ztrdup(name);
+     }

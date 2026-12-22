@@ -1,0 +1,24 @@
+﻿# 公式テストスイートと対話テストをまとめて実行する。既知の失敗 (tests/expected_failures.json) 以外があれば 1 を返す
+param(
+    [string]$BuildDir = "build",
+    [string]$ZshRoot = "upstream\zsh",
+    [int]$Jobs = 4,
+    [switch]$SkipInteractive
+)
+
+$ErrorActionPreference = "Stop"
+$ProjectRoot = Split-Path -Parent $PSScriptRoot
+$FullBuildDir = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot, $BuildDir))
+$FullZshRoot = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot, $ZshRoot))
+$env:PYTHONUTF8 = "1"
+$failed = 0
+
+& python (Join-Path $PSScriptRoot "run_tests.py") -j $Jobs --build $FullBuildDir --zsh-root $FullZshRoot `
+    --check (Join-Path $ProjectRoot "tests\expected_failures.json")
+if ($LASTEXITCODE -ne 0) { $failed = 1 }
+
+if (-not $SkipInteractive) {
+    & python (Join-Path $ProjectRoot "tests\test_interactive.py") (Join-Path $FullBuildDir "bin\zsh.exe")
+    if ($LASTEXITCODE -ne 0) { $failed = 1 }
+}
+exit $failed

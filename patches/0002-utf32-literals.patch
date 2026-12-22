@@ -1,0 +1,22 @@
+0002-utf32-literals
+
+zsh 本体の wchar_t を 32bit (char32_t) として扱うため、文字列リテラルの接頭辞を合わせる。
+
+  Src/zsh.h  +4 -0
+
+diff --git a/Src/zsh.h b/Src/zsh.h
+index 8fab0eb28..dec7fa079 100644
+--- a/Src/zsh.h
++++ b/Src/zsh.h
+@@ -3329,7 +3329,11 @@ typedef wint_t convchar_t;
+ 
+ /* Convert character or string to wide character or string */
+ #define ZWC(c)	L ## c
++#ifdef _WIN32
++#define ZWS(s)	U ## s	/* wchar_t is char32_t: see winzsh_compat.h */
++#else
+ #define ZWS(s)	L ## s
++#endif
+ 
+ /*
+  * Test for a combining character.

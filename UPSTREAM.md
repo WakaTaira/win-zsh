@@ -1,0 +1,128 @@
+# UPSTREAM.md — 上流追従の手順と記録
+
+本家 zsh への変更は `patches/` のパッチ列だけで管理する。`upstream/zsh/` は「公式リポジトリの clone にパッチを当てた作業ツリー」であり、ローカルコミットは作成しない。
+
+- **基準版**：`zsh-5.9.3`（`b028730f2476139d657ff4e329ff5c9a6f9781f7`）。`patches/BASE` に記録している
+- **変更量**：21 ファイル、+260 行 / -101 行（基準版に対するパッチ 10 本の合計）
+- **構成方針**：Windows 固有の処理は `win32/`（互換層）に置く。本家の `Test/` は変更していない
+
+## 1. 新しい版へ追従する
+
+```powershell
+python scripts/sync_upstream.py try zsh-5.9.4 --test   # 1. 別ディレクトリで試す
+python scripts/sync_upstream.py adopt zsh-5.9.4        # 2. 問題なければ基準版を更新する
+pwsh scripts/build.ps1; pwsh scripts/test.ps1          # 3. 本体を作り直して検査する
+```
+
+- `try` は公式リポジトリから `fetch` し、`build/sync/zsh-<版>` に作業ツリーを取り出してパッチ（`patches/pending/` を含む）を当て、`build/sync/build-<版>` でビルドと検査まで行う。`upstream/zsh/` には触れない。タグ以外に `origin/master` などのブランチやコミットも指定できる。
+- `adopt` は、現在の `upstream/zsh/` の変更が `patches/` に保存済みであることを `verify` で確かめたうえで、`upstream/zsh/` を新しい版へ移し、パッチ列を書き出し直して `patches/BASE` を更新する。本家に取り込まれたバックポートや `pending/` パッチは自動で整理される。
+
+### パッチが衝突したとき
+
+1. `try` が、衝突したパッチの名前と作業ツリーの場所（`build/sync/zsh-<版>`）を表示して停止する。
+2. その作業ツリー内のコンフリクトマーカー（`<<<<<<<` など）を手動で解消する。各パッチファイルの先頭に記された目的が判断基準になる。
+3. `python scripts/sync_upstream.py try <版> --test --keep` を実行し、手直ししたツリーをそのまま使ってビルドと検査をやり直す。
+4. 検査に通ったら `python scripts/sync_upstream.py adopt <版>` を実行する。解消した内容が `patches/` のパッチ列へ反映される。
+
+### ビルドや検査が失敗したとき
+
+| 症状 | 確認・修正する場所 |
+|---|---|
+| 未宣言の関数でコンパイルが止まる | 本家が新しい POSIX 関数を使い始めた。`win32/include/` に宣言、`win32/src/` に実装を追加する |
+| `config.h` の定義が足りない | `win32/include/config.h`（`configure` の生成物に相当する手書きの構成定義） |
+| モジュールの追加・削除 | `scripts/gen_zsh_code.py` の `EXCLUDED_MODULES`。除外一覧に無いモジュールは自動で静的リンクされる |
+| `C:/...` を相対パスと誤認する | 新しく追加された `== '/'` 判定。`IS_ABSPATH` に置き換える（`0008-absolute-paths`） |
+| 検査が途中で止まる（ハング） | `python tools/stackdump.py <PID>` で停止位置のスタックを関数名付きで確認する（共有メモリ状態は `python tools/shmdump.py`） |
+
+## 2. 本家ソースへの変更を編集するとき
+
+`upstream/zsh/` 内のファイルを編集した後は、以下のコマンドでパッチ列へ書き出し、整合性を検証する。
+
+```powershell
+python scripts/sync_upstream.py export   # upstream/zsh の変更を主題別のパッチへ書き出す
+python scripts/sync_upstream.py verify   # 基準版 + patches/ が upstream/zsh と一致するか検査する
+```
+
+- `export` は `scripts/sync_upstream.py` 内の `TOPICS` 定義に従って hunk ごとに主題を自動分類する。どの主題にも一致しない変更があると停止するため、必要に応じて `TOPICS` に分類規則と理由を追加する。
+- 基準版にはまだ存在しないコード（`master` で新設された関数など）に対する変更は `patches/pending/` に置く。`try` の実行時のみ適用され、対象コードが存在しない版では見送られる。基準版を更新した際、通常パッチ列へ吸収されたものは `adopt` 時に自動削除される。
+
+## 3. パッチ一覧
+
+| パッチ | ファイル数 | 行数 | 目的 |
+|---|---|---|---|
+| `0001-path-macros` | 1 | +10 -0 | 絶対パスとドライブ名を判定するマクロ `IS_ABSPATH` / `IS_WIN_DRIVE`。Windows 以外では従来の `'/'` 判定と同じ式になる |
+| `0002-utf32-literals` | 1 | +4 -0 | `wchar_t` を 32bit（`char32_t`）で扱うためのワイド文字列リテラル接頭辞（`U"..."`） |
+| `0003-llp64-pointers` | 3 | +16 -16 | ポインタを `long`（64bit Windows の LLP64 では 32bit）へ格納している箇所を `intptr_t` / `uintptr_t` に修正する |
+| `0004-runtime-init` | 1 | +3 -0 | `main()` の先頭で互換層（`wzsh_runtime_init`）を初期化する |
+| `0005-crlf-input` | 2 | +25 -0 | CRLF 改行のスクリプト・関数ファイルと、CRLF を出力する外部プログラムの出力を受け入れる |
+| `0006-executable-lookup` | 2 | +21 -6 | 実行ビットの代わりに拡張子（`.exe` `.com` `.cmd` `.bat`）でコマンドを探索・ハッシュ登録する |
+| `0007-exec-hooks` | 1 | +8 -0 | プロセス置換の名前付きパイプパス生成と、組み込みコマンドだけのループでのシグナル配送フック |
+| `0008-absolute-paths` | 9 | +139 -59 | 先頭 `'/'` の絶対パス判定を `IS_ABSPATH` に置き換え、ドライブ文字をルートとして扱う |
+| `0009-shell-functions` | 5 | +5 -5 | 付属シェル関数（補完・ユーティリティ）での絶対パス判定に `C:/` 形式を認める |
+| `0010-upstream-read-fix` | 2 | +29 -15 | 本家 `workers/52468` の先取り。5.9.3 の `read -s` で入力が画面にエコーされる本家の不具合を修正する。取り込み済みの版には適用せず、`adopt` 時に自動除外される |
+| `pending/9001-master-getmypath` | 1 | +1 -1 | 5.9.3 より後に追加された `getmypath()`（`$ZSH_EXEPATH` 算出）の絶対パス判定を `IS_ABSPATH` にする |
+
+上流の更新時に最も衝突しやすいのは `0008-absolute-paths` だが、機械的な条件式の置き換えであるため、衝突解消はほぼ「同様の `IS_ABSPATH` 判定に揃える」だけで済む。
+
+## 4. クリーン環境からの構築手順
+
+必要なツール：MinGW-w64 GCC、CMake、Ninja、Python 3.10 以降、Git、PowerShell 7。管理者権限は不要である。
+
+```powershell
+git clone --config core.autocrlf=false https://github.com/zsh-users/zsh.git upstream/zsh
+python scripts/sync_upstream.py apply
+pwsh scripts/build.ps1
+```
+
+ビルドすると `build/bin/zsh.exe` と `build/share/zsh/functions/` が生成される。両者の相対的な位置関係を保てば、任意の場所へ移動して動作させることができる（普段使いの場所への配置には `pwsh scripts/install.ps1` も利用できる）。
+
+なお、`pwsh scripts/build.ps1 -Clean` は `build/` ディレクトリ全体を削除する（`build/sync/` や動作確認用の `build/compat/` も含めて削除されるため注意）。
+
+## 5. 動作確認の記録
+
+- **確認日**：2026-12-22
+- **確認環境**：Windows 11 Home (Build 26300)、`x86_64-w64-mingw32-gcc` 15.2.0
+
+| 検査項目 | 5.9.3（基準版） | master `9f2a94f1a`（1162 コミット先） |
+|---|---|---|
+| パッチの適用 | 10 本すべて適用 | 衝突なし（`0008` のみ 3-way マージ、`0010` は取り込み済みでスキップ）＋ `pending` 1 本 |
+| 公式テスト（スイート） | 合格 54 / 失敗 8 / スキップ 3 / 停止 0 | 合格 67 / 失敗 9 / スキップ 3 / 停止 2 |
+| 公式テスト（ケース） | 成功 2085 / 失敗 15（すべて既知） | 成功 2779 / 失敗 16（途中停止する 2 スイートの分だけ成功数は実行ごとに変動） |
+| 対話テスト（ConPTY 経由 19 項目） | 全合格 | 全合格 |
+
+### master で停止（タイムアウト）したことのあるスイート
+
+1 回の全体実行で停止するのは 2 スイート前後である。
+
+- **W02jobs**：外部の `sh` が自分自身を停止させる検査。MSYS プロセスのシグナルは互換層へ届かないため停止する。
+- **X03zlebindkey**（散発）：検査冒頭の `stty ... susp undef` が `zpty` 内の外部コマンドからは効かず、`^Z` が停止シグナル（`SIGTSTP`）として扱われることがある。`susp` を最初から無効化した一時ビルドでは 75 回中 0 回の停止だった。同じ原因により、同じ仕組みを使う **X02zlevi** と **X05zleincarg** も停止することがある（X05 は 16 回中 2 回）。
+- **X01zleemacs**（散発）：30 回中 2 回ほど、貼り付けの取り消し（undo）検査で停止する。原因は未特定。`^Z` を使わない検査であるため、上記とは別原因の可能性がある。
+
+なお、スキップ 3 スイートは、特権ユーザー前提の検査および除外モジュール（`zsh/pcre`、`zsh/db/gdbm`）の検査である。
+
+### その他の動作確認
+
+- **oh-my-zsh**（`robbyrussell` テーマ、`git`・`zsh-autosuggestions`・`zsh-syntax-highlighting` 有効）：ディレクトリ移動 40 回で Git ブランチ表示の欠落 0 回
+- **pure** プロンプト：ブランチ名・変更有無・コマンド実行時間を正常表示。依存する **zsh-async** の付属テストスイートも合格
+- **強制終了耐性**：`fork()` と外部プログラム起動の最中を狙ってプロセスツリーごと 200 回強制終了し、残留（孤児）プロセス 0 件（`tests/repro/kill_during_fork.py`）
+
+### 個別の再現試験（`tests/repro/`）
+
+過去に修正した個別の不具合・境界条件を単体で検証するスクリプト群を `tests/repro/` に置いている。実行方法と期待値は各ファイルの先頭コメントに記載している。
+
+### 既知の失敗管理
+
+Windows の仕様上避けられない公式テストの失敗は、`tests/expected_failures.json` にスイート名・テストケース名・理由を 1 件ずつ記録している。`scripts/test.ps1`（`run_tests.py --check`）は、この一覧に無い新規の失敗またはタイムアウトが発生した場合に終了コード `1` を返す。Windows 上の制約と代替手段は [DESIGN.md](DESIGN.md) の 5 章を参照。
+
+## 6. 取得物の出所
+
+| 取得物 | 出所 | 確認した版・コミット |
+|---|---|---|
+| zsh | https://github.com/zsh-users/zsh | `zsh-5.9.3`（基準版）/ 追従確認は `master` `9f2a94f1a`（2026-12-21） |
+| oh-my-zsh | https://github.com/ohmyzsh/ohmyzsh | `0893db3e715c` |
+| zsh-autosuggestions | https://github.com/zsh-users/zsh-autosuggestions | `85919cd1ffa7` |
+| zsh-syntax-highlighting | https://github.com/zsh-users/zsh-syntax-highlighting | `0c549153c86f` |
+| zsh-async | https://github.com/mafredri/zsh-async | `ee1d11b68c38` |
+| pure | https://github.com/sindresorhus/pure | `d88d3653f578` |
+
+`zsh` 以外の取得物は動作確認のみに使用した（`build/compat/`）。ビルド成果物には含まれない。

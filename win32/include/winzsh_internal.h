@@ -1,0 +1,337 @@
+/*
+ * winzsh_internal.h - Win32/NT POSIX 互換層 (shim) 内部共有ヘッダ
+ */
+#ifndef WINZSH_INTERNAL_H
+#define WINZSH_INTERNAL_H
+
+#define WINZSH_SHIM_IMPL 1
+#define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0A00
+#define NTDDI_VERSION 0x0A000006
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <winioctl.h>
+#include "winzsh_compat.h"
+
+/* --- NT カーネル未公開 API 型定義 --- */
+typedef LONG NTSTATUS;
+#define STATUS_SUCCESS        ((NTSTATUS)0x00000000L)
+#define STATUS_PROCESS_CLONED ((NTSTATUS)0x00000129L)
+
+#define RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES  0x00000002
+
+typedef struct _WZSH_CLIENT_ID {
+    HANDLE UniqueProcess;
+    HANDLE UniqueThread;
+} WZSH_CLIENT_ID;
+
+typedef struct _WZSH_SECTION_IMAGE_INFORMATION {
+    PVOID TransferAddress;
+    ULONG ZeroBits;
+    SIZE_T MaximumStackSize;
+    SIZE_T CommittedStackSize;
+    ULONG SubSystemType;
+    ULONG SubSystemVersion;
+    ULONG GpValue;
+    USHORT ImageCharacteristics;
+    USHORT DllCharacteristics;
+    USHORT Machine;
+    BOOLEAN ImageContainsCode;
+    UCHAR ImageFlags;
+    ULONG LoaderFlags;
+    ULONG ImageFileSize;
+    ULONG CheckSum;
+} WZSH_SECTION_IMAGE_INFORMATION;
+
+typedef struct _WZSH_RTL_USER_PROCESS_INFORMATION {
+    ULONG Length;
+    HANDLE ProcessHandle;
+    HANDLE ThreadHandle;
+    WZSH_CLIENT_ID ClientId;
+    WZSH_SECTION_IMAGE_INFORMATION ImageInformation;
+} WZSH_RTL_USER_PROCESS_INFORMATION;
+
+typedef NTSTATUS (NTAPI *PFN_RtlCloneUserProcess)(
+    ULONG ProcessFlags,
+    PSECURITY_DESCRIPTOR ProcessSecurityDescriptor,
+    PSECURITY_DESCRIPTOR ThreadSecurityDescriptor,
+    HANDLE DebugPort,
+    WZSH_RTL_USER_PROCESS_INFORMATION *ProcessInformation
+);
+typedef NTSTATUS (NTAPI *PFN_NtTerminateProcess)(HANDLE ProcessHandle, NTSTATUS ExitStatus);
+typedef NTSTATUS (NTAPI *PFN_NtSuspendProcess)(HANDLE ProcessHandle);
+typedef NTSTATUS (NTAPI *PFN_NtResumeProcess)(HANDLE ProcessHandle);
+typedef NTSTATUS (NTAPI *PFN_NtQueryPerformanceCounter)(PLARGE_INTEGER Counter, PLARGE_INTEGER Frequency);
+typedef NTSTATUS (NTAPI *PFN_NtQueryInformationFile)(HANDLE FileHandle, PVOID IoStatusBlock,
+    PVOID FileInformation, ULONG Length, int FileInformationClass);
+
+extern PFN_RtlCloneUserProcess g_RtlCloneUserProcess;
+extern PFN_NtTerminateProcess   g_NtTerminateProcess;
+extern PFN_NtSuspendProcess     g_NtSuspendProcess;
+extern PFN_NtResumeProcess      g_NtResumeProcess;
+extern PFN_NtQueryInformationFile g_NtQueryInformationFile;
+extern PFN_NtQueryPerformanceCounter g_NtQueryPerformanceCounter;
+
+/* --- ファイルディスクリプタ・メタデータ --- */
+#define WZSH_MAX_FDS 2048
+
+typedef enum {
+    WZSH_FD_NONE = 0,
+    WZSH_FD_FILE,
+    WZSH_FD_PIPE,
+    WZSH_FD_CONSOLE_IN,
+    WZSH_FD_CONSOLE_OUT,
+    WZSH_FD_DEVNULL,
+    WZSH_FD_DEV_ZERO,
+    WZSH_FD_DEV_FULL,
+    WZSH_FD_DEV_RANDOM,
+    WZSH_FD_FIFO_SERVER,
+    WZSH_FD_PTY_MASTER,
+    WZSH_FD_PTY_SLAVE,
+    WZSH_FD_SOCKET
+} wzsh_fd_type_t;
+
+typedef struct {
+    wzsh_fd_type_t type;
+    int cloexec;
+    int fl_flags;
+    int pty_id;
+    void *extra;
+} wzsh_fd_meta_t;
+
+extern wzsh_fd_meta_t g_fd_meta[WZSH_MAX_FDS];
+
+/* --- セッション共有メモリプロセステーブル --- */
+#define WZSH_MAX_PROCS 512
+
+typedef enum {
+    WZSH_PROC_UNUSED = 0,
+    WZSH_PROC_RUNNING = 1,
+    WZSH_PROC_STOPPED = 2,
+    WZSH_PROC_EXITED  = 3,
+    WZSH_PROC_SIGNALED = 4
+} wzsh_proc_state_t;
+
+typedef struct {
+    volatile LONG in_use;
+    DWORD pid;
+    DWORD ppid;
+    DWORD pgid;
+    DWORD win32_exec_pid;           /* execve() で置き換わった実プロセスの PID (未 exec なら 0) */
+    volatile int exec_is_shell;     /* exec 先が win-zsh 自身で、このスロットの身元を引き継いでいる */
+    volatile int exec_new_group;    /* CREATE_NEW_PROCESS_GROUP で起動した (端末の Ctrl-C が届かない) */
+    volatile DWORD suspended_pid;   /* NtSuspendProcess で直接止めた zsh プロセスの実 PID (Job 単位の停止なら 0) */
+    volatile int state;
+    volatile int exit_code;
+    volatile int term_sig;
+    volatile int stop_sig;
+    volatile int stop_reported;
+    volatile int cont_reported;
+    volatile uint64_t pending_sigs;
+    volatile uint64_t ignored_sigs;
+    volatile uint64_t caught_sigs;
+    LONG birth_seq;                 /* 生成順。fifo_seq と同じ列から採番する */
+    volatile int fifo_waiting;      /* 自分が中身を担うプロセス置換を、相手が開くのを待っている */
+    uint64_t utime_100ns;           /* 自身と待ち終えた子孫の CPU 時間 */
+    uint64_t stime_100ns;
+} wzsh_proc_slot_t;
+
+/* zpty 用の擬似端末 (shim_pty.c) */
+#define WZSH_MAX_PTYS 16
+typedef struct {
+    volatile int id;                /* 0 = 未使用 */
+    DWORD owner_pid;                /* マスターを開いたプロセス */
+    volatile DWORD fg_pgid;
+    volatile LONG eof_count;        /* 空行での ^D により、スレーブへ報告すべき EOF の数 */
+    struct termios tio;
+    struct winsize ws;
+    uint32_t line_len;              /* カノニカルモードで組み立て中の行 */
+    unsigned char line[4096];
+} wzsh_pty_t;
+
+typedef struct {
+    uint32_t magic;
+    volatile LONG lock;             /* 0 = 未取得、それ以外 = 保持者の実 PID */
+    volatile LONG fifo_seq;
+    DWORD root_pid;
+    DWORD console_owner_pid;
+    volatile DWORD fg_pgid;
+    uint64_t sentinel_write;        /* 全 zsh プロセスが同じ値で継承しているセンチネルのハンドル値 */
+    volatile DWORD broker_pid;
+    wchar_t broker_pipe[128];
+    wchar_t shm_name[128];
+    wzsh_proc_slot_t procs[WZSH_MAX_PROCS];
+    uint32_t pty_serial;
+    wzsh_pty_t ptys[WZSH_MAX_PTYS];
+} wzsh_shm_t;
+
+/* 異なるビルドの zsh.exe が同じセッションへ接続しないよう、構造体サイズを識別子へ含める */
+#define WZSH_SHM_MAGIC (0x575A0000U ^ (uint32_t)sizeof(wzsh_shm_t))
+
+/* --- Spawn Broker RPC パケット --- */
+#define WZSH_BROKER_MAX_HANDLES 64
+#define WZSH_CMDLINE_MAX        32767   /* CreateProcessW の上限 (wchar_t 数、終端込み) */
+
+typedef enum {
+    WZSH_BROKER_REQ_SPAWN   = 1,
+    WZSH_BROKER_REQ_KILL    = 2,
+    WZSH_BROKER_REQ_SUSPEND = 3,
+    WZSH_BROKER_REQ_RESUME  = 4
+} wzsh_broker_op_t;
+
+typedef struct {
+    uint32_t op;
+    DWORD requester_pid;            /* ハンドルを複製する相手の実 PID */
+    DWORD job_key;                  /* Job Object の識別子 (exec ラッパのスロット PID) */
+    uint32_t new_group;
+    int sig;
+    uint64_t h_stdin;
+    uint64_t h_stdout;
+    uint64_t h_stderr;
+    uint32_t extra_handle_count;
+    uint64_t extra_handles[WZSH_BROKER_MAX_HANDLES];
+    int32_t extra_fds[WZSH_BROKER_MAX_HANDLES];     /* extra_handles に対応する FD 番号 (3 以上) */
+    wchar_t app_path[1024];
+    wchar_t cwd[1024];
+    uint32_t cmdline_len;
+    uint32_t env_wchars;
+    /* 続けて cmdline (wchar_t[cmdline_len]) + env_block (wchar_t[env_wchars]) を送信 */
+} wzsh_broker_req_hdr_t;
+
+typedef struct {
+    DWORD win32_err;
+    DWORD child_pid;
+    uint64_t h_process_in_requester;
+} wzsh_broker_resp_t;
+
+/* --- グローバルランタイム状態 --- */
+extern wzsh_shm_t *g_shm;
+extern HANDLE g_shm_handle;
+extern HANDLE g_sentinel_write;
+extern HANDLE g_my_sig_event;
+extern DWORD g_my_pid;              /* POSIX としての PID ($$)。exec で起動された zsh ではラッパの PID を引き継ぐ */
+extern DWORD g_real_pid;            /* Win32 としての実 PID */
+extern DWORD g_main_tid;            /* zsh 本体が動くスレッド。シグナルハンドラはこのスレッドでのみ実行する */
+extern wzsh_proc_slot_t *g_my_slot;
+extern DWORD g_my_ppid;
+extern DWORD g_my_pgid;
+extern int g_is_forked_child;
+extern wchar_t g_self_exe_w[MAX_PATH];
+extern char g_self_exe_posix[MAX_PATH * 3];
+extern char g_share_functions_posix[MAX_PATH * 3];
+
+/* 直接追跡中の子プロセスハンドル配列 (waitpid / SIGCHLD 高速検知用) */
+#define WZSH_MAX_DIRECT_CHILDREN 256
+typedef struct {
+    DWORD pid;
+    HANDLE hProcess;
+} wzsh_child_handle_t;
+
+extern wzsh_child_handle_t g_children[WZSH_MAX_DIRECT_CHILDREN];
+
+/* --- 内部ヘルパー関数群 --- */
+void wzsh_shm_lock(void);
+void wzsh_shm_unlock(void);
+wzsh_proc_slot_t *wzsh_shm_find_proc(DWORD pid);
+wzsh_proc_slot_t *wzsh_shm_alloc_proc(DWORD pid, DWORD ppid, DWORD pgid);
+void wzsh_shm_disown_children(DWORD ppid);
+HANDLE wzsh_open_signal_event(DWORD pid, int create);
+void wzsh_notify_pid_event(DWORD target_pid);
+
+int wzsh_utf8_to_wide(const char *utf8, wchar_t *wbuf, int wbuf_cap);
+wchar_t *wzsh_utf8_dup_wide(const char *utf8);
+char *wzsh_wide_dup_utf8(const wchar_t *wide);
+int wzsh_wide_to_utf8(const wchar_t *wide, char *ubuf, int ubuf_cap);
+void wzsh_slashes_to_posix(char *p);
+void wzsh_time_init(void);
+void wzsh_env_init(void);
+void wzsh_children_cpu_times(struct timeval *utime, struct timeval *stime);
+wchar_t *wzsh_build_env_block(char *const envp[], uint32_t *out_wchars);
+
+
+typedef enum {
+    WZSH_PATH_NORMAL = 0,
+    WZSH_PATH_DEV_NULL,
+    WZSH_PATH_DEV_TTY,
+    WZSH_PATH_DEV_FD,
+    WZSH_PATH_FIFO
+} wzsh_special_path_t;
+
+wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd);
+void wzsh_win32_to_posix(const wchar_t *wpath, char *out, int out_cap);
+void wzsh_win32_err_to_errno(DWORD err);
+
+int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val);
+int wzsh_broker_call_job_op(uint32_t op, DWORD job_key, int sig);
+HANDLE wzsh_broker_connect(void);
+
+void wzsh_fd_init_stdio(void);
+int wzsh_fd_has_console(void);
+void wzsh_fd_release_console(void);
+void wzsh_fd_rebind_console_after_fork(void);
+void wzsh_close_parent_pending_fifos(void);
+int wzsh_release_pending_fifo_by_path(const char *path);
+int wzsh_is_win32_pid_alive(DWORD pid);
+void wzsh_release_created_fifos(void);
+void wzsh_release_orphaned_fifos(void);
+int wzsh_unlink_fifo(const char *path);
+#define WZSH_PROCSUBST_PREFIX "//./pipe/winzsh-proc-"
+#define WZSH_FIFO_NOT_MINE (-2)
+int wzsh_fifo_open_server(const char *path, int flags, int cloexec);
+HANDLE wzsh_fd_get_handle(int fd);
+void wzsh_fd_register(int fd, wzsh_fd_type_t type, int cloexec, int fl_flags);
+
+/* --- 合成デバイス (shim_device.c) --- */
+#define WZSH_DEVICE_NOT_MINE (-2)
+wzsh_fd_type_t wzsh_device_type(const char *path);
+int wzsh_is_device_type(wzsh_fd_type_t type);
+int wzsh_device_open(const char *path, int flags, int cloexec);
+ssize_t wzsh_device_read(wzsh_fd_type_t type, void *buf, size_t count);
+ssize_t wzsh_device_write(wzsh_fd_type_t type, size_t count);
+HANDLE wzsh_device_feed_create(HANDLE *out_read);
+void wzsh_device_feed_run(wzsh_fd_type_t type, HANDLE hWrite, HANDLE hChild);
+
+int wzsh_create_pipe_pair(const wchar_t *name, HANDLE *out_read, HANDLE *out_write);
+void wzsh_wait_poll_tick(unsigned idle);
+int wzsh_fcntl_lock(int fd, int cmd, const struct flock *fl);
+void wzsh_lock_on_close(int fd);
+
+/* --- 擬似端末 (shim_pty.c) --- */
+#define WZSH_PTY_NOT_MINE   (-2)
+#define WZSH_CTTY_CONSOLE   0       /* 制御端末は Win32 コンソール */
+#define WZSH_CTTY_NONE      (-1)    /* setsid() 直後で制御端末なし */
+extern int g_ctty;                  /* 上記のいずれか、または擬似端末の id */
+wzsh_pty_t *wzsh_pty_from_fd(int fd);
+int wzsh_pty_index(const wzsh_pty_t *pty);
+int wzsh_pty_open(const char *path, int flags);
+HANDLE wzsh_pty_dup_slave_handle(int fd, int for_write);
+void wzsh_pty_release_slaves_after_fork(void);
+void wzsh_pty_init_forked_child(void);
+void wzsh_pty_on_close(int fd);
+void wzsh_pty_adopt_stdio(void);
+ssize_t wzsh_pty_master_read(int fd, void *buf, size_t count);
+ssize_t wzsh_pty_master_write(int fd, const void *buf, size_t count);
+ssize_t wzsh_pty_slave_read(int fd, void *buf, size_t count);
+ssize_t wzsh_pty_slave_write(int fd, const void *buf, size_t count);
+int wzsh_pty_readable(int fd);
+void wzsh_pty_discard_input(int fd);
+void wzsh_default_termios(struct termios *tio);
+
+void wzsh_signal_init_process(void);
+void wzsh_signal_reset_after_fork(void);
+int wzsh_check_signals(void);
+void wzsh_post_signal_to_self(int sig);
+void wzsh_reap_direct_children_nonblocking(void);
+int wzsh_is_reaped_child(DWORD pid);
+int wzsh_peek_console_ctrl_z(void);
+
+ssize_t wzsh_console_read(int fd, void *buf, size_t count);
+ssize_t wzsh_console_write(int fd, const void *buf, size_t count);
+int wzsh_console_input_ready(HANDLE hConIn);
+void wzsh_console_discard_input(void);
+void wzsh_term_init(void);
+void wzsh_term_restore(void);
+
+#endif /* WINZSH_INTERNAL_H */

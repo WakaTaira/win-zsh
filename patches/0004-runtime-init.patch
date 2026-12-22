@@ -1,0 +1,19 @@
+0004-runtime-init
+
+main() の先頭で互換層を初期化する。
+
+  Src/main.c  +3 -0
+
+diff --git a/Src/main.c b/Src/main.c
+index bad698ee7..557970ea6 100644
+--- a/Src/main.c
++++ b/Src/main.c
+@@ -90,5 +90,8 @@ cygwin_premain0 (int argc, char **argv, void *myself)
+ int
+ main(int argc, char **argv)
+ {
++#ifdef _WIN32
++    wzsh_runtime_init(&argc, &argv);
++#endif
+     return (zsh_main(argc, argv));
+ }

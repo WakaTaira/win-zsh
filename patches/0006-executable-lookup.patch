@@ -1,0 +1,57 @@
+0006-executable-lookup
+
+実行ビットの代わりに拡張子 (.exe .com .cmd .bat) でコマンドを見つける。
+
+  Src/exec.c  +4 -0
+  Src/hashtable.c  +17 -6
+
+diff --git a/Src/exec.c b/Src/exec.c
+index 5b4370441..e4726cde3 100644
+--- a/Src/exec.c
++++ b/Src/exec.c
+@@ -997,6 +997,10 @@ iscom(char *s)
+     struct stat statbuf;
+     char *us = unmeta(s);
+ 
++#ifdef _WIN32
++    if (wzsh_has_win32_executable(us))
++	return 1;
++#endif
+     return (access(us, X_OK) == 0 && stat(us, &statbuf) >= 0 &&
+ 	    S_ISREG(statbuf.st_mode));
+ }
+diff --git a/Src/hashtable.c b/Src/hashtable.c
+index 75b06c4ad..a74c3001e 100644
+--- a/Src/hashtable.c
++++ b/Src/hashtable.c
+@@ -683,13 +683,24 @@ hashdir(char **dirp)
+ 		zsfree(fname);
+ 	}
+ #if defined(_WIN32) || defined(__CYGWIN__)
+-	/* Hash foo.exe as foo, since when no real foo exists, foo.exe
+-	   will get executed by DOS automatically.  This quiets
+-	   spurious corrections when CORRECT or CORRECT_ALL is set. */
++	/* Hash foo.exe (and PATHEXT scripts on Win32) as foo, since when no
++	   real foo exists, foo.exe will get executed automatically. */
+ 	if ((exe = strrchr(fn, '.')) &&
+-	    (exe[1] == 'E' || exe[1] == 'e') &&
+-	    (exe[2] == 'X' || exe[2] == 'x') &&
+-	    (exe[3] == 'E' || exe[3] == 'e') && exe[4] == 0) {
++	    (((exe[1] == 'E' || exe[1] == 'e') &&
++	      (exe[2] == 'X' || exe[2] == 'x') &&
++	      (exe[3] == 'E' || exe[3] == 'e'))
++#ifdef _WIN32
++	     || ((exe[1] == 'C' || exe[1] == 'c') &&
++		 (exe[2] == 'M' || exe[2] == 'm') &&
++		 (exe[3] == 'D' || exe[3] == 'd'))
++	     || ((exe[1] == 'B' || exe[1] == 'b') &&
++		 (exe[2] == 'A' || exe[2] == 'a') &&
++		 (exe[3] == 'T' || exe[3] == 't'))
++	     || ((exe[1] == 'C' || exe[1] == 'c') &&
++		 (exe[2] == 'O' || exe[2] == 'o') &&
++		 (exe[3] == 'M' || exe[3] == 'm'))
++#endif
++	    ) && exe[4] == 0) {
+ 	    *exe = 0;
+ 	    if (!cmdnamtab->getnode(cmdnamtab, fn)) {
+ 		cn = (Cmdnam) zshcalloc(sizeof *cn);

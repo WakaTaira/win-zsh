@@ -1,0 +1,33 @@
+0007-exec-hooks
+
+プロセス置換に名前付きパイプを使い、組み込みコマンドだけのループでもシグナルを受け取る。
+
+  Src/exec.c  +8 -0
+
+diff --git a/Src/exec.c b/Src/exec.c
+index 5b4370441..e4726cde3 100644
+--- a/Src/exec.c
++++ b/Src/exec.c
+@@ -1426,6 +1434,10 @@ execlist(Estate state, int dont_change_job, int exiting)
+ 	int donedebug;
+ 	int this_donetrap = 0;
+ 	this_noerrexit = 0;
++#ifdef _WIN32
++	/* no asynchronous signals here: give them a chance between commands */
++	wzsh_poll_signals_hook();
++#endif
+ 
+ 	ltype = WC_LIST_TYPE(code);
+ 	csp = cmdsp;
+@@ -5008,7 +5030,11 @@ getoutputfile(char *cmd, char **eptr)
+ static char *
+ namedpipe(void)
+ {
++#ifdef _WIN32
++    char *tnam = dupstring(wzsh_alloc_namedpipe_path());
++#else
+     char *tnam = gettempname(NULL, 1);
++#endif
+ 
+     if (!tnam) {
+ 	zerr("failed to create named pipe: %e", errno);
