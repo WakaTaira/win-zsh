@@ -85,6 +85,15 @@
 - **リサイズ**：`WINDOW_BUFFER_SIZE_EVENT` を検知して `SIGWINCH` を発生させ、`ioctl(TIOCGWINSZ)` で `GetConsoleScreenBufferInfo` の表示領域サイズを返す。
 - **端末能力**：外部ライブラリに依存しない `xterm-256color` 相当の Termcap / Terminfo データベースとパラメータ展開器を内蔵する（`shim_termcap.c`）。既知の端末系統以外の `TERM` 名には「不明」を返し、`TERM` が未設定のときのみ既定値 `xterm-256color` を設定する（空文字列や `dumb` が明示されている場合はそのまま尊重する）。
 
+**起動時の割り当てと `--headless`（`shim_console.c`）**
+
+- **自動割り当ての停止**：通常のコンソールプログラムは、親にコンソールが無いと `main()` より前に OS がウィンドウを作る。後から隠す方式では一瞬表示され、既定の端末が Windows Terminal の場合は隠せない。そこでマニフェスト（`win32/res/zsh.manifest`）の `consoleAllocationPolicy=detached` で自動割り当てを止め、`AllocConsoleWithOptions` で自ら割り当てる。`--headless` ではウィンドウ無し、それ以外では起動元の指定（`CREATE_NO_WINDOW` 等）に従う。親のコンソールを継承できる場合は、どちらも何もしない。
+- **ハンドルの継承**：割り当て後に OS が標準ハンドル欄へ置くハンドルは、継承可能にする。fork 先に同じハンドルが無いと、`FreeConsole()` が同じ値の無関係なハンドルを閉じるおそれがある。
+- **`stdout` の結び直し**：MSVCRT は起動時に標準ハンドルが無いと `stdout` 等を無効な番号に固定し、後から FD 1 を用意しても `print` の出力を捨てる。FD の初期化後に本来の番号へ戻す（`bind_stdio_streams`）。コンソールも無い場合、FD 0〜2 は `NUL` で埋める。
+- **子孫の寿命**：`--headless` では自身を `KILL_ON_JOB_CLOSE` の Job に入れ、ハンドルを非継承で自身だけが持つ。強制終了では Job が閉じて子孫も終了する。通常の終了では直前に設定を外し、バックグラウンドジョブを残す。
+
+`conhost.exe --headless zsh.exe` でもウィンドウは出ないが、終了コードが常に 0 になり、`conhost.exe` を強制終了しても zsh が残る。
+
 ### 3.5 擬似端末（`shim_pty.c`）
 
 `zsh/zpty` 用の擬似端末は **ConPTY ではなく自作実装**である。ConPTY は画面バッファの再描画結果をエスケープシーケンス込みで出力するため、書き込んだバイト列をそのまま読み返す `zpty` の用途（`zsh-async` や補完テスト等）に適さず、クローンした zsh をそのまま内部で走らせることもできないためである。2 本の名前付きパイプと共有メモリ上の `termios` に行規律（エコー、UTF-8 対応の行編集、`^C` / `^\` / `^Z` シグナル生成、`^D`、`ICRNL` / `ONLCR` 等）を組み合わせて実現している。zsh 同士では端末（`/dev/pts/N`）として振る舞うが、外部プログラムからはパイプに見える。

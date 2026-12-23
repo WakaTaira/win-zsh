@@ -267,6 +267,11 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val);
 int wzsh_broker_call_job_op(uint32_t op, DWORD job_key, int sig);
 HANDLE wzsh_broker_connect(void);
 
+/* --- 起動時のコンソール (shim_console.c) --- */
+int wzsh_console_attach(int headless);
+void wzsh_console_init(int *argc, char **argv);
+void wzsh_console_release_descendants(void);
+
 void wzsh_fd_init_stdio(void);
 int wzsh_fd_has_console(void);
 void wzsh_fd_release_console(void);

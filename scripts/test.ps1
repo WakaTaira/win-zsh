@@ -20,5 +20,7 @@ if ($LASTEXITCODE -ne 0) { $failed = 1 }
 if (-not $SkipInteractive) {
     & python (Join-Path $ProjectRoot "tests\test_interactive.py") (Join-Path $FullBuildDir "bin\zsh.exe")
     if ($LASTEXITCODE -ne 0) { $failed = 1 }
+    & python (Join-Path $ProjectRoot "tests\test_headless.py") (Join-Path $FullBuildDir "bin\zsh.exe")
+    if ($LASTEXITCODE -ne 0) { $failed = 1 }
 }
 exit $failed

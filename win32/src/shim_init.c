@@ -559,6 +559,8 @@ int wzsh_runtime_init(int *argc, char ***argv) {
         wchar_t pipe_w[128] = {0};
         wzsh_utf8_to_wide((*argv)[2], pipe_w, 128);
         uint64_t sent_val = _strtoui64((*argv)[3], NULL, 10);
+        /* コンソールの無いセッションでも、起動するコマンドごとにウィンドウが開かないようにする */
+        wzsh_console_attach(1);
         int rc = wzsh_run_broker_main(pipe_w, sent_val);
         ExitProcess((UINT)rc);
     }
@@ -568,6 +570,7 @@ int wzsh_runtime_init(int *argc, char ***argv) {
      * リンカ指定 (--stack reserve,commit) で全域をコミット済みにしてある。
      */
     rebuild_utf8_args(argc, argv);
+    wzsh_console_init(argc, *argv);
     wzsh_env_init();
     wzsh_time_init();
 

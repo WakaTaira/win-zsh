@@ -58,7 +58,7 @@ pwsh scripts/build.ps1
 
 ## 検査
 
-公式テストスイート（`Test/*.ztst`）と、ConPTY 経由の対話テストをまとめて実行します。
+公式テストスイート（`Test/*.ztst`）、ConPTY 経由の対話テスト、`--headless` のテストをまとめて実行します。最後のテストでは、最小化されたウィンドウが数秒開きます。
 
 ```powershell
 pwsh scripts/test.ps1
@@ -74,6 +74,9 @@ python scripts/run_tests.py A04 D03
 
 # 対話テストだけを実行する（-k でテスト名絞り込み可）
 python tests/test_interactive.py build/bin/zsh.exe
+
+# --headless と、端末なしでの起動だけを実行する
+python tests/test_headless.py build/bin/zsh.exe
 ```
 
 公式テストの実行には、ビルド時に生成される補助コマンド（`build/bin/ztst_helpers/`）のほか、`cat`・`sort`・`wc` 等の基本的な外部コマンドが `PATH`（または `~/scoop/apps/uutils-coreutils/current`）にあることを前提としています。
@@ -104,6 +107,23 @@ pwsh scripts/install.ps1 -Prefix C:\Tools\win-zsh
 
 起動時に `HOME` が未設定の場合は `USERPROFILE` が使われ、`PATH` は Windows の `;` 区切りから zsh 内部の `:` 区切り（スラッシュ表記）へ自動変換されます。外部プログラムを起動する際は Windows 形式の `PATH` に戻して渡されます。
 
+### ウィンドウを出さずに実行する（`--headless`）
+
+タスクスケジューラなどからスクリプトを動かすときは、先頭の引数に `--headless` を付けます（Windows 11 24H2 以降）。
+
+```powershell
+zsh.exe --headless C:\path\to\script.zsh
+```
+
+- コンソールウィンドウは一度も作られません。スクリプトから起動したコマンドも、見えないコンソールを共有します。
+- 終了コードはそのまま起動元に返ります。
+- `zsh.exe` が強制終了されると（タスクの「停止」を含む）、起動した子孫も終了します。通常の終了では、`&` で残したジョブは動き続けます。
+- 画面への出力は見えません。必要な出力はファイルへリダイレクトしてください。標準入力は、指定がなければ空（EOF）になります。
+- 端末の中で実行した場合は、その端末をそのまま使います。
+- scoop の `shims\zsh.exe` は別のコンソールプログラムのため、経由するとウィンドウが出ます。`scoop\apps\win-zsh\current\bin\zsh.exe` を指定してください。
+
+24H2 より前の Windows では、`--headless` を付けてもウィンドウが表示されます。
+
 ## 主な制約
 
 Windows および NTFS の仕組みに起因する主な制約は以下のとおりです。理由と代替手段の全一覧は [DESIGN.md](DESIGN.md) の 5 章を参照してください。
@@ -120,7 +140,7 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
 検査に合格したビルドから、リリースに添付する zip を作ります。版名は `<本家の版>-windows.<番号>`、タグはその先頭に `v` を付けたものです。
 
 ```powershell
-pwsh scripts/package.ps1 -Version 5.9.3-windows.1
+pwsh scripts/package.ps1 -Version 5.9.3-windows.2
 ```
 
 ## 詳しい文書

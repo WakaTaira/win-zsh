@@ -1,0 +1,2 @@
+// コンソールの自動割り当てを止める宣言 (処理は win32/src/shim_console.c)。1 = 実行ファイル用、24 = RT_MANIFEST
+1 24 "zsh.manifest"

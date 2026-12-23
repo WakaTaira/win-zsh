@@ -75,6 +75,17 @@ static void register_inherited_fd(int fd) {
     _setmode(fd, _O_BINARY);
 }
 
+/*
+ * MSVCRT は、起動時に標準ハンドルが無いと stdin / stdout / stderr を無効な番号に固定する。
+ * そのままでは後から FD を用意しても print 等の出力が捨てられるため、本来の番号へ戻す。
+ */
+static void bind_stdio_streams(void) {
+    FILE *streams[3] = { stdin, stdout, stderr };
+    for (int fd = 0; fd <= 2; fd++) {
+        if (_fileno(streams[fd]) < 0) streams[fd]->_file = fd;
+    }
+}
+
 /* 標準入出力 (FD 0, 1, 2) を用意し、親から引き継いだ FD を登録する */
 void wzsh_fd_init_stdio(void) {
     ZeroMemory(g_fd_meta, sizeof(g_fd_meta));
@@ -86,6 +97,11 @@ void wzsh_fd_init_stdio(void) {
             const wchar_t *dev = (fd == 0) ? L"CONIN$" : L"CONOUT$";
             HANDLE hCon = CreateFileW(dev, GENERIC_READ | GENERIC_WRITE,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+            /* コンソールも無い場合は、後から開くファイルが 0 ～ 2 番に入らないよう NUL で埋める */
+            if (hCon == INVALID_HANDLE_VALUE) {
+                hCon = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+            }
             if (hCon != INVALID_HANDLE_VALUE) {
                 int tmp = _open_osfhandle((intptr_t)hCon, _O_BINARY | (fd == 0 ? _O_RDONLY : 0));
                 if (tmp >= 0) {
@@ -102,6 +118,7 @@ void wzsh_fd_init_stdio(void) {
         if (osf == -1 || osf == -2 || (HANDLE)osf == NULL) continue;
         register_inherited_fd(fd);
     }
+    bind_stdio_streams();
     /* 親から番号付きで引き継いだ FD 3 以降 (CRT が起動時に復元済み) */
     for (int fd = 3; fd < WZSH_MAX_FDS; fd++) {
         if (_get_osfhandle(fd) != -1) register_inherited_fd(fd);

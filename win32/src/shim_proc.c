@@ -301,6 +301,7 @@ static void __attribute__((noreturn)) exit_with_code(DWORD exit_code) {
     if (!g_is_forked_child) wzsh_term_restore();
     wzsh_release_created_fifos();
     publish_exit(exit_code);
+    wzsh_console_release_descendants();
     g_NtTerminateProcess(GetCurrentProcess(), (NTSTATUS)(exit_code & 0xff));
     ExitProcess(exit_code & 0xff);
 }
