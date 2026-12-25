@@ -79,17 +79,22 @@ static SRWLOCK *lock_of_helper(HMODULE ntdll, const BYTE *helper) {
     return acquired && acquired == released && marks_as_held(helper, HELPER_BYTES, acquired) ? acquired : NULL;
 }
 
-/* RtlCloneUserProcess が呼ぶ関数を順に調べる。命令の途中を call と読み違えても、コードの範囲の外は読まない */
+/* address から HELPER_BYTES が、ntdll の実行できる領域に収まっているか調べる */
+static int is_code(HMODULE ntdll, const BYTE *address) {
+    MEMORY_BASIC_INFORMATION info;
+    if (!VirtualQuery(address, &info, sizeof(info)) || info.AllocationBase != (PVOID)ntdll) return 0;
+    if (info.State != MEM_COMMIT || !(info.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY))) return 0;
+    return address + HELPER_BYTES <= (const BYTE *)info.BaseAddress + info.RegionSize;
+}
+
+/* RtlCloneUserProcess が呼ぶ関数を順に調べる。命令の途中を call と読み違えることもあるため、行き先を確かめてから読む */
 static SRWLOCK *find_mrdata_lock(HMODULE ntdll) {
     const BYTE *clone = ntdll_function(ntdll, "RtlCloneUserProcess");
-    MEMORY_BASIC_INFORMATION code;
-    if (!clone || !VirtualQuery(clone, &code, sizeof(code))) return NULL;
-    const BYTE *first = (const BYTE *)code.BaseAddress;
-    const BYTE *last = first + code.RegionSize - HELPER_BYTES;
-    for (const BYTE *p = clone; p < clone + CLONE_SEARCH_BYTES && p < last; p++) {
+    if (!clone) return NULL;
+    for (const BYTE *p = clone; p < clone + CLONE_SEARCH_BYTES; p++) {
         if (*p != OP_CALL) continue;
         const BYTE *helper = relative_target(p + 1, p + BRANCH_BYTES);
-        SRWLOCK *lock = helper >= first && helper <= last ? lock_of_helper(ntdll, helper) : NULL;
+        SRWLOCK *lock = is_code(ntdll, helper) ? lock_of_helper(ntdll, helper) : NULL;
         if (lock) return lock;
     }
     return NULL;
