@@ -115,7 +115,7 @@ wzsh_proc_slot_t *wzsh_shm_find_proc(DWORD pid) {
 uint64_t wzsh_process_start_time(DWORD pid) {
     FILETIME created, exited, kernel, user;
     uint64_t start = 0;
-    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE h = wzsh_open_process(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, pid);
     if (!h) return 0;
     if (WaitForSingleObject(h, 0) == WAIT_TIMEOUT && GetProcessTimes(h, &created, &exited, &kernel, &user)) {
         start = ((uint64_t)created.dwHighDateTime << 32) | created.dwLowDateTime;
@@ -641,6 +641,7 @@ int wzsh_runtime_init(int *argc, char ***argv) {
         fprintf(stderr, "win-zsh: failed to resolve required ntdll APIs\n");
         ExitProcess(1);
     }
+    wzsh_attach_init();
     if (argc && argv && *argc >= 4 && strcmp((*argv)[1], "--winzsh-broker") == 0) {
         wchar_t pipe_w[128] = {0};
         wzsh_utf8_to_wide((*argv)[2], pipe_w, 128);

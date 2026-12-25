@@ -253,21 +253,13 @@ static void init_forked_child(DWORD parent_pid, DWORD parent_real_pid, LONG birt
     wzsh_shm_unlock();
 
     if (g_shm->console_owner_pid != 0 && wzsh_fd_has_console()) {
-        wzsh_fd_release_console();
         if (wzsh_console_forget_ctrl_handler()) {
+            wzsh_fd_release_console();
             wzsh_fd_drop_console();
             g_ctty = WZSH_CTTY_NONE;
             return;
         }
-        /*
-         * つなぎ直す間はハンドラが呼ばれず、Ctrl-C が届くと既定の動作で終了させられる。その間だけ無視する。
-         * シグナルは代表のシェルが共有メモリを通じて配るため、失われない。
-         */
-        SetConsoleCtrlHandler(NULL, TRUE);
-        FreeConsole();
-        if (!AttachConsole(parent_real_pid)) AttachConsole(g_shm->console_owner_pid);
-        wzsh_fd_rebind_console_after_fork();
-        SetConsoleCtrlHandler(NULL, FALSE);
+        wzsh_attach_console_of(parent_real_pid);
     }
 }
 

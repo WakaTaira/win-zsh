@@ -560,7 +560,7 @@ int wzsh_sigsuspend(const sigset_t *mask) {
 /* 単一プロセスの NT 一時停止 / 再開ヘルパー */
 static void suspend_or_resume_win32_pid(DWORD target_pid, int do_suspend) {
     if (target_pid == 0) return;
-    HANDLE hProc = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, target_pid);
+    HANDLE hProc = wzsh_open_process(PROCESS_SUSPEND_RESUME, target_pid);
     if (!hProc) return;
     if (do_suspend) {
         g_NtSuspendProcess(hProc);
@@ -571,7 +571,7 @@ static void suspend_or_resume_win32_pid(DWORD target_pid, int do_suspend) {
 }
 
 static void terminate_win32_pid(DWORD target_pid, int sig) {
-    HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, target_pid);
+    HANDLE hProc = wzsh_open_process(PROCESS_TERMINATE, target_pid);
     if (!hProc) return;
     TerminateProcess(hProc, 128 + (UINT)sig);
     CloseHandle(hProc);
@@ -581,7 +581,7 @@ static void terminate_win32_pid(DWORD target_pid, int sig) {
 static int signal_native_process(DWORD target_pid, int sig) {
     DWORD access = PROCESS_QUERY_LIMITED_INFORMATION;
     if (sig != 0) access |= PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME;
-    HANDLE hProc = OpenProcess(access, FALSE, target_pid);
+    HANDLE hProc = wzsh_open_process(access, target_pid);
     if (!hProc) {
         errno = (GetLastError() == ERROR_ACCESS_DENIED) ? EPERM : ESRCH;
         return -1;

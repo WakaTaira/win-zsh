@@ -524,7 +524,7 @@ static void erase_echo(void) {
  * 表示も消し、次に読む側が表示し直す。まだ読んでいない入力より前へ入れるため、いったん全部を取り出す。
  */
 void wzsh_lineedit_return_input(void) {
-    DWORD queued = 0, got = 0, written = 0;
+    DWORD queued = 0, got = 0;
     if (s_len == 0) return;
     HANDLE hIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              NULL, OPEN_EXISTING, 0, NULL);
@@ -535,7 +535,7 @@ void wzsh_lineedit_return_input(void) {
         if (s_echo) erase_echo();
         DWORD n = line_to_records(records);
         if (queued) wzsh_read_console_nowait(hIn, records + n, queued, &got);
-        WriteConsoleInputW(hIn, records, n + got, &written);
+        wzsh_write_console_input(records, n + got);
         free(records);
         s_len = s_cur = 0;
     }
