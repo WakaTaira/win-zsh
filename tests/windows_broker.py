@@ -227,7 +227,7 @@ def check_busy_starter(exe: Path) -> None:
 ( print sub $sysparams[pid]; await go; $cmd /c echo done ) &
 ( print other $sysparams[pid]; await go; $cmd /c echo bad ) & other=$!
 ( await go; zselect -t 100; kill -TERM $other ) &
-$cmd /c exit; print ready; await go
+$cmd /c exit; print ready; await calc; print busy
 for (( start = SECONDS; SECONDS - start < 12; )) { }
 wait $other; print st $?; wait
 """
@@ -236,6 +236,9 @@ wait $other; print st $?; wait
         peer.wait_line("sub ")
         peer.wait_line("other ")
         kill_broker(peer.process)
+        # 代表が計算に入る前にサブシェルが頼むと、すぐに応じられてしまう
+        signal(peer, "calc")
+        peer.wait_line("busy")
         signal(peer, "go")
         peer.wait_line("done", 25)
         equal(peer.wait_line("st "), "143")

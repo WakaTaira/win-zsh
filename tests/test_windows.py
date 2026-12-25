@@ -54,7 +54,9 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SHOW_ARGS = "import json,sys;sys.stdout.write(json.dumps(sys.argv[1:]))"
 
 
-def zsh(exe: Path, *args: str, **env: str) -> subprocess.CompletedProcess:
+def zsh(
+    exe: Path, *args: str, timeout: float = 30, **env: str
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [str(exe), *args],
         env=os.environ | {"PY": Path(sys.executable).as_posix()} | env,
@@ -62,7 +64,7 @@ def zsh(exe: Path, *args: str, **env: str) -> subprocess.CompletedProcess:
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=30,
+        timeout=timeout,
         creationflags=NO_WINDOW | NORMAL,
     )
 
@@ -329,13 +331,14 @@ def test_process_table_grows(exe: Path) -> None:
     script = """
     zmodload zsh/zselect zsh/parameter
     for i in {1..560}; do
-      C:/Windows/System32/PING.EXE -n 60 127.0.0.1 >/dev/null &
+      C:/Windows/System32/PING.EXE -n 200 127.0.0.1 >/dev/null &
       (( i % 20 )) || zselect -t 10
     done
     print ${#${(M)jobstates:#running*}}
     kill %${(k)^jobstates}; wait; print $#jobstates
     """
-    done = zsh(exe, "-fc", script)
+    # GitHub Actions では、割り当てられる機械によって 1 分以上かかる
+    done = zsh(exe, "-fc", script, timeout=180)
     check((done.stdout.split(), done.stderr), (["560", "0"], ""))
 
 
