@@ -491,6 +491,12 @@ int wzsh_console_input_ready(HANDLE hConIn) {
 static time_t s_last_input_time;
 #define LONG_WAIT_MS 500
 
+/* 端末そのものが消えたか。消えた端末の入力は二度と届かず、待っても戻らない。端末が閉じられるまでは問い合わせない */
+static int is_console_lost(HANDLE hIn) {
+    DWORD mode;
+    return g_shm && g_shm->console_closing && !GetConsoleMode(hIn, &mode);
+}
+
 /*
  * カノニカルモードの read()。行の組み立ては shim_lineedit.c で行い、待つ間もシグナルを処理する。
  */
@@ -501,6 +507,10 @@ static ssize_t read_canonical_line(HANDLE hIn, void *buf, size_t count) {
         if (wzsh_lineedit_ready()) break;
         if (wzsh_check_signals() > 0) {
             errno = EINTR;
+            return -1;
+        }
+        if (is_console_lost(hIn)) {
+            errno = EIO;
             return -1;
         }
         HANDLE waits[2] = { hIn, g_my_sig_event };
@@ -526,6 +536,10 @@ static ssize_t read_console(HANDLE hIn, void *buf, size_t count) {
         while (keybuf_count() == 0) {
             if (wzsh_check_signals() > 0) {
                 errno = EINTR;
+                return -1;
+            }
+            if (is_console_lost(hIn)) {
+                errno = EIO;
                 return -1;
             }
             HANDLE waits[2] = { hIn, g_my_sig_event };

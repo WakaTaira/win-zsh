@@ -560,6 +560,7 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
     }
 
     take_over_programs();
+    wzsh_hangup_watch_console();
 
     /* 既に別の Broker が待ち受けていれば、二重に動かないよう失敗させる */
     HANDLE hPipe = create_broker_pipe_instance(pipe_name, FILE_FLAG_FIRST_PIPE_INSTANCE);

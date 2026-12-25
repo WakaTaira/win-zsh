@@ -175,6 +175,7 @@ typedef struct {
     volatile DWORD ctty_holder;     /* 次の 2 つのハンドルを持つプロセスの実 PID。exec を重ねると pid とは異なる */
     volatile uint64_t ctty_read;    /* 上記の擬似端末のスレーブ側 */
     volatile uint64_t ctty_write;
+    volatile LONG hangup_delivered; /* 終了を求める通知を受け取った */
 } wzsh_proc_slot_t;
 
 /* zpty 用の擬似端末 (shim_pty.c) */
@@ -211,6 +212,7 @@ typedef struct {
     volatile LONG broker_wanted;    /* 自分では起動できない zsh が、起動し直しを求めている */
     volatile LONG console_closing;  /* 端末が閉じられた、または閉じられようとしている */
     volatile LONG termination_forwarded; /* 終了を求める通知を、fork した子へ伝え終えた */
+    volatile LONG hangup_seq;       /* 上記の時点の fifo_seq。それより後に生まれた zsh には伝えない */
     volatile LONG64 last_interrupt; /* 最後に端末の Ctrl-C が届いた時刻 (GetTickCount64) */
     volatile int console_tio_ready; /* console_tio を初期化済み */
     struct termios console_tio;     /* コンソールの端末設定。同じ端末を使う全 zsh プロセスが共有する */
@@ -222,6 +224,11 @@ typedef struct {
     LONG procs_committed;
     wzsh_proc_slot_t procs[];
 } wzsh_shm_t;
+
+/* 端末のクローズなどの通知 (shim_hangup.c) */
+int wzsh_hangup_signal(DWORD ctrl_type, const wzsh_proc_slot_t *target);
+void wzsh_hangup_forward(DWORD ctrl_type, DWORD own_pgid);
+void wzsh_hangup_watch_console(void);
 
 /* 異なるビルドの zsh.exe が同じセッションへ接続しないよう、構造体サイズを識別子へ含める */
 #define WZSH_SHM_BYTES (sizeof(wzsh_shm_t) + WZSH_MAX_PROCS * sizeof(wzsh_proc_slot_t))
@@ -372,7 +379,7 @@ int wzsh_is_shell_path(const wchar_t *path);
 void wzsh_console_settle_exit_reason(DWORD exit_code);
 
 /* --- Broker の起動と接続 (shim_broker_start.c) --- */
-#define WZSH_BROKER_TRIES 3         /* 途中で Broker が落ちたときに、依頼をやり直す回数 */
+#define WZSH_BROKER_TRIES 10        /* 途中で Broker が落ちたときに、別の Broker へ依頼し直す回数 */
 int wzsh_broker_create(void);
 HANDLE wzsh_broker_connect(void);
 void wzsh_broker_wait_lost(void);

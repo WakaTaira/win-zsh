@@ -55,6 +55,7 @@ class Slot(C.Structure):
         ("ctty_holder", W.DWORD),
         ("ctty_read", C.c_uint64),
         ("ctty_write", C.c_uint64),
+        ("hangup_delivered", W.LONG),
     ]
 
 
@@ -102,6 +103,7 @@ class Shm(C.Structure):
         ("broker_wanted", W.LONG),
         ("console_closing", W.LONG),
         ("termination_forwarded", W.LONG),
+        ("hangup_seq", W.LONG),
         ("last_interrupt", C.c_int64),
         ("console_tio_ready", C.c_int),
         ("console_tio", Termios),

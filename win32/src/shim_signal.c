@@ -108,40 +108,6 @@ int wzsh_console_forget_ctrl_handler(void) {
 }
 
 /*
- * 終了を求める通知に対応するシグナル。シャットダウンは、init が全プロセスへ送る SIGTERM に当たる。
- * 対話シェルは SIGTERM を無視するため、systemd と同じく SIGHUP で終わらせる。
- */
-static int signal_for_termination(DWORD ctrl_type, const wzsh_proc_slot_t *target) {
-    int term_ignored = target && (target->ignored_sigs & SIGBIT(SIGTERM));
-    return ctrl_type == CTRL_SHUTDOWN_EVENT && !term_ignored ? SIGTERM : SIGHUP;
-}
-
-/*
- * 前面のグループにいる、fork した zsh へも伝える。OS は、クローンした子には制御イベントを通知しないためである。
- * 外部プログラムと、代表や入れ子の zsh は、自分で通知を受け取るため除く。
- * 通知は入れ子の内側から順に届き、内側が終わると前面のグループも替わる。そのため、最初に受けた zsh が 1 回だけ行う。
- */
-static void forward_termination(DWORD ctrl_type) {
-    static DWORD targets[WZSH_MAX_PROCS];
-    int count = 0;
-    wzsh_shm_lock();
-    DWORD fg = g_shm->fg_pgid ? g_shm->fg_pgid : g_my_pgid;
-    for (int i = 0; i < g_shm->procs_used; i++) {
-        wzsh_proc_slot_t *s = &g_shm->procs[i];
-        if (!wzsh_slot_is_alive(s) || s->pgid != fg || s->win32_exec_pid || s->starter_pid) continue;
-        int sig = signal_for_termination(ctrl_type, s);
-        if (s->ignored_sigs & SIGBIT(sig)) continue;
-        s->pending_sigs |= SIGBIT(sig);
-        targets[count++] = s->pid;
-    }
-    wzsh_shm_unlock();
-    for (int i = 0; i < count; i++) {
-        wzsh_notify_pid_event(targets[i]);
-        wzsh_interrupt_pipe_write(targets[i]);
-    }
-}
-
-/*
  * 端末のクローズ・ログオフ・シャットダウンを処理する。ハンドラが戻ると即座に強制終了されるため、
  * メインスレッドが trap や履歴の保存を終えるまで待つ。OS が待つのは 5 秒までである。
  * どのプロセスも個別に強制終了されるため、代表に限らず、通知を受けた全員が自分へ送る。
@@ -150,8 +116,9 @@ static BOOL handle_termination(DWORD ctrl_type) {
     if (ctrl_type == CTRL_CLOSE_EVENT) InterlockedExchange(&g_shm->console_closing, 1);
     InterlockedExchange(&s_terminating, 1);
     if (!is_superseded_wrapper()) {
-        if (InterlockedExchange(&g_shm->termination_forwarded, 1) == 0) forward_termination(ctrl_type);
-        wzsh_post_signal_to_self(signal_for_termination(ctrl_type, g_my_slot));
+        if (g_my_slot) g_my_slot->hangup_delivered = 1;
+        wzsh_hangup_forward(ctrl_type, g_my_pgid);
+        wzsh_post_signal_to_self(wzsh_hangup_signal(ctrl_type, g_my_slot));
         wzsh_interrupt_pipe_write(g_my_pid);
     }
     Sleep(4000);

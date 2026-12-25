@@ -15,7 +15,15 @@ from ctypes import wintypes as wt
 from pathlib import Path
 
 from conpty import K32, Session
-from peer import alive, descendants, identify, identify_program, terminate, until
+from peer import (
+    Process,
+    alive,
+    descendants,
+    identify,
+    identify_program,
+    terminate,
+    until,
+)
 
 CTRL_LOGOFF, CTRL_SHUTDOWN = 5, 6
 DETACHED_PROCESS = 0x8
@@ -62,6 +70,19 @@ K32.K32EnumProcessModules.argtypes = [
     ct.POINTER(wt.DWORD),
 ]
 K32.K32GetModuleBaseNameW.argtypes = [wt.HANDLE, wt.HMODULE, wt.LPWSTR, wt.DWORD]
+
+
+def console_host(pid: int) -> Process:
+    """pid がつながっている端末の本体 (conhost)。この検査が作ったものであることを確かめて返す。"""
+    query, host = ct.WinDLL("ntdll").NtQueryInformationProcess, ct.c_size_t()
+    query.argtypes = [wt.HANDLE, ct.c_int, ct.c_void_p, wt.ULONG, ct.c_void_p]
+    process = K32.OpenProcess(0x1000, False, pid)
+    query(process, 49, ct.byref(host), ct.sizeof(host), None)
+    K32.CloseHandle(process)
+    found = identify(host.value & ~3)
+    if not found or found not in descendants(identify(os.getpid())):
+        raise AssertionError(f"検査が作った端末ではない: {found}")
+    return found
 
 
 def notify(pid: int, event: int) -> None:
@@ -146,6 +167,11 @@ class Terminal:
         K32.ClosePseudoConsole(self.session._pc)
         self.session._pc = None
 
+    def vanish(self) -> None:
+        """通知を一切送らずに、端末そのものを消す。"""
+        if not terminate(console_host(self.pid)):
+            raise AssertionError("端末を消せない")
+
     def __enter__(self) -> Terminal:
         return self
 
@@ -226,6 +252,39 @@ def check_close_notifies_once(exe: Path) -> None:
             equal((end, t.received()), (end, ["root HUP", "root end"]))
 
 
+def check_lost_terminal(exe: Path) -> None:
+    """端末が通知なしに消えても、どの zsh にも HUP がちょうど 1 回届くこと。
+
+    Windows 11 24H2 より前では、クローズの通知が一部の zsh にだけ届いて端末が消えることがある。
+    """
+    cases = {
+        "script": (["-f", "SCRIPT"], None, "root"),
+        "nested": (["-f", "-i"], "NAME=nested $ZSH_EXE -f $SCRIPT", "nested"),
+        "subshell": (["-f", "-i"], "( NAME=sub; . $SCRIPT )", "sub"),
+    }
+    for name, (args, line, target) in cases.items():
+        with Terminal(exe, *args) as t:
+            if line:
+                t.type(line)
+            t.wait_ready(target)
+            t.vanish()
+            want = [f"{target} HUP", f"{target} external"]
+            equal((name, t.received()), (name, want))
+    with Terminal(exe, "-f", "SCRIPT", script="zmodload zsh/system\n" + STAY) as t:
+        t.wait_ready("root")
+        t.vanish()
+        equal(t.received(), ["root HUP", "root end"])
+
+
+def check_lost_terminal_ends_input(exe: Path) -> None:
+    """HUP を無視している対話シェルも、端末が消えれば、入力の終わりとして終了すること。"""
+    with Terminal(exe, "-f", "-i") as t:
+        t.type("trap '' HUP; print root ready $$ >> $LOG")
+        t.wait_ready("root")
+        t.vanish()
+        equal(t.received(), [])
+
+
 def check_close_while_idle(exe: Path) -> None:
     """プロンプトで待っている対話シェルを閉じると、EXIT の trap を実行し、履歴を保存して終わること。"""
     with Terminal(exe, "-f", "-i") as t:
@@ -269,6 +328,8 @@ CHECKS = [
     check_close,
     check_close_reaches_subshells,
     check_close_notifies_once,
+    check_lost_terminal,
+    check_lost_terminal_ends_input,
     check_close_while_idle,
     check_logoff_and_shutdown,
     check_not_a_gui_process,
