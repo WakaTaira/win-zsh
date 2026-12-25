@@ -127,6 +127,15 @@ def count_lost_interrupts(s: Session, line: str, delays: list[float]) -> int:
     return lost
 
 
+def allowed_losses() -> int:
+    """14 回のうち、取りこぼしを許す回数。
+
+    Windows 11 24H2 より前の conhost は、終わりかけのプログラムに通知を送れないと、残りのプロセスへ送るのをやめる。
+    短いプログラムを繰り返すループでは、その瞬間に当たることがある。zsh の側からは防げない。
+    """
+    return 2 if sys.getwindowsversion().build < 26100 else 0
+
+
 def test_ctrl_c_always_stops_loops(s: Session) -> None:
     """短いプログラムやサブシェルを繰り返すループが、どの瞬間の Ctrl-C でも 1 回で止まること。"""
     exit_now = "C:/Windows/System32/cmd.exe /c exit"
@@ -142,7 +151,7 @@ def test_ctrl_c_always_stops_loops(s: Session) -> None:
     ]
     for line in loops:
         lost = count_lost_interrupts(s, line, [0.2 + i * 0.0037 for i in range(14)])
-        assert lost == 0, f"{lost} 回取りこぼした: {line}"
+        assert lost <= allowed_losses(), f"{lost} 回取りこぼした: {line}"
 
 
 def test_ctrl_c_right_after_start(s: Session) -> None:
@@ -337,8 +346,8 @@ def test_closed_stdin_command_substitution(s: Session) -> None:
 def test_nested_shell(s: Session) -> None:
     s.mark()
     s.send("zsh -f\r")
-    # 画面全体の描き直しと重なると、改行の代わりに空白で行が埋められて届く
-    expect(s, r"[\n ]\S+% ")
+    # 画面全体の描き直しと重なると、改行の代わりに空白で行が埋められて届く。古い conhost は行末の空白を省く
+    expect(s, r"[\n ]\S+%\s")
     s.mark()
     s.send("print nested=$SHLVL; exit 7\r")
     expect(s, r"nested=\d+.*" + PROMPT)
@@ -471,7 +480,8 @@ def test_stty_controls_echo(s: Session) -> None:
     python = Path(sys.executable).as_posix()
     enter(s, f"stty -echo; {python} -c 'print(len(input(chr(62))))'; stty echo", r"\n>")
     s.send("hidden3\r")
-    expect(s, r"\n7")
+    # 古い conhost は、隠した入力の改行を表示しない
+    expect(s, r"[\n>]7")
     enter(s, "stty | grep echo; print shown=$?; read x", r"shown=1")
     s.send("visible\r")
     expect(s, r"visible")
@@ -590,13 +600,21 @@ LINE_EDITS = {
 }
 
 
+def send_in_pieces(s: Session, keys: str) -> None:
+    """キーの並びの途中で切れないよう、小分けに送る。古い conhost は 256 バイトごとに読み、境目の並びを別のキーと解釈する。"""
+    units = re.findall(r"\x1b\[\d*[~A-Z]|.", keys, re.DOTALL)
+    for i in range(0, len(units), 40):
+        s.send("".join(units[i : i + 40]))
+        time.sleep(0.03)
+
+
 def test_line_editing_in_read(s: Session) -> None:
     """read での行編集 (後退・挿入・カーソル移動・行の消去)。折り返しをまたぐ場合を含む。"""
     for keys, expected in LINE_EDITS.items():
         s.mark()
         s.send('read -r x; print -r -- "<$x>"\r')
         time.sleep(0.3)
-        s.send(keys)
+        send_in_pieces(s, keys)
         time.sleep(0.2)
         s.send("\r")
 

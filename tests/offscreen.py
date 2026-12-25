@@ -21,6 +21,7 @@ from ctypes import wintypes
 GENERIC_ALL = 0x10000000
 STARTF_USESTDHANDLES = 0x100
 CREATE_NO_WINDOW = 0x08000000
+TOKEN_ADJUST_PRIVILEGES = 0x20
 CREATE_UNICODE_ENVIRONMENT = 0x400
 INFINITE = 0xFFFFFFFF
 UOI_NAME = 2
@@ -91,11 +92,52 @@ def standard_handles() -> list[int]:
     return handles
 
 
+class TokenPrivilege(ctypes.Structure):
+    """特権を 1 つだけ持つ TOKEN_PRIVILEGES。"""
+
+    _fields_ = [
+        ("count", wintypes.DWORD),
+        ("luid", wintypes.DWORD * 2),
+        ("attributes", wintypes.DWORD),
+    ]
+
+
+def disable_debug_privilege() -> None:
+    """SeDebugPrivilege を、通常の環境と同じ無効の状態にする。
+
+    GitHub Actions では有効になっており、継承した conhost がアクセス権に関係なくどのプロセスも開ける。
+    古い Windows での通知の扱い (win32/src/shim_attach.c) が、利用者の環境とは違う動きになる。
+    """
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    token, privilege = wintypes.HANDLE(), TokenPrivilege(count=1)
+    process = kernel32.GetCurrentProcess()
+    if not (
+        advapi32.LookupPrivilegeValueW(
+            None, "SeDebugPrivilege", ctypes.byref(privilege.luid)
+        )
+        and advapi32.OpenProcessToken(
+            process, TOKEN_ADJUST_PRIVILEGES, ctypes.byref(token)
+        )
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    # 特権を持たない利用者でも成功として返る。その場合は何も変わらない
+    advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(privilege), 0, None, None)
+    kernel32.CloseHandle(token)
+
+
 def run(command: list[str]) -> int:
     """command を見えないウィンドウステーションで実行し、終了コードを返す。"""
     desktop, _handles = create_station()  # ハンドルは子が終わるまで保つ
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    disable_debug_privilege()
     os.environ[MARKER] = "1"
     info, process = StartupInfo(), ProcessInformation()
     info.cb = ctypes.sizeof(info)
