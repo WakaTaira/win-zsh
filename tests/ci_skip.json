@@ -1,0 +1,4 @@
+{
+  "説明": "GitHub Actions の環境では動かない検査。書き方は tests/skips.py を参照",
+  "skips": []
+}

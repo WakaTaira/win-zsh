@@ -1,0 +1,13 @@
+log: builtin
+unset unset
+none=0
+%n has %a %l from %m. 60
+alice
+bob@host
+alice:bob@host:carol%tty1 scalar-special array-special
+0
+0
+0
+0
+0
+unload=0

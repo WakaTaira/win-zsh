@@ -1,0 +1,275 @@
+"""端末のクローズ・ログオフ・シャットダウンの通知が、trap へ届くことの検査 (test_windows.py から呼ぶ)。
+
+クローズは ConPTY を閉じて実際に起こす。ログオフとシャットダウンは起こさず、OS が通知のために対象の
+プロセスで動かすのと同じ kernelbase.dll の CtrlRoutine を、通知の番号を付けて動かす。
+"""
+
+from __future__ import annotations
+
+import ctypes as ct
+import os
+import subprocess
+import sys
+import tempfile
+from ctypes import wintypes as wt
+from pathlib import Path
+
+from conpty import K32, Session
+from peer import alive, descendants, identify, identify_program, terminate, until
+
+CTRL_LOGOFF, CTRL_SHUTDOWN = 5, 6
+DETACHED_PROCESS = 0x8
+# trap の中で外部プログラムも動かし、後始末に使える時間があることを確かめる
+TRAPS = """
+zmodload zsh/system
+for s in HUP TERM; do
+    trap "print $NAME $s >> \\$LOG; \\$PY -c 'print(\\"$NAME external\\")' >> \\$LOG; exit" $s
+done
+print $NAME ready $sysparams[pid] >> $LOG
+while :; do sleep 0.02; done
+"""
+
+# trap を動かしても終わらずに続ける。通知が重複すれば、記録が 2 行になる
+STAY = """
+trap "print $NAME HUP >> \\$LOG" HUP
+print $NAME ready $sysparams[pid] >> $LOG
+# 通知から 4 秒で OS に終わらせられるため、混んでいても遅れない組み込みで待つ
+zmodload zsh/zselect
+for i in {1..60}; do zselect -t 2; done
+print $NAME end >> $LOG
+"""
+
+K32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+K32.OpenProcess.restype = wt.HANDLE
+K32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+K32.GetModuleHandleW.restype = wt.HMODULE
+K32.GetProcAddress.argtypes = [wt.HMODULE, ct.c_char_p]
+K32.GetProcAddress.restype = ct.c_void_p
+K32.CreateRemoteThread.argtypes = [
+    wt.HANDLE,
+    ct.c_void_p,
+    ct.c_size_t,
+    ct.c_void_p,
+    ct.c_void_p,
+    wt.DWORD,
+    ct.c_void_p,
+]
+K32.CreateRemoteThread.restype = wt.HANDLE
+K32.K32EnumProcessModules.argtypes = [
+    wt.HANDLE,
+    ct.POINTER(wt.HMODULE),
+    wt.DWORD,
+    ct.POINTER(wt.DWORD),
+]
+K32.K32GetModuleBaseNameW.argtypes = [wt.HANDLE, wt.HMODULE, wt.LPWSTR, wt.DWORD]
+
+
+def notify(pid: int, event: int) -> None:
+    """OS が送るのと同じ形で、コンソールの制御通知を 1 つのプロセスへ届ける。"""
+    routine = K32.GetProcAddress(K32.GetModuleHandleW("kernelbase.dll"), b"CtrlRoutine")
+    process = K32.OpenProcess(0x1FFFFF, False, pid)
+    thread = K32.CreateRemoteThread(process, None, 0, routine, event, 0, None)
+    if not thread:
+        raise ct.WinError(ct.get_last_error())
+    K32.CloseHandle(thread)
+    K32.CloseHandle(process)
+
+
+def loaded_modules(pid: int) -> set[str]:
+    process = K32.OpenProcess(0x0410, False, pid)
+    modules, need = (wt.HMODULE * 256)(), wt.DWORD()
+    K32.K32EnumProcessModules(process, modules, ct.sizeof(modules), ct.byref(need))
+    names = set()
+    for module in modules[: need.value // ct.sizeof(wt.HMODULE)]:
+        text = ct.create_unicode_buffer(260)
+        K32.K32GetModuleBaseNameW(process, module, text, 260)
+        names.add(text.value.lower())
+    K32.CloseHandle(process)
+    return names
+
+
+class Terminal:
+    """ConPTY の中で zsh を動かし、台本がファイルへ書いた行を集める。console が偽なら、端末の無い状態から起動する。"""
+
+    def __init__(self, exe: Path, *args: str, script: str = TRAPS, console=True):
+        self._dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.log = Path(self._dir.name, "log")
+        path = Path(self._dir.name, "script.zsh")
+        path.write_text(script, "utf-8", newline="\n")
+        env = os.environ | {
+            "PY": Path(sys.executable).as_posix(),
+            "ZSH_EXE": exe.as_posix(),
+            "LOG": self.log.as_posix(),
+            "SCRIPT": path.as_posix(),
+            "NAME": "root",
+        }
+        env.pop("WINZSH_SHM_NAME", None)
+        args = [a.replace("SCRIPT", path.as_posix()) for a in args]
+        self.session = None
+        if console:
+            self.session = Session(str(exe), args, env=env, cwd=self._dir.name)
+            self.pid = self.session.pid
+        else:
+            self._proc = subprocess.Popen(
+                [str(exe), *args],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                creationflags=DETACHED_PROCESS,
+            )
+            self.pid = self._proc.pid
+        self.process = identify(self.pid)
+        self._processes = [self.process]
+
+    def type(self, line: str) -> None:
+        self.session.wait("[%#] ", 20)
+        self.session.send(line + "\r")
+
+    def lines(self) -> list[str]:
+        return self.log.read_text("utf-8").split("\n")[:-1] if self.log.exists() else []
+
+    def wait_ready(self, name: str) -> int:
+        """台本が通知を受け取れる状態になるまで待ち、PID を返す。"""
+        start = f"{name} ready "
+        until(lambda: any(s.startswith(start) for s in self.lines()), start)
+        pid = next(int(s[len(start) :]) for s in self.lines() if s.startswith(start))
+        self._processes.append(identify_program(pid, self.process.born))
+        return pid
+
+    def received(self) -> list[str]:
+        """これまでに記録された行。終わりきる前の書き込みを逃さないよう、すべての zsh の終了を待つ。"""
+        until(lambda: not any(map(alive, self._processes)), "通知を受けても終わらない")
+        return [s for s in self.lines() if " ready " not in s]
+
+    def close(self) -> None:
+        """ウィンドウを閉じるのと同じ通知を、接続中の全プロセスへ送る。"""
+        K32.ClosePseudoConsole(self.session._pc)
+        self.session._pc = None
+
+    def __enter__(self) -> Terminal:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        for process in self._processes:
+            terminate(process)
+        if self.session:
+            self.session.close()
+        self._dir.cleanup()
+
+
+def equal(actual: object, expected: object) -> None:
+    if actual != expected:
+        raise AssertionError(f"期待 {expected!r}、実際 {actual!r}")
+
+
+def check_close(exe: Path) -> None:
+    """端末を閉じると、対話・スクリプト・--headless・入れ子のどれでも HUP の trap が最後まで走ること。"""
+    nested = "cat > $LOG.s <<'E'\n" + TRAPS + "E\nNAME=nested $ZSH_EXE -f $LOG.s"
+    cases = {
+        "script": (["-f", "SCRIPT"], TRAPS, None, "root"),
+        "headless": (["--headless", "-f", "SCRIPT"], TRAPS, None, "root"),
+        "interactive": (["-f", "-i"], TRAPS, ". $SCRIPT", "root"),
+        "nested": (["-f", "-i"], TRAPS, "NAME=nested $ZSH_EXE -f $SCRIPT", "nested"),
+        "nested in script": (["-f", "SCRIPT"], nested, None, "nested"),
+        "subshell": (["-f", "-i"], TRAPS, "( NAME=sub; . $SCRIPT )", "sub"),
+    }
+    for name, (args, script, line, target) in cases.items():
+        with Terminal(exe, *args, script=script) as t:
+            if line:
+                t.type(line)
+            t.wait_ready(target)
+            t.close()
+            want = [f"{target} HUP", f"{target} external"]
+            equal((name, t.received()), (name, want))
+
+
+def as_job(body: str, line: str) -> str:
+    """body をサブシェルで動かす関数 job を用意し、line を実行する台本。"""
+    return f"zmodload zsh/system\njob() {{ NAME=sub\n{body}}}\n{line}"
+
+
+def check_close_reaches_subshells(exe: Path) -> None:
+    """OS が通知しないサブシェルにも、前面のグループにいれば HUP が届くこと。代表の台本でも、入れ子の台本でも同じ。"""
+    lines = [
+        "job & wait",
+        "job | read x",
+        "( job )",
+        "x=$(job)",
+        "job & $PY -c 'import time;time.sleep(20)'",
+    ]
+    for line in lines:
+        for nested in (False, True):
+            args = ["-f", "-i"] if nested else ["-f", "SCRIPT"]
+            with Terminal(exe, *args, script=as_job(TRAPS, line)) as t:
+                if nested:
+                    t.type("$ZSH_EXE -f $SCRIPT")
+                t.wait_ready("sub")
+                t.close()
+                want = ["sub HUP", "sub external"]
+                equal((line, nested, t.received()), (line, nested, want))
+
+
+def check_close_notifies_once(exe: Path) -> None:
+    """HUP の trap は 1 回だけ動くこと。"""
+    for end in ("", " &", " &!"):
+        with Terminal(exe, "-f", "-i", script=as_job(STAY, "( job )")) as t:
+            t.type("$ZSH_EXE -f $SCRIPT" + end)
+            t.wait_ready("sub")
+            t.close()
+            # 背景の台本のサブシェルは前面のグループに居ないため、通知は届かない
+            want = ["sub end"] if end else ["sub HUP", "sub end"]
+            equal((end, t.received()), (end, want))
+        with Terminal(exe, "-f", "-i", script="zmodload zsh/system\n" + STAY) as t:
+            t.type("$ZSH_EXE -f $SCRIPT" + end)
+            t.wait_ready("root")
+            t.close()
+            equal((end, t.received()), (end, ["root HUP", "root end"]))
+
+
+def check_close_while_idle(exe: Path) -> None:
+    """プロンプトで待っている対話シェルを閉じると、EXIT の trap を実行し、履歴を保存して終わること。"""
+    with Terminal(exe, "-f", "-i") as t:
+        t.type(
+            "setopt rcs; HISTFILE=$LOG.hist SAVEHIST=9; TRAPEXIT() { print root EXIT >> $LOG }"
+        )
+        t.type("print root ready $$ >> $LOG")
+        t.wait_ready("root")
+        t.close()
+        equal(t.received(), ["root EXIT"])
+        equal("root ready" in Path(f"{t.log}.hist").read_text("utf-8"), True)
+
+
+def check_logoff_and_shutdown(exe: Path) -> None:
+    """ログオフは HUP、シャットダウンは TERM として届くこと。TERM を無視している対話シェルには HUP が届くこと。"""
+    for event, sig in ((CTRL_LOGOFF, "HUP"), (CTRL_SHUTDOWN, "TERM")):
+        for args in (["-f", "SCRIPT"], ["--headless", "-f", "SCRIPT"]):
+            with Terminal(exe, *args, console=False) as t:
+                notify(t.wait_ready("root"), event)
+                want = [f"root {sig}", "root external"]
+                equal((event, args, t.received()), (event, args, want))
+        with Terminal(exe, "-f", "-i") as t:
+            t.type(
+                "trap 'print root HUP >> $LOG; exit' HUP; print root ready $$ >> $LOG"
+            )
+            notify(t.wait_ready("root"), event)
+            equal((event, t.received()), (event, ["root HUP"]))
+
+
+def check_not_a_gui_process(exe: Path) -> None:
+    """user32.dll と gdi32.dll を読み込まないこと。読み込むと、OS がログオフとシャットダウンを通知しなくなる。"""
+    with Terminal(exe, "-f", "SCRIPT") as t:
+        t.wait_ready("root")
+        shells = [p for p in descendants(t.process) if p.image.endswith("\\zsh.exe")]
+        equal(len(shells) >= 2, True)
+        for process in shells:
+            equal(loaded_modules(process.pid) & {"user32.dll", "gdi32.dll"}, set())
+
+
+CHECKS = [
+    check_close,
+    check_close_reaches_subshells,
+    check_close_notifies_once,
+    check_close_while_idle,
+    check_logoff_and_shutdown,
+    check_not_a_gui_process,
+]

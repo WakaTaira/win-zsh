@@ -1,0 +1,29 @@
+empty=0
+値\ 😀$'\0'end 7
+one
+folder
+short
+user.a user.b
+body 2020-01-02
+1
+子
+link=0
+0 0
+user.b
+1 failing:zgetattr: f: no data available
+1 failing:zdelattr: f: no data available
+1 failing:zgetattr: missing: no such file or directory
+1 failing:zsetattr: missing: no such file or directory
+a
+d
+f
+link
+dot
+space
+plain
+1 failing:zgetattr: g: no data available
+長い
+user.memo
+user.dir user.link user.slash
+through
+through

@@ -22,6 +22,8 @@ from pathlib import Path
 
 from conpty import Session
 from offscreen import ensure_offscreen
+from peer import until
+from skips import skipped
 
 ROOT = Path(__file__).resolve().parent.parent
 AREA = ROOT / "build" / "interactive"
@@ -107,6 +109,109 @@ def test_ctrl_c_kills_native_command(s: Session) -> None:
     s.send("\x03")
     expect(s, PROMPT, 5)
     run(s, "print alive", r"\nalive")
+
+
+def count_lost_interrupts(s: Session, line: str, delays: list[float]) -> int:
+    """line を動かして Ctrl-C を 1 回押すことを繰り返し、それだけでは止まらなかった回数を返す。"""
+    lost = 0
+    for delay in delays:
+        s.mark()
+        s.send(line + "\r")
+        time.sleep(delay)
+        s.mark()
+        s.send("\x03")
+        while not s.wait("PROMPT>", 1.5):
+            lost += 1
+            assert lost < 8, f"止まらない: {line}: {s.text()[-300:]!r}"
+            s.send("\x03")
+    return lost
+
+
+def test_ctrl_c_always_stops_loops(s: Session) -> None:
+    """短いプログラムやサブシェルを繰り返すループが、どの瞬間の Ctrl-C でも 1 回で止まること。"""
+    exit_now = "C:/Windows/System32/cmd.exe /c exit"
+    ping = "C:/Windows/System32/PING.EXE -n 2 127.0.0.1"
+    loops = [
+        f"while :; do {exit_now}; done",
+        f"while :; do {exit_now} | {exit_now}; done",
+        f"while :; do {exit_now} | {ping} >/dev/null; done",
+        f"while :; do x=$({exit_now}); done",
+        "while :; do (:); done",
+        f"( while :; do {exit_now}; done )",
+        f"f() {{ while :; do {exit_now}; done }}; f",
+    ]
+    for line in loops:
+        lost = count_lost_interrupts(s, line, [0.2 + i * 0.0037 for i in range(14)])
+        assert lost == 0, f"{lost} 回取りこぼした: {line}"
+
+
+def test_ctrl_c_right_after_start(s: Session) -> None:
+    """Enter の直後から起動が済むまでのどの瞬間の Ctrl-C でも、長く動くプログラムが止まること。"""
+    ping = "C:/Windows/System32/PING.EXE -n 20 127.0.0.1"
+    for line, times in ((f"{ping} >/dev/null", 140), (f"x=$({ping})", 60)):
+        lost = count_lost_interrupts(s, line, [i * 0.00025 for i in range(times)])
+        assert lost == 0, f"{lost} 回取りこぼした: {line}"
+
+
+def test_ctrl_c_with_traps(s: Session) -> None:
+    """繰り返しの最中の Ctrl-C で、無視・捕捉・中断のそれぞれの指定が守られること。捕捉は 1 回押すごとに 1 度だけ動く。"""
+    body = "C:/Windows/System32/cmd.exe /c exit"
+    cases = [
+        ("trap '' INT", "end=0"),
+        ("n=0; trap '(( n++ ))' INT", "end=10"),
+    ]
+    for trap, result in cases:
+        run(s, f"{trap}; print set", r"\nset")
+        s.mark()
+        s.send(f"repeat 180 {{ {body} }}; print end=$((n))\r")
+        for i in range(10):
+            time.sleep(0.21 + i * 0.007)
+            s.send("\x03")
+        expect(s, rf"\n{result}\b.*{PROMPT}", 20)
+    run(s, "trap 'print CAUGHT; return 1' INT; print set", r"\nset")
+    s.mark()
+    s.send(f"while :; do {body}; done\r")
+    time.sleep(0.3)
+    s.send("\x03")
+    expect(s, r"CAUGHT.*" + PROMPT, 3)
+
+
+def test_handled_ctrl_c_keeps_status(s: Session) -> None:
+    """Ctrl-C を自分で処理して終わるプログラムの終了コードが、起動した直後でも、そのまま伝わること。"""
+    script = AREA / "handled.py"
+    script.write_text(
+        "import sys, time\n"
+        "try:\n    print('READY', flush=True); time.sleep(20)\n"
+        "except KeyboardInterrupt:\n    sys.exit(7)\n",
+        encoding="utf-8",
+    )
+    small = ROOT / "build" / "bin" / "test_cleanup_on_interrupt.exe"
+    for command in (f"{PYTHON} {script.as_posix()}", small.as_posix()):
+        for delay in (0, 0.05, 0.1, 0.15, 0.6) * 2:
+            enter(s, f"{command}; print st=$?", "READY")
+            time.sleep(delay)
+            s.send("\x03")
+            expect(s, r"\nst=7.*" + PROMPT)
+
+
+def test_ctrl_c_spares_gui_program(s: Session) -> None:
+    """Ctrl-C を受け取らない GUI のプログラムを強制終了せず、後始末まで動かすこと。"""
+    lock = AREA / "gui.lock"
+    script = AREA / "gui.py"
+    script.write_text(
+        f"import os, time\nopen({lock.as_posix()!r}, 'w').close()\n"
+        f"try:\n    time.sleep(2)\nfinally:\n    os.unlink({lock.as_posix()!r})\n",
+        encoding="utf-8",
+    )
+    program = Path(sys.executable).with_name("pythonw.exe").as_posix()
+    for delay in (0, 1):
+        s.mark()
+        s.send(f"'{program}' {script.as_posix()}; print st=$?\r")
+        until(lock.exists, "GUI のプログラムが始まらない")
+        time.sleep(delay)
+        s.send("\x03")
+        expect(s, PROMPT)
+        until(lambda: not lock.exists(), "後始末の前に強制終了された", 5)
 
 
 def test_read_silent_hides_input(s: Session) -> None:
@@ -423,6 +528,20 @@ def test_ctrl_c_stops_tools(s: Session) -> None:
         if time.time() - began > 5:
             raise AssertionError("Ctrl-C からプロンプトまでに 5 秒以上かかった")
         run(s, "print rc=$pipestatus[1]", r"rc=130")
+
+
+def test_ctrl_c_lets_program_under_timeout_clean_up(s: Session) -> None:
+    """スクリプトの timeout の下で、入れ子の zsh が起動したプログラムが、Ctrl-C を自分で受けて後始末できること。"""
+    python = Path(sys.executable).as_posix()
+    code = r"import time\ntry: print(8, flush=True); time.sleep(60)\nfinally: time.sleep(0.3); print(chr(67)*3)"
+    s.command(f"export code=$'{code}'", PROMPT)
+    enter(
+        s,
+        f"zsh -fc 'timeout 60 zsh -fc \"{python} -c \\$code; :\"; :'",
+        r"\n8",
+    )
+    s.send("\x03")
+    expect(s, r"CCC")
 
 
 def test_trap_runs_while_reading_line(s: Session) -> None:
@@ -774,6 +893,105 @@ print("KEPT" if seen == {0x208} else "BROKEN", [hex(v) for v in seen])
     run(s, f"{tui} '{Path(shutil.which('zsh')).as_posix()}'", "KEPT")
 
 
+def start_widget(s: Session, body: str) -> None:
+    """body を実行するウィジェットを作り、打ちかけの行がある状態で起動する。"""
+    s.send("\x15")
+    run(s, f"w() {{ {body}; print -r -- WIDGET_END }}; print set=$((1+1))", r"\nset=2")
+    run(s, "zle -N w; bindkey '^T' w; print bound=$((1+1))", r"\nbound=2")
+    s.mark()
+    s.send("print LEFT\x14")
+
+
+def test_ctrl_c_in_widget(s: Session) -> None:
+    """zle -I を呼ばないウィジェットの中でも、Linux と同じく Ctrl-C で処理が止まり、打ちかけの行が消えること。"""
+    ping = "C:/Windows/System32/ping.exe -n 30 127.0.0.1 >/dev/null"
+    run(s, "zmodload zsh/zselect; print loaded=$((1+1))", r"\nloaded=2")
+    for body in (
+        ping,
+        f"x=$({ping})",
+        f"{ping} | {ping}",
+        f"zsh -fc '{ping}; :'",
+        "while :; do :; done",
+        "zselect -t 3000",
+        "x=$(while :; do :; done)",
+    ):
+        start_widget(s, body)
+        time.sleep(1.2)
+        s.send("typed")
+        time.sleep(0.2)
+        s.send("\x03")
+        time.sleep(0.3)
+        s.send("print after=$((6*7))\r")
+        expect(s, r"after=42.*" + PROMPT, 5)
+        assert "WIDGET_END" not in s.text(), (body, s.text())
+
+
+def test_ctrl_c_in_widget_respects_stty(s: Session) -> None:
+    """stty -isig で Ctrl-C を無効にしていれば、ウィジェットの中でも止まらないこと。"""
+    run(s, "stty -isig; print set=$((1+1))", r"\nset=2")
+    start_widget(s, "C:/Windows/System32/ping.exe -n 4 127.0.0.1 >/dev/null")
+    time.sleep(1)
+    s.send("\x03")
+    expect(s, "WIDGET_END", 8)
+
+
+# 端末の入力モードを自分で選び、その間の設定の変化を報告する。引数 1 は選ぶ設定 (0 なら変えない)
+MODE_WATCHER = """
+import ctypes, sys, time
+k = ctypes.windll.kernel32
+k.CreateFileW.restype = ctypes.c_void_p
+h = ctypes.c_void_p(k.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None))
+old, now = ctypes.c_ulong(), ctypes.c_ulong()
+k.GetConsoleMode(h, ctypes.byref(old))
+chosen = int(sys.argv[1], 16)
+if chosen:
+    k.SetConsoleMode(h, chosen)
+seen = set()
+end = time.time() + 2.5
+while time.time() < end:
+    k.GetConsoleMode(h, ctypes.byref(now))
+    seen.add(now.value)
+    time.sleep(0.005)
+if chosen:
+    k.SetConsoleMode(h, old)
+kept = seen == {chosen} if chosen else not any(v & 1 for v in seen)
+open("CONOUT$", "w").write(("KEPT" if kept else "BROKEN") + str([hex(v) for v in seen]))
+"""
+
+
+def test_program_in_widget_keeps_console_mode(s: Session) -> None:
+    """ウィジェットの fzf などが選んだ端末の設定を、同じパイプラインの別のプログラムやループが変えないこと。"""
+    script = AREA / "watch_mode.py"
+    script.write_text(MODE_WATCHER, encoding="utf-8")
+    tui = f"{PYTHON} '{script.as_posix()}' 208"
+    whoami = "C:/Windows/System32/whoami.exe >/dev/null"
+    run(s, "zmodload zsh/zselect; print loaded=$((1+1))", r"\nloaded=2")
+    for body in (
+        f"{{ repeat 12 {{ {whoami}; zselect -t 10 }} }} | {tui}",
+        f"{tui} | while read -r x; do :; done",
+        f"{tui} | {{ local i; for ((i = 0; i < 300000; i++)); do :; done; cat }}",
+    ):
+        start_widget(s, body)
+        expect(s, "KEPT.*WIDGET_END", 20)
+
+
+def test_ctrl_c_at_prompt_is_a_key(s: Session) -> None:
+    """ウィジェットが外部プログラムを使った後も、編集中の Ctrl-C は、zsh を起動した側へ届く設定にならないこと。"""
+    script = AREA / "watch_mode.py"
+    script.write_text(MODE_WATCHER, encoding="utf-8")
+    start_widget(s, "C:/Windows/System32/whoami.exe >/dev/null; zle -M DONE")
+    expect(s, "DONE")
+    s.send("\x03")
+    expect(s, PROMPT)
+    s.mark()
+    s.send(f"{{ zselect -t 50; {PYTHON} '{script.as_posix()}' 0 }} 2>/dev/null &!\r")
+    expect(s, PROMPT)
+    time.sleep(0.2)
+    s.send("abc")
+    expect(s, "KEPT|BROKEN")
+    assert "KEPT" in s.text(), s.text()
+
+
 def test_explicit_raw_mode_reaches_programs(s: Session) -> None:
     """stty や STTY で行単位の入力をやめたとき、外部プログラムが 1 文字で読めること。"""
     reader = PYTHON + " -c 'import os; print(\"ONE\", repr(os.read(0, 1)))'"
@@ -846,6 +1064,8 @@ def main() -> int:
     failed = 0
     for name, test in list(globals().items()):
         if not name.startswith("test_") or args.k not in name:
+            continue
+        if skipped(__file__, name):
             continue
         try:
             with start(str(Path(args.exe).resolve())) as session:

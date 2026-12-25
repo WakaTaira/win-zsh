@@ -11,9 +11,10 @@ import argparse
 import os
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
+
+from peer import work_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -42,7 +43,7 @@ def start(exe: Path, work: str, script: str) -> subprocess.Popen:
 
 def run(exe: Path, script: str) -> list[str]:
     """空のフォルダ w のある場所で script を実行し、出力を行ごとに返す。"""
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         Path(work, "w").mkdir()
         process = start(exe, work, script)
         try:
@@ -204,7 +205,7 @@ def test_external_program_does_not_hold(exe: Path) -> None:
     """監視 FD を外部プログラムへ渡さず、閉じれば監視プロセスも終わること。"""
     script = 'zfswatch -v fd w; "$PY" -c "import time;time.sleep(4)" & zfswatch -c $fd; print closed; read x\n'
     os.environ["PY"] = Path(sys.executable).as_posix()
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         Path(work, "w").mkdir()
         process = start(exe, work, script)
         try:
@@ -226,7 +227,7 @@ def wait_pipes(pid: int, count: int) -> int:
 def test_watcher_ends_with_shell(exe: Path) -> None:
     """zsh が正常終了しても強制終了されても、監視プロセスが残らないこと。"""
     for kill in (False, True):
-        with tempfile.TemporaryDirectory() as work:
+        with work_dir() as work:
             Path(work, "w").mkdir()
             process = start(exe, work, "zfswatch -v fd w; print ready; read x\n")
             try:
@@ -251,7 +252,7 @@ def test_lost_watcher(exe: Path) -> None:
         "(Get-CimInstance Win32_Process -Filter 'ParentProcessId=%d' | "
         "Where-Object CommandLine -notlike '*--winzsh-broker*').ProcessId"
     )
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         Path(work, "w").mkdir()
         process = start(exe, work, script)
         try:

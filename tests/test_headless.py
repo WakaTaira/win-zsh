@@ -23,13 +23,13 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from pathlib import Path
 
+import skips
+from peer import Process, alive, descendants, identify
+
 ROOT = Path(__file__).resolve().parent.parent
 AREA = ROOT / "build" / "headless"
 MIN_BUILD = 26100  # consoleAllocationPolicy に対応する Windows 11 24H2
 SW_SHOWMINNOACTIVE = 7
-TH32CS_SNAPPROCESS = 2
-SYNCHRONIZE = 0x100000
-WAIT_TIMEOUT = 0x102
 
 user32 = ctypes.WinDLL("user32")
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -40,53 +40,17 @@ user32.GetWindowThreadProcessId.argtypes = [
     wintypes.HWND,
     ctypes.POINTER(wintypes.DWORD),
 ]
-kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-kernel32.OpenProcess.restype = wintypes.HANDLE
-kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
 
 
-class ProcessEntry(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wintypes.DWORD),
-        ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD),
-        ("pcPriClassBase", wintypes.LONG),
-        ("dwFlags", wintypes.DWORD),
-        ("szExeFile", wintypes.WCHAR * 260),
-    ]
+def tree(pid: int) -> list[Process]:
+    """起動した zsh と、その子孫。既に終わっていれば空になる。"""
+    root = identify(pid)
+    return descendants(root) if root else []
 
 
-for step in (kernel32.Process32FirstW, kernel32.Process32NextW):
-    step.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
-
-
-def descendants(root: int) -> dict[int, str]:
-    """root 自身と、その子孫の PID と実行ファイル名を返す。"""
-    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    entry = ProcessEntry(dwSize=ctypes.sizeof(ProcessEntry))
-    procs = []
-    more = kernel32.Process32FirstW(snap, ctypes.byref(entry))
-    while more:
-        procs.append((entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile))
-        more = kernel32.Process32NextW(snap, ctypes.byref(entry))
-    kernel32.CloseHandle(snap)
-    found = {pid: name for pid, _, name in procs if pid == root}
-    grew = bool(found)
-    while grew:
-        new = {p: n for p, pp, n in procs if pp in found and p not in found}
-        found.update(new)
-        grew = bool(new)
-    return found
-
-
-def has_visible_window(pids: dict[int, str]) -> bool:
-    hits = []
+def has_visible_window(processes: list[Process]) -> bool:
+    hits, pids = [], {p.pid for p in processes}
 
     def check(hwnd, _):
         pid = wintypes.DWORD()
@@ -97,15 +61,6 @@ def has_visible_window(pids: dict[int, str]) -> bool:
 
     user32.EnumWindows(EnumProc(check), 0)
     return bool(hits)
-
-
-def is_alive(pid: int) -> bool:
-    handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
-    if not handle:
-        return False
-    alive = kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
-    kernel32.CloseHandle(handle)
-    return alive
 
 
 class Run:
@@ -131,7 +86,7 @@ class Run:
     def watch(self, seconds: float, until: str | None = None) -> None:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline and self.proc.poll() is None:
-            self.window |= has_visible_window(descendants(self.proc.pid))
+            self.window |= has_visible_window(tree(self.proc.pid))
             if until and until in self.text():
                 return
             time.sleep(0.02)
@@ -174,14 +129,14 @@ def test_kill_takes_descendants(exe: str) -> None:
     run = Run(exe, "kill", script, "--headless")
     run.watch(10, "up")
     run.watch(1.5)
-    pids = descendants(run.proc.pid)
-    names = [n.lower() for n in pids.values()]
+    processes = tree(run.proc.pid)
+    names = [Path(p.image).name for p in processes]
     assert names.count("ping.exe") == 2, names
     run.proc.kill()
     deadline = time.monotonic() + 5
-    while any(map(is_alive, pids)) and time.monotonic() < deadline:
+    while any(map(alive, processes)) and time.monotonic() < deadline:
         time.sleep(0.05)
-    left = [n for p, n in pids.items() if is_alive(p)]
+    left = [p.image for p in processes if alive(p)]
     assert not left, f"残っている: {left}"
     assert not run.window, "ウィンドウが現れた"
 
@@ -237,6 +192,8 @@ def run_detached(exe: str, pattern: str, visible: bool, result: Path) -> int:
     for std in (-10, -11, -12):
         kernel32.SetStdHandle(wintypes.DWORD(std & 0xFFFFFFFF), None)
     names = [n for n in globals() if n.startswith("test_") and pattern in n]
+    unusable = {n: r for (s, n), r in skips.load().items() if s == Path(__file__).stem}
+    names = [n for n in names if n not in unusable]
     skipped = [] if visible else [n for n in names if n in OPENS_WINDOW]
     names = [n for n in names if n not in skipped]
     with ThreadPoolExecutor(len(names) or 1) as pool:
@@ -244,6 +201,7 @@ def run_detached(exe: str, pattern: str, visible: bool, result: Path) -> int:
     failed = sum(not ok for ok, _ in results)
     lines = [text for _, text in results]
     lines += [f"SKIP {n}: 画面にウィンドウを開く (--visible で実行)" for n in skipped]
+    lines += [f"SKIP {n}: {reason}" for n, reason in unusable.items()]
     lines.append(f"失敗 {failed} 件")
     result.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 1 if failed else 0

@@ -14,13 +14,15 @@ import os
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from peer import work_dir
+
 from ftp_server import FtpServer
+from skips import skipped
 
 ROOT = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -160,8 +162,8 @@ def test_zftp_transfer(exe: Path) -> None:
         ("[::1]", "PS", "EPSV"),
     ):
         with (
-            tempfile.TemporaryDirectory() as root,
-            tempfile.TemporaryDirectory() as work,
+            work_dir() as root,
+            work_dir() as work,
         ):
             Path(root, "big.bin").write_bytes(content)
             with FtpServer(Path(root), host.strip("[]")) as server:
@@ -177,7 +179,7 @@ def test_zftp_transfer(exe: Path) -> None:
 
 def test_zftp_timeout(exe: Path) -> None:
     """応答しないサーバーを、ZFTP_TMOUT の秒数で諦めること。"""
-    with tempfile.TemporaryDirectory() as root, FtpServer(Path(root)) as server:
+    with work_dir() as root, FtpServer(Path(root)) as server:
         began = time.monotonic()
         out = zftp(exe, server, root, "ZFTP_TMOUT=1; zftp quote NOOP; print $?")
         check(out, "zsh:zftp:1: timeout getting response\n1\n")
@@ -193,6 +195,8 @@ def main() -> int:
     exe, failed = Path(args.exe).resolve(), 0
     for name, test in list(globals().items()):
         if not name.startswith("test_") or args.k not in name:
+            continue
+        if skipped(__file__, name):
             continue
         try:
             test(exe)

@@ -28,10 +28,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 from offscreen import ensure_offscreen  # noqa: E402
-
-
-def kill_tree(pid: int) -> None:
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+from peer import identify, terminate_tree  # noqa: E402
+from skips import skipped  # noqa: E402
 
 
 def prepare_area(build: Path) -> tuple[Path, Path]:
@@ -87,7 +85,7 @@ def run_suite(
             rc = proc.wait(timeout=args.timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            kill_tree(proc.pid)
+            terminate_tree(identify(proc.pid))
             rc = proc.wait()
     text = log.read_text(encoding="utf-8", errors="replace")
     status = "timeout" if timed_out else {0: "pass", 2: "skip"}.get(rc, "fail")
@@ -180,6 +178,7 @@ def main() -> int:
     names = sorted(p.stem for p in test_src.glob("*.ztst"))
     if args.suites:
         names = [n for n in names if any(n.startswith(s) for s in args.suites)]
+    names = [n for n in names if not skipped(__file__, n)]
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [

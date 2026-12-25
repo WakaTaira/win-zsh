@@ -1,0 +1,70 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # x64 の Windows 11 のイメージは無い。windows-latest (Windows Server 2025) は Windows 11 24H2 と同じ 26100 である
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ci-tools
+          key: tools-${{ hashFiles('scripts/ci_tools.ps1') }}
+
+      - name: ツールの取得
+        run: |
+          ./scripts/ci_tools.ps1 -Destination build/ci-tools
+          python -m pip install --disable-pip-version-check cmake==4.1.2 ninja==1.13.0
+
+      - name: 本家ソースの取得とパッチの適用
+        run: |
+          git clone --quiet --config core.autocrlf=false https://github.com/zsh-users/zsh.git upstream/zsh
+          python scripts/sync_upstream.py apply
+          python scripts/sync_upstream.py verify
+        env:
+          PYTHONUTF8: "1"
+
+      - name: ビルド
+        run: ./scripts/build.ps1
+
+      - name: 検査
+        run: ./scripts/test.ps1
+        env:
+          WINZSH_TEST_SKIP: tests/ci_skip.json
+
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.os }}
+          path: |
+            build/ztst/results.json
+            build/ztst/T_*/log.txt
+            build/headless/
+          retention-days: 7

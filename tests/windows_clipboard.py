@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import functools
 import os
 import struct
 import subprocess
@@ -22,7 +23,10 @@ from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 
+from peer import work_dir
+
 from offscreen import ensure_offscreen
+from test_compat import find_msys_bin
 
 ROOT = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -56,9 +60,17 @@ def check(actual: object, expected: object) -> None:
         raise AssertionError(f"期待 {expected!r}、実際 {actual!r}")
 
 
+msys_bin = functools.cache(find_msys_bin)
+
+
+def environment() -> dict[str, str]:
+    """台本の sort などが Windows 付属の同名のコマンドにならないよう、MSYS 製を先に探させる。"""
+    return os.environ | {"PATH": f"{msys_bin()}{os.pathsep}{os.environ['PATH']}"}
+
+
 def run(exe: Path, script: str, cwd: str | None = None) -> str:
     """script を実行し、標準出力と標準エラー出力をまとめて返す。"""
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         path = Path(work, "t.zsh")
         path.write_text(PRELUDE + script, "utf-8", newline="\n")
         done = subprocess.run(
@@ -67,6 +79,7 @@ def run(exe: Path, script: str, cwd: str | None = None) -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             cwd=cwd or work,
+            env=environment(),
             timeout=60,
             creationflags=NO_WINDOW,
         )
@@ -174,7 +187,8 @@ def test_background_write_outlives_shell(exe: Path) -> None:
         ("exec > $C; print -n main; (sleep 0.3; print -n sub) &", "mainsub"),
     ):
         run(exe, "print -n base > $C")
-        run(exe, script)
+        # 残るジョブが作業フォルダを使い続けるため、消さないフォルダで動かす
+        run(exe, script, tempfile.gettempdir())
         time.sleep(1.5)
         check(run(exe, 'print -rn -- "$(<$C)"'), expected)
 
@@ -252,7 +266,7 @@ show; : > $C; print $?; { : < $C } 2>/dev/null; print $?
 def test_png_round_trip(exe: Path) -> None:
     """PNG のバイト列が変わらず、普通のアプリ向けの DIB も正しい画素になること。"""
     png = make_png(5, 3, sample_pixel)
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         Path(work, "a.png").write_bytes(png)
         script = "cat a.png > $C/png; print $?; cat < $C/png > b.png; print $?; cat < $C/formats | head -2"
         check(run(exe, script, work).split(), ["0", "0", "PNG", "CF_DIBV5"])
@@ -290,7 +304,7 @@ def test_png_from_bitmap(exe: Path) -> None:
     ]
     for fmt, data, expected in cases:
         set_raw({fmt: data})
-        with tempfile.TemporaryDirectory() as work:
+        with work_dir() as work:
             check(run(exe, "cat < $C/png > a.png; print $?", work), "0\n")
             check(png_to_dib_pixels(Path(work, "a.png").read_bytes()), expected)
     for broken in (rgb[:50], rgb[:4] + b"\xff\xff\xff\x7f" + rgb[8:]):
@@ -301,7 +315,7 @@ def test_png_from_bitmap(exe: Path) -> None:
 def test_large_image(exe: Path) -> None:
     """数十 MB の画像を往復できること。"""
     png = make_png(3000, 2500, None, noise=True)
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         Path(work, "a.png").write_bytes(png)
         start = time.monotonic()
         check(run(exe, "cat a.png > $C/png; print $?", work), "0\n")
@@ -316,7 +330,7 @@ def test_large_image(exe: Path) -> None:
 
 def test_html_and_files(exe: Path) -> None:
     """HTML の断片とファイルの一覧を読み書きできること。"""
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         Path(work, "日本 語.txt").touch()
         script = """
 print -n '<b>日本</b>' > $C/html; print $?; print -r -- "$(<$C/html)"
@@ -345,7 +359,7 @@ print one > $C; "$PY" -c 'import sys;print(open(sys.argv[1]).read().strip(),end=
 print ${#${(@M)$(print -l /tmp/winzsh-clip-*(N)):#*-clip-*}}
 """
     os.environ["PY"] = Path(sys.executable).as_posix()
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         Path(work, "a.png").write_bytes(png)
         os.environ["TMP"] = os.environ["TEMP"] = work
         out = run(exe, script, work).split("\n")[:-1]

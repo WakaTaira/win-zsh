@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.wintypes
+import dataclasses
 import json
 import os
 import re
@@ -16,14 +19,32 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
+import soak
 import test_compat
+import windows_broker
+import windows_build
 import windows_clipboard
+import windows_close
+import windows_trace
 import windows_watch
 from offscreen import ensure_offscreen
-from peer import Peer, alive, children, run_with_low_integrity, terminate, until
+from skips import skipped
+from peer import (
+    Peer,
+    alive,
+    descendants,
+    identify,
+    identify_program,
+    run_with_low_integrity,
+    terminate,
+    until,
+    work_dir,
+)
+from windows_logins import logged_on_users
 
 ROOT = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -48,12 +69,20 @@ def check(actual: object, expected: object) -> None:
         raise AssertionError(f"期待 {expected!r}、実際 {actual!r}")
 
 
+def run_part(part, exe: Path) -> None:
+    """別のファイルにある検査を実行する。失敗したときは、どの部分であるかを添える。"""
+    try:
+        part(exe)
+    except AssertionError as err:
+        raise AssertionError(f"{part.__name__}: {err}") from None
+
+
 def test_native_arguments(exe: Path) -> None:
     """記号を含む引数が、ネイティブ製プログラムへ書いたまま届くこと。"""
     marks = ["*", "?", "[a]", "{x,y}", "(x)", "~", "~/x", "@f", "'", '"', "\\", "\\\\"]
     args = [a + m + b for m in marks for a in ("", "a ") for b in ("", "b", '"')]
     args += ["", " ", "%PATH%", "^&|<>", "日本😀"]
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         script = Path(work, "args.zsh")
         quoted = " ".join(map(shlex.quote, args))
         script.write_text(f'$PY -X utf8 -c "$SHOW" {quoted}\n', "utf-8", newline="\n")
@@ -115,7 +144,7 @@ def test_native_opens_fd_arguments(exe: Path) -> None:
     $PY -c pass /dev/stdin < <(print unread); $PY -c pass /dev/stdout | read; print st=$pipestatus[1]
     $PY -c $R /dev/fd/9 2> /dev/null; print closed=$?
     """
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         done = zsh(exe, "-fc", script, D=work, R=READ_ARG, W=WRITE_ARG)
     expected = "file pipe sub fd4 1 2 12 outW errW W b'abcd' ef st=0 closed=1"
     check((done.stdout.split(), done.stderr), (expected.split(), ""))
@@ -132,7 +161,7 @@ def test_script_from_pipe(exe: Path) -> None:
     root = next(
         p for p in Path(git.stdout.strip()).parents if (p / "usr/bin/sh.exe").exists()
     )
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         done = zsh(
             exe,
             "-fc",
@@ -154,7 +183,7 @@ def test_cmd_receives_raw_symbols(exe: Path) -> None:
 def test_relative_program_after_cd(exe: Path) -> None:
     """cd した先の実行ファイルを、./名前 で実行できること。"""
     whoami = Path(os.environ["SystemRoot"], "System32", "whoami.exe")
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         shutil.copy(whoami, Path(work, "prog.exe"))
         body = (
             'cd "$WORK"; ./prog.exe >/dev/null; print $?; (./prog >/dev/null); print $?'
@@ -175,7 +204,7 @@ def test_help_switch_of_system_commands(exe: Path) -> None:
 
 def test_unix_socket_exists(exe: Path) -> None:
     """リンクではない再解析ポイント (UNIX ソケット) を、リンク切れと取り違えないこと。"""
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         path = Path(work, "s.sock").as_posix()
         make = (
             "$e=[Net.Sockets.UnixDomainSocketEndPoint]::new($env:SOCK);"
@@ -208,9 +237,17 @@ def test_crash_is_reported_to_parent(exe: Path) -> None:
     check(zsh(exe, "-fc", crash + "; exit $?").returncode, 139)
 
 
+def is_removed(path: Path) -> bool:
+    try:
+        path.unlink()
+    except PermissionError:
+        return False
+    return True
+
+
 def test_global_startup_files(exe: Path) -> None:
     """/etc/zshenv などが、ドライブ直下ではなく設置先の etc から読まれること。"""
-    with tempfile.TemporaryDirectory() as root:
+    with work_dir() as root:
         (Path(root) / "bin").mkdir()
         (Path(root) / "etc").mkdir()
         copied = Path(shutil.copy2(exe, Path(root) / "bin" / "zsh.exe"))
@@ -219,6 +256,8 @@ def test_global_startup_files(exe: Path) -> None:
         check(zsh(copied, "-fc", ":").stdout.split(), ["zshenv"])
         login = zsh(copied, "-lc", ":", ZDOTDIR=root)
         check(login.stdout.split(), ["zshenv", "zprofile", "zlogin"])
+        # 同じ exe で動く Broker は、zsh より少し遅れて終わる。それまで exe は消せない
+        until(lambda: is_removed(copied), "Broker の終了")
 
 
 def test_store_app_alias(exe: Path) -> None:
@@ -427,19 +466,19 @@ def test_exec_wrapper_takes_program_along(exe: Path) -> None:
     }
     killers = {
         "kill": lambda pid: check(send(exe, "kill $1; print $?", pid), "0"),
-        "taskkill": terminate,
+        "taskkill": lambda pid: check(terminate(identify(pid)), True),
     }
     for how, script in scripts.items():
         for tool, killer in killers.items():
             with Peer(exe, script, SLEEPER=SLEEPER) as peer:
                 inner = [int(p) for p in peer.wait_line("inner ").split()]
                 pid = int(peer.wait_line("pid "))
-                peer.adopt(pid, *inner)
-                check([alive(p) for p in (pid, *inner)], [True] * 3)
+                programs = peer.adopt(pid, *inner)
+                check([alive(p) for p in programs], [True] * 3)
                 killer(pid)
 
                 def left():
-                    return [p for p in (pid, *inner) if alive(p)]
+                    return [p for p in programs if alive(p)]
 
                 until(lambda: not left(), f"{how} を {tool} で止めても残る", 5)
 
@@ -448,14 +487,14 @@ def test_killed_shell_keeps_its_jobs(exe: Path) -> None:
     """入れ子の zsh が強制終了されても、kill -9 と同じくその zsh が起動したジョブは残ること。"""
     script = "$ZSH_EXE -fc '$PY -c \"import time;time.sleep(60)\" & print job $!; print pid $$; while :; do sleep 0.02; done'; print end; sleep 5"
     with Peer(exe, script) as peer:
-        job, pid = int(peer.wait_line("job ")), int(peer.wait_line("pid "))
-        peer.adopt(job, pid)
-        terminate(pid)
+        job = int(peer.wait_line("job "))
+        program, shell = peer.adopt(job, int(peer.wait_line("pid ")))
+        terminate(shell)
         peer.wait_line("end")
         time.sleep(0.5)
-        check(alive(job), True)
+        check(alive(program), True)
         check(send(exe, "kill $1; print $?", job), "0")
-        until(lambda: not alive(job), "ジョブが止まらない")
+        until(lambda: not alive(program), "ジョブが止まらない")
 
 
 def test_killed_orphan_is_not_alive(exe: Path) -> None:
@@ -470,7 +509,7 @@ sleep 5
     with Peer(exe, script) as peer:
         pid = int(peer.wait_line("orphan "))
         check(send(exe, "kill -0 $1; print $?", pid), "0")
-        terminate(pid)
+        terminate(*peer.adopt(pid))
         Path(f"{peer.log}.go").touch()
         check(peer.wait_line("same "), "1")
         check(send(exe, "kill -0 $1", pid).split(":")[-1].strip(), "no such process")
@@ -480,8 +519,7 @@ def test_unreachable_session_is_an_error(exe: Path) -> None:
     """シグナルを伝えられない相手 (Broker を失った zsh) では、trap を飛ばして殺さず失敗すること。"""
     with Peer(exe, DAEMON.replace("sleep 0.02", ":")) as peer:
         peer.wait_line("pid ")
-        for broker in children(peer.pid):
-            terminate(broker)
+        windows_broker.kill_broker(peer.process)
         reply = send(exe, "kill -HUP $1; print $?; kill -0 $1; print $?", peer.pid)
         check(reply.split("\n")[:2], ["1", "0"])
         check("failed: function not implemented" in reply, True)
@@ -493,7 +531,7 @@ def test_unreachable_session_is_an_error(exe: Path) -> None:
 def test_lower_privilege_is_refused(exe: Path) -> None:
     """権限の低い zsh から送ったシグナルは、存在確認も含めて権限エラーになり、相手に影響しないこと。"""
     script = "for s in 0 USR1 TERM KILL; do kill -$s $1; print $?; done; ( kill -HUP $1; print $? )"
-    with Peer(exe, DAEMON) as peer, tempfile.TemporaryDirectory() as work:
+    with Peer(exe, DAEMON) as peer, work_dir() as work:
         peer.wait_line("pid ")
         out = Path(work, "out")
         run_with_low_integrity([str(exe), "-fc", script, "low", str(peer.pid)], out)
@@ -516,11 +554,13 @@ def test_disowned_jobs_survive_terminal_close(exe: Path) -> None:
         loop = "( trap 'print bye >> $LOG; exit' TERM; while :; do $PY -c 'print(1)' > $LOG.n; print tick >> $LOG; done ) &!"
         s = Session(str(exe), ["-f", "-i"], env=env, cwd=work)
         s.wait("[%#] ", 20)
+        shell = identify(s.pid)
         s.send(f"{loop}; print loop=$!; $PY -c $FREE &!\r")
         s.wait(r"loop=\d+", 20)
         s.send("print free=$!\r")
         s.wait(r"free=\d+", 20)
         pids = [int(re.search(rf"{k}=(\d+)", s.text())[1]) for k in ("loop", "free")]
+        jobs = [identify_program(p, shell.born) for p in pids]
 
         def ticks():
             return (
@@ -538,14 +578,47 @@ def test_disowned_jobs_survive_terminal_close(exe: Path) -> None:
             until(
                 lambda: ticks() > before + 2, "端末を閉じた後にコマンドを起動できない"
             )
-            check([alive(p) for p in pids], [True, True])
+            check([alive(p) for p in jobs], [True, True])
             check(send(exe, "kill $1 $2; print $?", *pids), "0")
-            until(lambda: not any(map(alive, pids)), "別の端末から止められない")
+            until(lambda: not any(map(alive, jobs)), "別の端末から止められない")
             check(Path(log).read_text("utf-8").endswith("bye\n"), True)
         finally:
-            for pid in pids:
-                terminate(pid)
+            for job in jobs:
+                terminate(job)
             s.close()
+
+
+def test_helper_stops_only_the_same_process(exe: Path) -> None:
+    """検査の補助が、PID が同じでも作成時刻や実行ファイルの違うプロセスを止めないこと。"""
+    with Peer(exe, "sleep 30 & print pid $$; wait") as peer:
+        peer.wait_line("pid ")
+        real = peer.process
+        others = [
+            dataclasses.replace(real, born=real.born - 1),
+            dataclasses.replace(real, image=sys.executable),
+        ]
+        check([alive(p) or terminate(p) for p in others], [False, False])
+        check([descendants(p) for p in others], [[], []])
+        check(all(p.born >= real.born for p in descendants(real)), True)
+        check(peer.proc.poll(), None)
+        check((terminate(real), peer.proc.wait(10)), (True, 1))
+    try:
+        identify_program(os.getpid(), identify(os.getpid()).born + 1)
+    except AssertionError:
+        return
+    raise AssertionError("検査より前に作られたプロセスを受け入れた")
+
+
+def test_broker_restart(exe: Path) -> None:
+    """Spawn Broker が落ちても、起動し直して外部コマンドを使い続けられること。"""
+    for part in windows_broker.CHECKS:
+        run_part(part, exe)
+
+
+def test_console_shutdown_events(exe: Path) -> None:
+    """端末のクローズ・ログオフ・シャットダウンの通知が trap へ届くこと。"""
+    for part in windows_close.CHECKS:
+        run_part(part, exe)
 
 
 def test_clipboard(exe: Path) -> None:
@@ -562,6 +635,61 @@ def test_folder_watch(exe: Path) -> None:
         [sys.executable, str(script), str(exe)], timeout=180, creationflags=NO_WINDOW
     )
     check(done.returncode, 0)
+
+
+def test_trace_log(exe: Path) -> None:
+    """WINZSH_TRACE (tests/windows_trace.py)。"""
+    script = Path(windows_trace.__file__)
+    done = subprocess.run(
+        [sys.executable, str(script), str(exe)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        creationflags=NO_WINDOW,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_output_ends_with_shell(exe: Path) -> None:
+    """切り離したジョブが残っていても、zsh の出力を読む側に EOF が届くこと。"""
+    ping = "C:/Windows/System32/ping.exe -n 6 127.0.0.1"
+    for job in ("(zselect -t 500)", ping, f"zsh -fc {shlex.quote(ping + ';:')}"):
+        started = time.monotonic()
+        script = f"zmodload zsh/zselect; {job} </dev/null >/dev/null 2>&1 &!"
+        check(zsh(exe, "-fc", script).returncode, 0)
+        check(time.monotonic() - started < 3, True)
+
+
+def test_wait_on_reused_pid(exe: Path) -> None:
+    """回収済みの子と同じ PID が再び使われたとき、wait が新しい子の終了状態を返すこと。"""
+    script = """
+typeset -A seen; integer reused
+while (( reused < 5 && SECONDS < 25 )); do
+  want=$(( RANDOM % 100 + 1 )); (exit $want) & pid=$!
+  if (( ${+seen[$pid]} )); then
+    wait $pid; got=$?; (( got == want )) || print "期待 $want 実際 $got"; (( ++reused )); unset "seen[$pid]"
+  else
+    wait; seen[$pid]=1
+  fi
+done
+print $reused
+"""
+    # スレッドの番号も PID と同じ表から割り当てられる。大量に作って、PID が一巡するのを早める
+    stop = threading.Event()
+
+    def churn() -> None:
+        while not stop.is_set():
+            threading.Thread(target=int).start()
+
+    thread = threading.Thread(target=churn)
+    thread.start()
+    try:
+        check(zsh(exe, "-fc", script).stdout, "5\n")
+    finally:
+        stop.set()
+        thread.join()
 
 
 # 開かない stat と開く stat で、同じ結果になるべき操作。書き込み用に開いたままの変更や、置き換えの直後も含める
@@ -608,7 +736,7 @@ def test_stat_without_open(exe: Path) -> None:
     outputs = []
     for where in ("root", "sub", "pipe", "subst"):
         for legacy in ({}, {"WINZSH_NO_STAT_BY_NAME": "1"}):
-            with tempfile.TemporaryDirectory() as work:
+            with work_dir() as work:
                 script = Path(work, "s.zsh")
                 script.write_text(STAT_SCRIPT, "utf-8", newline="\n")
                 body = f"cd {shlex.quote(Path(work).as_posix())} && . ./s.zsh"
@@ -646,7 +774,7 @@ def test_first_command_waits_for_broker(exe: Path) -> None:
 def test_relative_command_after_cd(exe: Path) -> None:
     """cd した先から、相対パスで外部プログラムを起動できること。同名の別ファイルを起動しないこと。"""
     system32 = Path(os.environ["SYSTEMROOT"], "System32")
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         sub = Path(work, "a", "b")
         sub.mkdir(parents=True)
         shutil.copy2(system32 / "hostname.exe", sub / "tool.exe")
@@ -685,7 +813,7 @@ def test_tools_hand_over_to_external(exe: Path) -> None:
 tee --unknown </dev/null; command tee 1 </dev/null; disable tee; tee 2 </dev/null; enable tee
 print -r -- in | tee; (tee --unknown </dev/null) | cat
 path=(); flock --unknown; print rc=$?"""
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         Path(work, "tee.cmd").write_text("@echo external %*\r\n", "utf-8")
         done = zsh(exe, "-fc", f"cd {shlex.quote(Path(work).as_posix())}\n{body}")
     lines = [line.rstrip() for line in done.stdout.splitlines()]
@@ -714,6 +842,90 @@ timeout 9 $PY -c 'raise SystemExit(7)'; print $?"""
     check(done.stdout.split(), ["0", str(windows.returncode), "124", "124", "7"])
 
 
+# 動いている間、引数のファイルに書き続ける。止め損ねても、しばらくすると終わる
+HEARTBEAT = """
+import sys, time
+for _ in range(200):
+    with open(sys.argv[1], "a") as file: file.write(".")
+    time.sleep(0.05)
+"""
+
+
+def test_timeout_stops_programs_of_nested_zsh(exe: Path) -> None:
+    """時間切れで、入れ子の zsh が起動した外部プログラムも止まり、呼び出し元と、同じパイプラインの相手は残ること。"""
+    timed = "timeout 1 $ZSH_EXE -f"
+    cases = {
+        "script": ("", f"{timed} job.zsh"),
+        "job of its own": ("", f"setopt monitor; {timed} job.zsh"),
+        "pipeline": ("", f"{timed} job.zsh | {{ cat; print -n 'peer '; }}"),
+        "substitution": ("", f"x=$({timed} job.zsh)"),
+        "with lock": (
+            "",
+            f"zmodload zsh/system; zsystem flock job.zsh; {timed} job.zsh",
+        ),
+        "background job": ("&; wait", f"{timed} job.zsh"),
+        "deeper": ("", f"{timed} -c '$ZSH_EXE -f job.zsh; :'"),
+        "killed": ("", "timeout -s KILL 1 $ZSH_EXE -f job.zsh"),
+    }
+    for name, (suffix, line) in cases.items():
+        with work_dir() as work:
+            beat = Path(work, "beat")
+            # 出力先を手放させ、止め損ねたプログラムの終了を待たずに調べる
+            job = f'$PY -c "$HEARTBEAT" beat >/dev/null 2>&1 {suffix}\nprint never >> beat'
+            Path(work, "job.zsh").write_text(job, "utf-8", newline="\n")
+            env = {"HEARTBEAT": HEARTBEAT, "ZSH_EXE": exe.as_posix()}
+            place = shlex.quote(Path(work).as_posix())
+            done = zsh(exe, "-fc", f"cd {place}\n{line}\nprint alive", **env)
+            size = beat.stat().st_size
+            time.sleep(0.4)
+            check((name, size > 0, beat.stat().st_size), (name, True, size))
+        want = ["peer", "alive"] if name == "pipeline" else ["alive"]
+        check((name, done.stdout.split()), (name, want))
+
+
+def test_timeout_foreground(exe: Path) -> None:
+    """--foreground では、GNU と同じくコマンドだけにシグナルを送ること。"""
+    with work_dir() as work:
+        beat = Path(work, "beat")
+        script = """cd $WORK; timeout --foreground 1 $ZSH_EXE -fc '$PY -c "$HEARTBEAT" beat; :'"""
+        env = {
+            "HEARTBEAT": HEARTBEAT.replace("200", "50"),
+            "WORK": Path(work).as_posix(),
+        }
+        zsh(exe, "-fc", script, ZSH_EXE=exe.as_posix(), **env)
+        until(lambda: beat.stat().st_size == 50, "残った外部プログラムの終了")
+
+
+def test_soak_notices_broker_restart(exe: Path) -> None:
+    """高負荷の検査が、途中で Broker が落ちて起動し直されたことを失敗にすること。"""
+    worker = soak.Worker(exe, 1, "external", "")
+    load = threading.Thread(target=worker.run, args=(time.monotonic() + 8, 0.1))
+    load.start()
+    try:
+        until(lambda: worker.broker_pid or worker.failures, "最初の測定")
+        check(worker.failures, [])
+        terminate_in_job(worker.job, worker.broker_pid)
+    finally:
+        load.join()
+        worker.close()
+    check(any("起動し直された" in text for text in worker.failures), True)
+
+
+def terminate_in_job(job: soak.Job, pid: int) -> None:
+    """ハンドルを開いてから Job の一員であることを確かめ、そのプロセスを強制終了する。"""
+    handle = soak.K32.OpenProcess(0x1001, False, pid)
+    member = ctypes.wintypes.BOOL()
+    soak.K32.IsProcessInJob(
+        ctypes.wintypes.HANDLE(handle),
+        ctypes.wintypes.HANDLE(job.handle),
+        ctypes.byref(member),
+    )
+    if member.value:
+        soak.K32.TerminateProcess(ctypes.wintypes.HANDLE(handle), 1)
+    soak.K32.CloseHandle(handle)
+    check(member.value, 1)
+
+
 def test_flock_and_zsystem_exclude_each_other(exe: Path) -> None:
     """flock と zsystem flock が互いを排除すること。効かない解除を成功と報告しないこと。"""
     body = """zmodload zsh/system
@@ -722,7 +934,7 @@ def test_flock_and_zsystem_exclude_each_other(exe: Path) -> None:
 (flock 9; print held; sleep 1) | { read x; zsystem flock -t 0 lock; print $?; cat; }
 flock 8; flock -n 9; print $?; (flock -u 8) 2>/dev/null; print $?; flock -n 9; print $?
 flock -u 8; flock -n 9; print $?"""
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         done = zsh(exe, "-fc", f"cd {shlex.quote(Path(work).as_posix())}\n{body}")
     check(done.stdout.split(), ["1", "1", "1", "65", "1", "0"])
 
@@ -788,7 +1000,7 @@ def test_start_with_pipe_in_use(exe: Path) -> None:
 def test_msys_device_arguments(exe: Path) -> None:
     """MSYS 製プログラムへ渡した /dev/null の FD が、NUL という名前の実ファイルにならないこと。"""
     tee = test_compat.find_msys_bin() / "tee.exe"
-    with tempfile.TemporaryDirectory() as work:
+    with work_dir() as work:
         done = subprocess.run(
             [str(exe), "-fc", f"print x | '{tee.as_posix()}' /dev/fd/3 3>/dev/null"],
             cwd=work,
@@ -817,6 +1029,48 @@ def test_subshell_with_stopped_job(exe: Path) -> None:
     check(zsh(exe, "-fc", script).stdout.strip(), "alive")
 
 
+def test_logged_on_users(exe: Path) -> None:
+    """log が、ログオン中の利用者をサブシェルの中でも示すこと。一覧が変わらない限り、プロンプトでは何も出さないこと。"""
+    expected = [f"{user} logged on" for user in logged_on_users()]
+    setup = "WATCH=all WATCHFMT='%n %l %a'"
+    for script in ("log", "(log)", "print -r -- $(log)"):
+        done = zsh(exe, "-fc", f"{setup}; {script}")
+        check((sorted(done.stdout.splitlines()), done.stderr), (expected, ""))
+    lines = f"PS1= LOGCHECK=-1 {setup}\n" + "print quiet\n" * 3
+    done = zsh_stdin(exe, lines)
+    check(done.stdout.split(), ["quiet"] * 3)
+
+
+def test_attribute_names(exe: Path) -> None:
+    """zsh/attr が、不正な UTF-8 の名前を別の名前に変えずに拒むこと。大文字と小文字だけが違う名前は同じ属性になること。"""
+    script = """zmodload zsh/attr; print body > f
+zsetattr f $'\\xff' x; print $?; zlistattr f
+zsetattr f Tag one; zsetattr f tag two; zgetattr f Tag; zlistattr f"""
+    with work_dir() as work:
+        done = zsh(exe, "-fc", f"cd -- {shlex.quote(Path(work).as_posix())}; {script}")
+    check(done.stdout.split(), ["1", "two", "Tag"])
+    check("illegal byte sequence" in done.stderr, True)
+
+
+def test_build_scripts(exe: Path) -> None:
+    """PCRE2 の取得と、配布用の zip の作成 (tests/windows_build.py)。"""
+    for part in windows_build.CHECKS:
+        run_part(part, exe)
+
+
+def zsh_stdin(exe: Path, lines: str) -> subprocess.CompletedProcess:
+    """対話モードの zsh に、標準入力から行を渡す。端末から読まないよう、行編集を無効にする。"""
+    return subprocess.run(
+        [str(exe), "-fi", "+Z"],
+        input=lines,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        creationflags=NO_WINDOW,
+    )
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -827,6 +1081,8 @@ def main() -> int:
     exe, failed = Path(args.exe).resolve(), 0
     for name, test in list(globals().items()):
         if not (name.startswith("test_") and callable(test)) or args.k not in name:
+            continue
+        if skipped(__file__, name):
             continue
         try:
             test(exe)

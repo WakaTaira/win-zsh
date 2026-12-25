@@ -5,14 +5,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes as ct
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from ctypes import wintypes as wt
+from dataclasses import dataclass
 from pathlib import Path
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -23,7 +26,14 @@ K32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 K32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 K32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
 K32.CloseHandle.argtypes = [wt.HANDLE]
-SYNCHRONIZE, PROCESS_TERMINATE = 0x100000, 1
+K32.GetProcessTimes.argtypes = [wt.HANDLE] + [ct.POINTER(ct.c_uint64)] * 4
+K32.QueryFullProcessImageNameW.argtypes = [
+    wt.HANDLE,
+    wt.DWORD,
+    wt.LPWSTR,
+    ct.POINTER(wt.DWORD),
+]
+SYNCHRONIZE, PROCESS_TERMINATE, QUERY_LIMITED = 0x100000, 1, 0x1000
 
 
 class ProcessEntry(ct.Structure):
@@ -41,34 +51,120 @@ class ProcessEntry(ct.Structure):
     ]
 
 
-def children(pid: int) -> list[int]:
-    """Win32 上の子プロセスを、起動順とは限らない順で返す。"""
-    snap, entry, found = K32.CreateToolhelp32Snapshot(2, 0), ProcessEntry(), []
+@dataclass(frozen=True)
+class Process:
+    """PID の再利用を見分けられるよう、作成時刻と実行ファイルのパスを添えたプロセス。"""
+
+    pid: int
+    born: int
+    image: str
+
+
+def _describe(handle: int, pid: int) -> Process | None:
+    if K32.WaitForSingleObject(handle, 0) == 0:
+        return None
+    times = [ct.c_uint64() for _ in range(4)]
+    name, size = ct.create_unicode_buffer(1024), wt.DWORD(1024)
+    if not K32.GetProcessTimes(handle, *map(ct.byref, times)):
+        return None
+    if not K32.QueryFullProcessImageNameW(handle, 0, name, ct.byref(size)):
+        return None
+    return Process(pid, times[0].value, os.path.normcase(name.value))
+
+
+def identify(pid: int) -> Process | None:
+    """動いているプロセスの素性を返す。終わっているか、調べられなければ None を返す。"""
+    handle = K32.OpenProcess(SYNCHRONIZE | QUERY_LIMITED, False, pid)
+    if not handle:
+        return None
+    try:
+        return _describe(handle, pid)
+    finally:
+        K32.CloseHandle(handle)
+
+
+def identify_program(pid: int, since: int) -> Process:
+    """台本が報告した PID の素性を返す。検査が使うプログラムで、since 以後に作られたことを確かめる。"""
+    process = identify(pid)
+    own = {os.path.normcase(p) for p in (sys.executable, sys._base_executable)}
+    known = process and (process.image in own or process.image.endswith("\\zsh.exe"))
+    if not known or process.born < since:
+        raise AssertionError(f"{pid} は検査が起動したプロセスではない: {process}")
+    return process
+
+
+def _children_table() -> dict[int, list[int]]:
+    snap, entry = K32.CreateToolhelp32Snapshot(2, 0), ProcessEntry()
+    table: dict[int, list[int]] = {}
     entry.dwSize = ct.sizeof(entry)
     more = K32.Process32FirstW(wt.HANDLE(snap), ct.byref(entry))
     while more:
-        if entry.ppid == pid:
-            found.append(entry.pid)
+        table.setdefault(entry.ppid, []).append(entry.pid)
         more = K32.Process32NextW(wt.HANDLE(snap), ct.byref(entry))
     K32.CloseHandle(snap)
-    return found
+    return table
 
 
-def alive(pid: int) -> bool:
-    handle = K32.OpenProcess(SYNCHRONIZE, False, pid)
+def descendants(root: Process) -> list[Process]:
+    """root 自身と、その子孫。
+
+    OS が記録する親の PID は、親が終わった後も残る。同じ PID を得た別のプロセスを親と取り違えないよう、
+    動いている親より後に作られたものだけを子とみなす。
+    """
+    if identify(root.pid) != root:
+        return []
+    table, found = _children_table(), [root]
+    for parent in found:
+        for pid in table.get(parent.pid, []):
+            child = identify(pid)
+            if child and child.born >= parent.born and child not in found:
+                found.append(child)
+    # 調べている間に終わった親の PID が再利用されていれば、その子は信用できない
+    return found if identify(root.pid) == root else []
+
+
+def alive(process: Process) -> bool:
+    return identify(process.pid) == process
+
+
+def terminate(process: Process) -> bool:
+    """そのプロセスだけを強制終了し、消えるまで待つ。照合と終了を同じハンドルで行い、別のプロセスは決して止めない。"""
+    access = SYNCHRONIZE | QUERY_LIMITED | PROCESS_TERMINATE
+    handle = K32.OpenProcess(access, False, process.pid)
     if not handle:
         return False
-    running = K32.WaitForSingleObject(handle, 0) != 0
-    K32.CloseHandle(handle)
-    return running
-
-
-def terminate(pid: int) -> None:
-    """taskkill /F /PID と同じく、そのプロセスだけを強制終了する。"""
-    handle = K32.OpenProcess(PROCESS_TERMINATE, False, pid)
-    if handle:
-        K32.TerminateProcess(handle, 1)
+    try:
+        if _describe(handle, process.pid) != process:
+            return False
+        done = bool(K32.TerminateProcess(handle, 1))
+        K32.WaitForSingleObject(handle, 5000)
+        return done
+    finally:
         K32.CloseHandle(handle)
+
+
+def terminate_tree(root: Process | None) -> None:
+    """root と、その子孫だけを強制終了する。既に終わっていれば何もしない。"""
+    for process in descendants(root) if root else []:
+        terminate(process)
+
+
+def remove_tree(path: str) -> bool:
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def work_dir() -> Iterator[str]:
+    """作業フォルダを作る。zsh の子や Broker は本体より少し遅れて終わるため、消せるまで待つ。"""
+    path = tempfile.mkdtemp()
+    try:
+        yield path
+    finally:
+        until(lambda: remove_tree(path), f"{path} を使うプロセスの終了")
 
 
 def until(condition: Callable[[], object], what: str, timeout: float = 15) -> None:
@@ -90,7 +186,7 @@ class Peer:
         env = os.environ | {"PY": Path(sys.executable).as_posix()}
         env |= {"LOG": self.log.as_posix(), "ZSH_EXE": exe.as_posix()} | extra
         env.pop("WINZSH_SHM_NAME", None)
-        self._pids: set[int] = set()
+        self._others: set[Process] = set()
         with open(self.log, "wb") as sink:
             self.proc = subprocess.Popen(
                 [str(exe), "-f", path.as_posix()],
@@ -101,6 +197,7 @@ class Peer:
                 creationflags=NO_WINDOW,
             )
         self.pid = self.proc.pid
+        self.process = identify(self.pid)
 
     def lines(self) -> list[str]:
         return self.log.read_text("utf-8", "replace").split("\n")[:-1]
@@ -117,16 +214,18 @@ class Peer:
             raise AssertionError(f"{err}: {self.lines()[-5:]}") from None
         return find()[len(start) :].strip()
 
-    def adopt(self, *pids: int) -> None:
-        """後片付けの対象に加える。台本が報告した子孫の PID を渡す。"""
-        self._pids.update(pids)
+    def adopt(self, *pids: int) -> list[Process]:
+        """台本が報告した子孫の PID を、照合できる形にして返す。後片付けの対象にも加える。"""
+        found = [identify_program(pid, self.process.born) for pid in pids]
+        self._others.update(found)
+        return found
 
     def __enter__(self) -> Peer:
         return self
 
     def __exit__(self, *exc) -> None:
-        for pid in self._pids:
-            terminate(pid)
+        for process in {*descendants(self.process), *self._others}:
+            terminate(process)
         self.proc.kill()
         self.proc.wait()
         self._dir.cleanup()

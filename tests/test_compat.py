@@ -24,6 +24,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from offscreen import ensure_offscreen
+from peer import identify, terminate_tree
+from skips import skipped
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = ROOT / "tests" / "compat"
@@ -75,9 +77,7 @@ def run_case(exe: Path, case: Path, msys: Path) -> str:
             try:
                 proc.wait(TIMEOUT)
             except subprocess.TimeoutExpired:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True
-                )
+                terminate_tree(identify(proc.pid))
                 return "TIMEOUT\n"
         return decode(out.read_bytes())
     finally:
@@ -131,6 +131,8 @@ def main() -> int:
         ensure_offscreen()
 
     cases = [c for c in sorted(CASES.glob("*.zsh")) if args.k in c.stem]
+    if not args.record:
+        cases = [c for c in cases if not skipped(__file__, c.stem)]
     with ThreadPoolExecutor(args.j) as pool:
         if args.record:
             for case, text in zip(cases, pool.map(record_case, cases)):
