@@ -1,0 +1,22 @@
+bar
+unset
+text
+unset
+text
+ok 0
+ZERR
+rc 124
+ZERR
+rc 3
+in
+x
+EXIT-trap
+sub sub
+2
+killed 143
+body
+after
+coproc tee co
+coproc timeout co
+sub 143
+int 130

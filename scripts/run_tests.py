@@ -26,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+from offscreen import ensure_offscreen  # noqa: E402
 
 
 def kill_tree(pid: int) -> None:
@@ -151,6 +153,7 @@ def main() -> int:
         "--check", type=Path, help="既知の失敗一覧 (JSON) と比較して終了コードを決める"
     )
     args = ap.parse_args()
+    ensure_offscreen()
 
     build = args.build.resolve()
     test_src = args.zsh_root.resolve() / "Test"

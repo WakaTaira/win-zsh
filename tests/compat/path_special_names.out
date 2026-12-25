@@ -1,0 +1,10 @@
+0 log-12:30.txt
+0 q\?x
+0 star\*
+0 pipe\|x
+0 lt\<gt\>
+0 dq\"x
+0 trail.
+0 trail\ 
+0 tab$'\t'x
+dq\"x log-12:30.txt lt\<gt\> pipe\|x q\?x star\* tab x trail trail.

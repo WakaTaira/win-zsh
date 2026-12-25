@@ -41,7 +41,7 @@
       "status": "fail",
       "cases": {
         "proc subst fd in forked subshell closed in parent": "mkfifo コマンドを使う検査。ファイルシステム上に FIFO を作れない",
-        "proc subst fd in forked subshell closed in parent (external command)": "tee >(...) を使う検査。名前付きパイプは切り詰め (TRUNCATE_EXISTING 等) を受け付けず、MSYS 製の tee はこの方法で開く"
+        "proc subst fd in forked subshell closed in parent (external command)": "直前の検査が作る FIFO (test_pipe) を使う。FIFO ではなく普通のファイルになるため、読み書きの順しだいで成否が変わる"
       }
     },
     "V06parameter": {

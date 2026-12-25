@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+"""Windows 固有の振る舞い（引数渡し、終了コード、設定ファイルの場所、ストアアプリ）を検査する。
+
+使い方:
+    python tests/test_windows.py [zsh.exe のパス] [-k 部分一致]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import test_compat
+import windows_clipboard
+import windows_watch
+from offscreen import ensure_offscreen
+from peer import Peer, alive, children, run_with_low_integrity, terminate, until
+
+ROOT = Path(__file__).resolve().parent.parent
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+SHOW_ARGS = "import json,sys;sys.stdout.write(json.dumps(sys.argv[1:]))"
+
+
+def zsh(exe: Path, *args: str, **env: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(exe), *args],
+        env=os.environ | {"PY": Path(sys.executable).as_posix()} | env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        creationflags=NO_WINDOW,
+    )
+
+
+def check(actual: object, expected: object) -> None:
+    if actual != expected:
+        raise AssertionError(f"期待 {expected!r}、実際 {actual!r}")
+
+
+def test_native_arguments(exe: Path) -> None:
+    """記号を含む引数が、ネイティブ製プログラムへ書いたまま届くこと。"""
+    marks = ["*", "?", "[a]", "{x,y}", "(x)", "~", "~/x", "@f", "'", '"', "\\", "\\\\"]
+    args = [a + m + b for m in marks for a in ("", "a ") for b in ("", "b", '"')]
+    args += ["", " ", "%PATH%", "^&|<>", "日本😀"]
+    with tempfile.TemporaryDirectory() as work:
+        script = Path(work, "args.zsh")
+        quoted = " ".join(map(shlex.quote, args))
+        script.write_text(f'$PY -X utf8 -c "$SHOW" {quoted}\n', "utf-8", newline="\n")
+        done = zsh(exe, "-f", script.as_posix(), SHOW=SHOW_ARGS)
+    check(json.loads(done.stdout), args)
+
+
+def test_msys_launcher_arguments(exe: Path) -> None:
+    """MSYS 製へ中継ぎする起動役 (git の bin/sh.exe、scoop の shim) にも、引数が書いたまま届くこと。"""
+    git = subprocess.run(["git", "--exec-path"], capture_output=True, text=True)
+    root = next(
+        p for p in Path(git.stdout.strip()).parents if (p / "usr/bin/sh.exe").exists()
+    )
+    shells = [
+        root / "bin/sh.exe",
+        root / "usr/bin/sh.exe",
+        Path.home() / "scoop/shims/sh.exe",
+    ]
+    args = [r"a\\*b", r"q\\" + '"\\', "C:\\x y\\", "\\\\\\", "it's *"]
+    show = 'for a in "$@"; do printf \'%s\\n\' "$a"; done'
+    for shell in filter(Path.exists, shells):
+        words = " ".join(map(shlex.quote, ["-c", show, "x", *args]))
+        done = zsh(exe, "-fc", f"$SHELL_EXE {words}", SHELL_EXE=shell.as_posix())
+        check(done.stdout.splitlines(), args)
+
+
+def test_backslash_command_path(exe: Path) -> None:
+    r"""C:\... と \\server\... の形のコマンド名を実行でき、whence などの答えも一致すること。"""
+    tool = str(Path(os.environ["SystemRoot"], "System32", "hostname.exe"))
+    unc = "\\\\localhost\\" + tool.replace(":", "$", 1)
+    name = zsh(exe, "-fc", '"$T"', T=Path(tool).as_posix()).stdout
+    check(bool(name.strip()), True)
+    paths = [tool, tool.removesuffix(".exe")] + ([unc] if os.path.exists(unc) else [])
+    for path in paths:
+        script = '"$T"; ("$T"); print -r -- "$("$T")"; whence -- $T; command -v $T; whence -w $T'
+        done = zsh(exe, "-fc", script, T=path)
+        check(done.stdout, name * 3 + f"{path}\n{path}\n{path}: command\n")
+    script = r"'C:\no\such.exe'; print $?; 'a\b'; print $?; whence 'C:\no\such.exe'; print $?"
+    check(zsh(exe, "-fc", script).stdout.split(), ["127", "127", "1"])
+    done = zsh(exe, "-fc", 'setopt restricted; "$T"; print $?', T=tool)
+    check(name.strip() in done.stdout, False)
+
+
+READ_ARG = "import sys;sys.stdout.write(open(sys.argv[1]).read())"
+WRITE_ARG = "import sys;open(sys.argv[1],'w').write('W\\n')"
+
+
+def test_native_opens_fd_arguments(exe: Path) -> None:
+    """ネイティブ製プログラムが、引数の /dev/fd/N や /dev/stdin を開けること。"""
+    script = r"""cd $D
+    print file > in; $PY -c $R /dev/fd/3 3< in
+    print pipe | $PY -c $R /dev/stdin; ( print sub | $PY -c $R /dev/stdin ) | $PY -c $R /dev/stdin
+    $PY -c $R /dev/fd/4 4< <(print fd4)
+    { read a; $PY -c $R /dev/stdin; read b; print "$a$b" } <<< $'1\n2'
+    $PY -c $W /dev/stdout | while read v; do print out$v; done
+    { $PY -c $W /dev/stderr } 2>&1 | while read v; do print err$v; done
+    $PY -c $W /dev/fd/5 5> out5; print "$(<out5)"
+    { $PY -c "import sys;print(open(sys.argv[1],'rb',0).read(4))" /dev/stdin; $PY -c $R /dev/stdin } < <(print abcdef)
+    $PY -c pass /dev/stdin < <(print unread); $PY -c pass /dev/stdout | read; print st=$pipestatus[1]
+    $PY -c $R /dev/fd/9 2> /dev/null; print closed=$?
+    """
+    with tempfile.TemporaryDirectory() as work:
+        done = zsh(exe, "-fc", script, D=work, R=READ_ARG, W=WRITE_ARG)
+    expected = "file pipe sub fd4 1 2 12 outW errW W b'abcd' ef st=0 closed=1"
+    check((done.stdout.split(), done.stderr), (expected.split(), ""))
+
+
+def test_script_from_pipe(exe: Path) -> None:
+    """パイプやヒアドキュメントで渡した台本が、黙って読み飛ばされずに実行され、一時ファイルも残らないこと。"""
+    script = r"""
+    $PY <(print 'print("procsubst")'); print 'print("stdin")' | $PY -W once /dev/stdin
+    $PY /dev/stdin x <<< 'import sys;print("heredoc",sys.argv[1])'
+    $SH <(print 'echo sh $1') arg; print 'echo bash' | $SH -eo pipefail /dev/stdin; $SH <(print 'exit 3'); print $?
+    """
+    git = subprocess.run(["git", "--exec-path"], capture_output=True, text=True)
+    root = next(
+        p for p in Path(git.stdout.strip()).parents if (p / "usr/bin/sh.exe").exists()
+    )
+    with tempfile.TemporaryDirectory() as work:
+        done = zsh(
+            exe,
+            "-fc",
+            script,
+            TEMP=work,
+            TMP=work,
+            SH=(root / "usr/bin/sh.exe").as_posix(),
+        )
+        check(done.stdout.split(), "procsubst stdin heredoc x sh arg bash 3".split())
+        check([p.name for p in Path(work).glob("zfd*")], [])
+
+
+def test_cmd_receives_raw_symbols(exe: Path) -> None:
+    """cmd.exe には、余分な引用符を付けずに渡すこと。"""
+    done = zsh(exe, "-fc", "cmd.exe /c for %i in '(foo)' do @echo %i")
+    check(done.stdout.strip(), "foo")
+
+
+def test_relative_program_after_cd(exe: Path) -> None:
+    """cd した先の実行ファイルを、./名前 で実行できること。"""
+    whoami = Path(os.environ["SystemRoot"], "System32", "whoami.exe")
+    with tempfile.TemporaryDirectory() as work:
+        shutil.copy(whoami, Path(work, "prog.exe"))
+        body = (
+            'cd "$WORK"; ./prog.exe >/dev/null; print $?; (./prog >/dev/null); print $?'
+        )
+        done = zsh(exe, "-fc", body, WORK=Path(work).as_posix())
+    check(done.stdout.split(), ["0", "0"])
+
+
+def test_help_switch_of_system_commands(exe: Path) -> None:
+    """引数を自前で読む付属コマンドに、ヘルプの指定 (/?) がそのまま届くこと。"""
+    done = zsh(
+        exe,
+        "-fc",
+        "subst.exe '/?' >/dev/null; print $?; xcopy.exe '/?' >/dev/null; print $?",
+    )
+    check(done.stdout.split(), ["0", "0"])
+
+
+def test_unix_socket_exists(exe: Path) -> None:
+    """リンクではない再解析ポイント (UNIX ソケット) を、リンク切れと取り違えないこと。"""
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work, "s.sock").as_posix()
+        make = (
+            "$e=[Net.Sockets.UnixDomainSocketEndPoint]::new($env:SOCK);"
+            "$s=[Net.Sockets.Socket]::new('Unix','Stream','Unspecified');"
+            "$s.Bind($e);$s.Listen(1);& $env:ZSH -fc '[[ -e $SOCK ]]; print $?'"
+        )
+        done = subprocess.run(
+            ["pwsh", "-NoProfile", "-Command", make],
+            env=os.environ | {"SOCK": path, "ZSH": str(exe)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=NO_WINDOW,
+        )
+        check(done.stdout.split(), ["0"])
+
+
+def test_failure_never_becomes_success(exe: Path) -> None:
+    """下位 8bit が 0 の失敗が、成功 (0) に化けないこと。"""
+    codes = (0, 1, 255, 256, 1024, 65536, 0x80070000 - 2**32, 0xC0000000 - 2**32)
+    script = 'for c in $=CODES; do $PY -c "import ctypes;ctypes.windll.kernel32.ExitProcess(ctypes.c_uint($c))"; print -n "$? "; done'
+    done = zsh(exe, "-fc", script, CODES=" ".join(map(str, codes)))
+    check(done.stdout.split(), "0 1 255 129 132 1 1 1".split())
+
+
+def test_crash_is_reported_to_parent(exe: Path) -> None:
+    """最後のコマンドがクラッシュしたとき、zsh の親にも 128 + シグナル番号が伝わること。"""
+    crash = f"cmd.exe /d /c 'exit {0xC0000005 - 2**32}'"
+    check(zsh(exe, "-fc", crash).returncode, 139)
+    check(zsh(exe, "-fc", crash + "; exit $?").returncode, 139)
+
+
+def test_global_startup_files(exe: Path) -> None:
+    """/etc/zshenv などが、ドライブ直下ではなく設置先の etc から読まれること。"""
+    with tempfile.TemporaryDirectory() as root:
+        (Path(root) / "bin").mkdir()
+        (Path(root) / "etc").mkdir()
+        copied = Path(shutil.copy2(exe, Path(root) / "bin" / "zsh.exe"))
+        for name in ("zshenv", "zprofile", "zlogin"):
+            Path(root, "etc", name).write_text(f"print {name}\n", "utf-8", newline="\n")
+        check(zsh(copied, "-fc", ":").stdout.split(), ["zshenv"])
+        login = zsh(copied, "-lc", ":", ZDOTDIR=root)
+        check(login.stdout.split(), ["zshenv", "zprofile", "zlogin"])
+
+
+def test_store_app_alias(exe: Path) -> None:
+    """ストアアプリの別名 (winget) を起動できること。"""
+    if not shutil.which("winget"):
+        print("SKIP winget が無い")
+        return
+    done = zsh(exe, "-fc", "winget --version; print rc=$?")
+    check(done.stdout.split()[-1], "rc=0")
+
+
+def test_unenforceable_limits_are_rejected(exe: Path) -> None:
+    """強制できない資源への有限の上限はエラーになり、無制限の指定と表示は通ること。"""
+    script = """
+    for o in f u m l n s; do
+      ulimit -$o 7 2>/dev/null; print -n "$o$? "
+      ulimit -$o unlimited; print -n "$? "
+    done
+    limit filesize 1m 2>/dev/null; print -n "limit$? "
+    ulimit -s 8192; print -n "stack$? "
+    ulimit -a >/dev/null; print -n "show$?"
+    """
+    expected = "f1 0 u1 0 m1 0 l1 0 n1 0 s1 0 limit1 stack0 show0"
+    check(zsh(exe, "-fc", script).stdout, expected)
+    check(zsh(exe, "-fc", f"( {script} ) | cat").stdout, expected)
+
+
+def test_limits_reach_descendants(exe: Path) -> None:
+    """上限が、外部プログラム・その子・ネストした zsh まで引き継がれること。"""
+    spin = "while 1: pass"
+    grandchild = "import subprocess,sys;sys.exit(subprocess.call([sys.executable,'-c','while 1: pass'])!=0xC0000044)"
+    kernel = "import os\nwhile 1: os.stat('.')"
+    script = """
+    ( ulimit -t 1; $PY -c $SPIN ); print -n "$? "
+    ( ulimit -t 1; $PY -c $KERNEL ); print -n "$? "
+    ( ulimit -t 1; $PY -c $GRAND ); print -n "$? "
+    ( ulimit -t 1; $ZSH -fc 'ulimit -t; trap "exit 3" XCPU; while :; do :; done' ); print -n "$? "
+    ( ulimit -v 200000; $PY -c 'bytearray(400 << 20)' 2>/dev/null ); print -n "$? "
+    ( ulimit -Hv 200000; $ZSH -fc 'ulimit -Hv; x=${(l:400000000::x:)}' 2>/dev/null ); print -n "$? "
+    ( ulimit -Sv 200000; $ZSH -fc 'ulimit -v unlimited; x=${(l:400000000::x:)}; print $#x' ); print $?
+    """
+    env = {"SPIN": spin, "GRAND": grandchild, "KERNEL": kernel, "ZSH": exe.as_posix()}
+    done = zsh(exe, "-fc", script, **env)
+    check(done.stdout.split(), "152 152 0 1 3 1 200000 1 400000000 0".split())
+
+
+def test_bg_nice_lowers_priority_class(exe: Path) -> None:
+    """BG_NICE を有効にした & だけが、外部プログラムも含めて低い優先度になること。"""
+    show = "import ctypes as c;k=c.windll.kernel32;print(k.GetPriorityClass(c.c_void_p(-1)),end=' ')"
+    script = """
+    [[ -o bgnice ]]; print -n "$? "
+    $PY -c $SHOW & wait
+    setopt bgnice
+    $PY -c $SHOW & wait
+    ( $ZSH -fc '$PY -c $SHOW' ) & wait
+    ( $PY -c $SHOW & wait ) & wait
+    $PY -c $SHOW
+    """
+    done = zsh(exe, "-fc", script, SHOW=show, ZSH=exe.as_posix())
+    normal, below, idle = "32", "16384", "64"
+    check(done.stdout.split(), ["1", normal, below, below, idle, normal])
+
+
+def test_process_table_grows(exe: Path) -> None:
+    """以前の上限 (512) を超える数のジョブを同時に動かせること。"""
+    script = """
+    zmodload zsh/zselect zsh/parameter
+    for i in {1..560}; do
+      C:/Windows/System32/PING.EXE -n 60 127.0.0.1 >/dev/null &
+      (( i % 20 )) || zselect -t 10
+    done
+    print ${#${(M)jobstates:#running*}}
+    kill %${(k)^jobstates}; wait; print $#jobstates
+    """
+    done = zsh(exe, "-fc", script)
+    check((done.stdout.split(), done.stderr), (["560", "0"], ""))
+
+
+def test_deep_recursion_in_subshell(exe: Path) -> None:
+    """fork した子でも、起動時に確保したスタックの範囲で深い再帰ができること。"""
+    script = "f() { (( $1 )) && f $(( $1 - 1 )) || print ok; }; f 900; ( ( f 900 ) ); f 900 | cat"
+    check(zsh(exe, "-fc", script).stdout.split(), ["ok"] * 3)
+
+
+DAEMON = """
+for s in HUP USR1 INT; do trap "print got $s" $s; done
+trap 'print got TERM; exit 7' TERM
+print pid $$
+while :; do sleep 0.02; done
+"""
+
+
+def send(exe: Path, script: str, *args: object) -> str:
+    """別のセッションから kill などを実行し、出力 (エラーを含む) を返す。"""
+    done = zsh(exe, "-fc", script, "sender", *map(str, args))
+    return (done.stdout + done.stderr).strip()
+
+
+def test_signal_reaches_trap_in_other_session(exe: Path) -> None:
+    """別の端末の zsh へ送ったシグナルで、相手の trap が走ること。送信元がサブシェルやパイプの中でも同じ。"""
+    forms = {
+        "USR1": "kill -USR1 $1; print $?",
+        "HUP": "( kill -HUP $1; print $? )",
+        "INT": "print x | { read; kill -INT $1; print $? } | cat",
+        "TERM": "kill -TERM $1 & wait $!; print $?",
+    }
+    with Peer(exe, DAEMON) as peer:
+        pid = int(peer.wait_line("pid "))
+        check(pid, peer.pid)
+        check(send(exe, "kill -0 $1; print $?", pid), "0")
+        for sig, script in forms.items():
+            check(send(exe, script, pid), "0")
+            peer.wait_line(f"got {sig}")
+        check(peer.proc.wait(10), 7)
+        check(send(exe, "kill -0 $1", pid).split(":")[-1].strip(), "no such process")
+
+
+def test_signal_reaches_subshell_in_other_session(exe: Path) -> None:
+    """別の端末のサブシェルと、その中で起動した zsh へも届くこと。"""
+    script = """
+( trap 'print sub USR1; exit 3' USR1; print sub $sysparams[pid]; while :; do sleep 0.02; done ) & a=$!
+$ZSH_EXE -fc 'trap "print nested USR1; exit 4" USR1; print nested $$; while :; do sleep 0.02; done' & b=$!
+wait $a; print status $?; wait $b; print status $?; exit 4
+"""
+    with Peer(exe, "zmodload zsh/system" + script) as peer:
+        targets = [int(peer.wait_line("sub ")), int(peer.wait_line("nested "))]
+        check(send(exe, "kill -USR1 $1 $2; print $?", *targets), "0")
+        check(peer.proc.wait(10), 4)
+        got = sorted(s for s in peer.lines() if "USR1" in s or "status" in s)
+        check(got, ["nested USR1", "status 3", "status 4", "sub USR1"])
+
+
+def test_untrapped_signal_ends_other_session(exe: Path) -> None:
+    """trap の無い zsh は、別の端末からのシグナルで 128 + 番号として終わること。"""
+    for sig, code in (("TERM", 143), ("KILL", 137)):
+        with Peer(exe, "print pid $$; while :; do sleep 0.02; done") as peer:
+            peer.wait_line("pid ")
+            check(send(exe, f"kill -{sig} $1; print $?", peer.pid), "0")
+            check(peer.proc.wait(10), code)
+
+
+def test_stop_and_continue_other_session(exe: Path) -> None:
+    """別の端末の zsh と、そこで動く外部プログラムを止めて再開できること。"""
+    ticker = "import time\nwhile 1: print('py', flush=True); time.sleep(.02)"
+    script = f"""
+$PY -c "{ticker}" & print ext $!
+trap 'print got USR1' USR1
+print pid $$; while :; do print zsh; sleep 0.02; done
+"""
+    with Peer(exe, script) as peer:
+        targets = {
+            "zsh": int(peer.wait_line("pid ")),
+            "py": int(peer.wait_line("ext ")),
+        }
+        peer.adopt(targets["py"])
+        peer.wait_line("py")
+        for name, pid in targets.items():
+
+            def count():
+                return peer.lines().count(name)
+
+            check(send(exe, "kill -STOP $1; print $?", pid), "0")
+            time.sleep(0.2)
+            stopped = count()
+            time.sleep(0.4)
+            check(count(), stopped)
+            check(send(exe, "kill -0 $1; print $?", pid), "0")
+            if name == "zsh":
+                check(send(exe, "kill -USR1 $1; print $?", pid), "0")
+            check(send(exe, "kill -CONT $1; print $?", pid), "0")
+            until(lambda: count() > stopped, f"{name} が再開しない")
+        peer.wait_line("got USR1")
+        check(send(exe, "kill -TERM $1; print $?", targets["py"]), "0")
+
+
+def test_signal_process_group_in_other_session(exe: Path) -> None:
+    """別の端末のプロセスグループ全体へ送れること。"""
+    script = """
+setopt monitor
+{ ( trap 'print a TERM; exit' TERM; print ready >&2; while :; do sleep 0.02; done ) |
+  ( trap 'cat; print b TERM; exit' TERM; print ready >&2; while :; do sleep 0.02; done ) } &
+print pgid $!
+wait
+"""
+    with Peer(exe, script) as peer:
+        until(lambda: peer.lines().count("ready") >= 2, "ジョブが始まらない")
+        pgid = int(peer.wait_line("pgid "))
+        check(send(exe, "kill -0 -- -$1; print $?", pgid), "0")
+        check(send(exe, "( kill -TERM -- -$1; print $? )", pgid), "0")
+        until(lambda: {"a TERM", "b TERM"} <= set(peer.lines()), "全員には届かない")
+        peer.proc.wait(10)
+        check(
+            send(exe, "kill -0 -- -$1", pgid).split(":")[-1].strip(), "no such process"
+        )
+
+
+SLEEPER = "import subprocess,sys,os,time;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);print('inner',os.getpid(),p.pid,flush=True);time.sleep(60)"
+
+
+def test_exec_wrapper_takes_program_along(exe: Path) -> None:
+    """exec した zsh や $! を止めると、中身のプログラムとその子も止まること。入れ物だけの強制終了でも同じ。"""
+    scripts = {
+        "exec": "print pid $$; exec $PY -c $SLEEPER",
+        "background": "$PY -c $SLEEPER & print pid $!; wait",
+        "nested": "$ZSH_EXE -fc 'print pid $$; exec $PY -c $SLEEPER'; :",
+    }
+    killers = {
+        "kill": lambda pid: check(send(exe, "kill $1; print $?", pid), "0"),
+        "taskkill": terminate,
+    }
+    for how, script in scripts.items():
+        for tool, killer in killers.items():
+            with Peer(exe, script, SLEEPER=SLEEPER) as peer:
+                inner = [int(p) for p in peer.wait_line("inner ").split()]
+                pid = int(peer.wait_line("pid "))
+                peer.adopt(pid, *inner)
+                check([alive(p) for p in (pid, *inner)], [True] * 3)
+                killer(pid)
+
+                def left():
+                    return [p for p in (pid, *inner) if alive(p)]
+
+                until(lambda: not left(), f"{how} を {tool} で止めても残る", 5)
+
+
+def test_killed_shell_keeps_its_jobs(exe: Path) -> None:
+    """入れ子の zsh が強制終了されても、kill -9 と同じくその zsh が起動したジョブは残ること。"""
+    script = "$ZSH_EXE -fc '$PY -c \"import time;time.sleep(60)\" & print job $!; print pid $$; while :; do sleep 0.02; done'; print end; sleep 5"
+    with Peer(exe, script) as peer:
+        job, pid = int(peer.wait_line("job ")), int(peer.wait_line("pid "))
+        peer.adopt(job, pid)
+        terminate(pid)
+        peer.wait_line("end")
+        time.sleep(0.5)
+        check(alive(job), True)
+        check(send(exe, "kill $1; print $?", job), "0")
+        until(lambda: not alive(job), "ジョブが止まらない")
+
+
+def test_killed_orphan_is_not_alive(exe: Path) -> None:
+    """親を失ったジョブが強制終了されたら、同じ端末からも別の端末からも「居ない」と分かること。"""
+    script = """
+( ( while :; do sleep 0.02; done ) & print orphan $! )
+zmodload zsh/zselect
+until [[ -e $LOG.go ]]; do zselect -t 2; done
+kill -0 ${"$(<$LOG)"##* } 2>/dev/null; print same $?
+sleep 5
+"""
+    with Peer(exe, script) as peer:
+        pid = int(peer.wait_line("orphan "))
+        check(send(exe, "kill -0 $1; print $?", pid), "0")
+        terminate(pid)
+        Path(f"{peer.log}.go").touch()
+        check(peer.wait_line("same "), "1")
+        check(send(exe, "kill -0 $1", pid).split(":")[-1].strip(), "no such process")
+
+
+def test_unreachable_session_is_an_error(exe: Path) -> None:
+    """シグナルを伝えられない相手 (Broker を失った zsh) では、trap を飛ばして殺さず失敗すること。"""
+    with Peer(exe, DAEMON.replace("sleep 0.02", ":")) as peer:
+        peer.wait_line("pid ")
+        for broker in children(peer.pid):
+            terminate(broker)
+        reply = send(exe, "kill -HUP $1; print $?; kill -0 $1; print $?", peer.pid)
+        check(reply.split("\n")[:2], ["1", "0"])
+        check("failed: function not implemented" in reply, True)
+        check(peer.proc.poll(), None)
+        check(send(exe, "kill -KILL $1; print $?", peer.pid), "0")
+        check(peer.proc.wait(10), 137)
+
+
+def test_lower_privilege_is_refused(exe: Path) -> None:
+    """権限の低い zsh から送ったシグナルは、存在確認も含めて権限エラーになり、相手に影響しないこと。"""
+    script = "for s in 0 USR1 TERM KILL; do kill -$s $1; print $?; done; ( kill -HUP $1; print $? )"
+    with Peer(exe, DAEMON) as peer, tempfile.TemporaryDirectory() as work:
+        peer.wait_line("pid ")
+        out = Path(work, "out")
+        run_with_low_integrity([str(exe), "-fc", script, "low", str(peer.pid)], out)
+        text = out.read_text("utf-8")
+        check((text.count("not permitted"), text.count("1\n")), (5, 5))
+        time.sleep(0.2)
+        check((peer.proc.poll(), [s for s in peer.lines() if "got" in s]), (None, []))
+
+
+def test_disowned_jobs_survive_terminal_close(exe: Path) -> None:
+    """端末を閉じても disown したジョブが動き続け、コマンドを起動でき、別の端末から止められること。"""
+    from conpty import K32, Session
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        log = Path(work, "log").as_posix()
+        env = os.environ | {"PY": Path(sys.executable).as_posix(), "LOG": log}
+        env |= {
+            "FREE": "import ctypes,time;ctypes.windll.kernel32.FreeConsole();time.sleep(60)"
+        }
+        loop = "( trap 'print bye >> $LOG; exit' TERM; while :; do $PY -c 'print(1)' > $LOG.n; print tick >> $LOG; done ) &!"
+        s = Session(str(exe), ["-f", "-i"], env=env, cwd=work)
+        s.wait("[%#] ", 20)
+        s.send(f"{loop}; print loop=$!; $PY -c $FREE &!\r")
+        s.wait(r"loop=\d+", 20)
+        s.send("print free=$!\r")
+        s.wait(r"free=\d+", 20)
+        pids = [int(re.search(rf"{k}=(\d+)", s.text())[1]) for k in ("loop", "free")]
+
+        def ticks():
+            return (
+                Path(log).read_text("utf-8").count("tick") if Path(log).exists() else 0
+            )
+
+        try:
+            until(lambda: ticks() > 0, "ループが始まらない")
+            time.sleep(0.5)
+            # 残るジョブが端末への接続を持つため、出力の読み取り側はジョブが終わるまで閉じられない
+            K32.ClosePseudoConsole(s._pc)
+            s._pc = None
+            check(s.exit_code() is None, False)
+            before = ticks()
+            until(
+                lambda: ticks() > before + 2, "端末を閉じた後にコマンドを起動できない"
+            )
+            check([alive(p) for p in pids], [True, True])
+            check(send(exe, "kill $1 $2; print $?", *pids), "0")
+            until(lambda: not any(map(alive, pids)), "別の端末から止められない")
+            check(Path(log).read_text("utf-8").endswith("bye\n"), True)
+        finally:
+            for pid in pids:
+                terminate(pid)
+            s.close()
+
+
+def test_clipboard(exe: Path) -> None:
+    """/dev/clipboard (tests/windows_clipboard.py を、利用者のクリップボードから隔離して動かす)。"""
+    code, out = windows_clipboard.run_all(exe)
+    print(out, end="")
+    check(code, 0)
+
+
+def test_folder_watch(exe: Path) -> None:
+    """zsh/win/watch (tests/windows_watch.py)。"""
+    script = Path(windows_watch.__file__)
+    done = subprocess.run(
+        [sys.executable, str(script), str(exe)], timeout=180, creationflags=NO_WINDOW
+    )
+    check(done.returncode, 0)
+
+
+# 開かない stat と開く stat で、同じ結果になるべき操作。書き込み用に開いたままの変更や、置き換えの直後も含める
+STAT_SCRIPT = r"""
+zmodload zsh/stat; zmodload -F zsh/files b:zf_ln b:zf_mv b:zf_rm b:zf_mkdir b:zf_rmdir
+show() {
+  local f
+  for f; do
+    zstat -H st -- $f 2>/dev/null && print -r -- "$f ${(kv)st[(I)(mode|size|nlink|uid)]}" || print -r -- "$f 無し"
+    zstat -L -H st -- $f 2>/dev/null && print -r -- "  L ${(kv)st[(I)(mode|size|nlink)]}"
+    [[ -e $f ]] && print -n e; [[ -f $f ]] && print -n f; [[ -d $f ]] && print -n d; [[ -x $f ]] && print -n x
+    [[ -s $f ]] && print -n s; [[ -w $f ]] && print -n w; [[ -h $f ]] && print -n h; [[ -b $f ]] && print -n b; print
+  done
+}
+work() {
+  zf_mkdir -p tree/sub/日本 tree/.dot; print '#!/bin/sh' > tree/script; print text > tree/plain; : > tree/empty.zsh
+  print MZ > tree/tool.exe; print x > tree/sub/日本/a.c; zf_ln tree/plain tree/hard
+  zf_ln -s sub tree/dirlink; zf_ln -s plain tree/link; zf_ln -s nowhere tree/broken; zf_ln -s loop tree/loop
+  show tree tree/ tree/*(ND) tree/tool tree/none tree/none/x tree/plain/ tree/plain/x . / /dev/null C:/ C: tree/dirlink/日本/a.c
+  print A **/*(DN); print B **/*(/N); print C **/*(.N); print D **/*(*N); print E **/*(@N); print F **/*(-@N)
+  { print G ***/*(N); } 2>/dev/null; print H **/*(xN) - **/*(^xN); print I **/*(TN); print J **/*(-/N) - **/*(-.N); print K tree/*(L0N)
+  print L tree/*(Nl2) - tree/*(N.,*) - tree/*(N/F) - tree/*(N/^F); setopt marktypes 2>/dev/null; setopt markdirs; print M **/*(N)
+  unsetopt markdirs
+  # 変更の直後
+  exec {fd}>>tree/plain; print more >&$fd; show tree/plain tree/hard; exec {fd}>&-
+  print '#!' > tree/plain; show tree/plain tree/hard; print no > tree/plain; show tree/plain
+  zf_rm tree/link; show tree/link; zf_ln -s script tree/link; show tree/link
+  zf_rm tree/hard; show tree/plain; zf_mv tree/script tree/plain; show tree/plain tree/script
+  zf_rm tree/empty.zsh; zf_mkdir tree/empty.zsh; show tree/empty.zsh; print N **/*(/N)
+  cmd.exe /d /c 'echo out> tree\\ext & attrib +r tree\\tool.exe'; show tree/ext tree/tool.exe
+  cmd.exe /d /c 'attrib -r tree\\tool.exe & del tree\\ext & rmdir tree\\empty.zsh'; show tree/ext tree/empty.zsh
+  zstat -H a tree/plain; exec {fd}<tree/plain; zstat -f $fd -H b; exec {fd}<&-
+  for k in device inode nlink size mtime ctime; do [[ $a[$k] = $b[$k] ]] || print 不一致 $k $a[$k] $b[$k]; done
+  [[ tree/plain -ef tree/./plain && ! tree/plain -ef tree/tool.exe ]] || print 不一致 ef
+}
+case $WHERE in
+  root) work;; sub) (work);; pipe) work | while read -r l; do print -r -- $l; done;; subst) print -r -- "$(work)";;
+esac
+"""
+
+
+def test_stat_without_open(exe: Path) -> None:
+    """ファイルを開かない stat が、開いて調べる従来の stat と同じ結果になること (親・サブシェル・パイプの中)。"""
+    outputs = []
+    for where in ("root", "sub", "pipe", "subst"):
+        for legacy in ({}, {"WINZSH_NO_STAT_BY_NAME": "1"}):
+            with tempfile.TemporaryDirectory() as work:
+                script = Path(work, "s.zsh")
+                script.write_text(STAT_SCRIPT, "utf-8", newline="\n")
+                body = f"cd {shlex.quote(Path(work).as_posix())} && . ./s.zsh"
+                done = zsh(exe, "-fc", body, WHERE=where, **legacy)
+            check(done.stderr, "")
+            check([line for line in done.stdout.splitlines() if "不一致" in line], [])
+            outputs.append(done.stdout.replace("  L", "L"))
+    check(outputs[0].splitlines()[-2], "tree/empty.zsh 無し")
+    for other in outputs[1:]:
+        for got, want in zip(other.splitlines(), outputs[0].splitlines()):
+            check(got, want)
+
+
+def test_first_command_waits_for_broker(exe: Path) -> None:
+    """起動直後に、サブシェル・パイプ・背景・入れ子の zsh から外部コマンドを使えること。"""
+    bodies = {
+        "cmd.exe /c echo a": ["a"],
+        "(cmd.exe /c echo b)": ["b"],
+        "x=$(cmd.exe /c echo c); print $x": ["c"],
+        "cmd.exe /c echo d | { read x; print $x; }": ["d"],
+        "cmd.exe /c echo e & wait $!; print $?": ["e", "0"],
+        "{ cmd.exe /c echo f & cmd.exe /c echo f & cmd.exe /c echo f & wait; }": ["f"]
+        * 3,
+        'zsh -fc "(cmd.exe /c echo g)"': ["g"],
+        "cmd.exe /c ping -n 30 127.0.0.1 >/dev/null & kill $!; wait $!; print $?": [
+            "143"
+        ],
+    }
+    for body, want in bodies.items():
+        script = f'zsh() {{ {shlex.quote(exe.as_posix())} "$@" }}; {body}'
+        for _ in range(5):
+            check((body, zsh(exe, "-fc", script).stdout.split()), (body, want))
+
+
+def test_relative_command_after_cd(exe: Path) -> None:
+    """cd した先から、相対パスで外部プログラムを起動できること。同名の別ファイルを起動しないこと。"""
+    system32 = Path(os.environ["SYSTEMROOT"], "System32")
+    with tempfile.TemporaryDirectory() as work:
+        sub = Path(work, "a", "b")
+        sub.mkdir(parents=True)
+        shutil.copy2(system32 / "hostname.exe", sub / "tool.exe")
+        shutil.copy2(system32 / "whoami.exe", Path(work, "tool.exe"))
+        want = subprocess.run(
+            [str(sub / "tool.exe")], capture_output=True, text=True
+        ).stdout.split()
+        steps = "./tool; ./tool.exe; ../b/tool; x=$(./tool); print $x; (cd ..; b/tool)"
+        body = f"cd {shlex.quote(Path(work).as_posix())}; cd a/b; {steps}"
+        done = zsh(exe, "-fc", body)
+        check(done.stdout.split(), want * 5)
+        started = subprocess.run(
+            [str(exe), "-fc", "cd a/b; ./tool"],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+        )
+        check(started.stdout.split(), want)
+
+
+def test_cwd_is_free_after_exit(exe: Path) -> None:
+    """zsh が終わった直後に、作業フォルダを消せること。"""
+    for _ in range(20):
+        work = tempfile.mkdtemp()
+        subprocess.run([str(exe), "-fc", ":"], cwd=work, creationflags=NO_WINDOW)
+        try:
+            os.rmdir(work)
+        except OSError as err:
+            raise AssertionError(err) from err
+
+
+def test_tools_hand_over_to_external(exe: Path) -> None:
+    """小道具が、対応しない指定・command・disable のとき、同名の外部コマンドを実行すること。"""
+    body = """path=($PWD $path)
+tee --unknown </dev/null; command tee 1 </dev/null; disable tee; tee 2 </dev/null; enable tee
+print -r -- in | tee; (tee --unknown </dev/null) | cat
+path=(); flock --unknown; print rc=$?"""
+    with tempfile.TemporaryDirectory() as work:
+        Path(work, "tee.cmd").write_text("@echo external %*\r\n", "utf-8")
+        done = zsh(exe, "-fc", f"cd {shlex.quote(Path(work).as_posix())}\n{body}")
+    lines = [line.rstrip() for line in done.stdout.splitlines()]
+    check(
+        lines,
+        ["external --unknown", "external 1", "external 2", "in", "external --unknown"]
+        + ["rc=64"],
+    )
+    check("flock" in done.stderr, True)
+
+
+def test_timeout_of_windows_and_gnu(exe: Path) -> None:
+    """timeout が、GNU の書き方では時間を限り、Windows の書き方では timeout.exe を実行すること。"""
+    body = """timeout '/?' >/dev/null; print $?
+timeout /t 0 >/dev/null 2>&1; print $?
+timeout 0.3 $PY -c 'import time; time.sleep(20)'; print $?
+(timeout 0.3 $PY -c 'import time; time.sleep(20)'; print $?) | cat
+timeout 9 $PY -c 'raise SystemExit(7)'; print $?"""
+    windows = subprocess.run(
+        ["timeout.exe", "/t", "0"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        creationflags=NO_WINDOW,
+    )
+    done = zsh(exe, "-fc", body)
+    check(done.stdout.split(), ["0", str(windows.returncode), "124", "124", "7"])
+
+
+def test_flock_and_zsystem_exclude_each_other(exe: Path) -> None:
+    """flock と zsystem flock が互いを排除すること。効かない解除を成功と報告しないこと。"""
+    body = """zmodload zsh/system
+: >lock; exec 8<>lock 9<>lock
+(zsystem flock lock; print held; sleep 1) | { read x; flock -n 9; print $?; cat; }
+(flock 9; print held; sleep 1) | { read x; zsystem flock -t 0 lock; print $?; cat; }
+flock 8; flock -n 9; print $?; (flock -u 8) 2>/dev/null; print $?; flock -n 9; print $?
+flock -u 8; flock -n 9; print $?"""
+    with tempfile.TemporaryDirectory() as work:
+        done = zsh(exe, "-fc", f"cd {shlex.quote(Path(work).as_posix())}\n{body}")
+    check(done.stdout.split(), ["1", "1", "1", "65", "1", "0"])
+
+
+def test_pgrep_of_native_programs(exe: Path) -> None:
+    """pgrep / pidof が .exe の有無を問わずに名前を照合し、$! と同じ番号を返すこと。"""
+    body = """cd $WORK; cp $PY_BASE $NAME.exe
+./$NAME.exe -c 'import time; time.sleep(20)' &
+sleep 0.5; print $!
+pgrep -x $NAME; pgrep -x $NAME.exe; pidof $NAME; pgrep -P $$ $NAME; (pgrep $NAME) | cat
+pkill -x $NAME; print $?; wait $!; pgrep $NAME; print $?"""
+    base = Path(sys.base_prefix)
+    name = f"wzt{os.getpid()}"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        done = zsh(
+            exe,
+            "-fc",
+            body,
+            WORK=Path(work).as_posix(),
+            NAME=name,
+            PY_BASE=(base / "python.exe").as_posix(),
+            PYTHONHOME=str(base),
+            PATH=str(base) + os.pathsep + os.environ["PATH"],
+        )
+    words = done.stdout.split()
+    check(words, [words[0]] * 6 + ["0", "1"])
+
+
+def test_start_with_pipe_in_use(exe: Path) -> None:
+    """他のプロセスが読み取り待ちをしているパイプを継承しても、起動が止まらないこと。"""
+    reader, writer = os.pipe()
+    waiting = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.raw.read(1)"],
+        stdin=reader,
+        creationflags=NO_WINDOW,
+    )
+    time.sleep(0.7)
+    try:
+        done = subprocess.run(
+            [str(exe), "-fc", "print ok"],
+            stdin=reader,
+            capture_output=True,
+            timeout=10,
+            creationflags=NO_WINDOW,
+        )
+        check(done.stdout.strip(), b"ok")
+        # zsh から起動した zsh は、親から端末の情報を引き継ぐ別の経路を通る
+        nested = subprocess.run(
+            [str(exe), "-fc", f"'{exe.as_posix()}' -fc 'print nested'; :"],
+            stdin=reader,
+            capture_output=True,
+            timeout=10,
+            creationflags=NO_WINDOW,
+        )
+        check(nested.stdout.strip(), b"nested")
+    finally:
+        os.write(writer, b"x")
+        waiting.wait(10)
+        os.close(reader)
+        os.close(writer)
+
+
+def test_msys_device_arguments(exe: Path) -> None:
+    """MSYS 製プログラムへ渡した /dev/null の FD が、NUL という名前の実ファイルにならないこと。"""
+    tee = test_compat.find_msys_bin() / "tee.exe"
+    with tempfile.TemporaryDirectory() as work:
+        done = subprocess.run(
+            [str(exe), "-fc", f"print x | '{tee.as_posix()}' /dev/fd/3 3>/dev/null"],
+            cwd=work,
+            capture_output=True,
+            timeout=30,
+            creationflags=NO_WINDOW,
+        )
+        check((done.returncode, done.stdout.strip()), (0, b"x"))
+        check(os.listdir(work), [])
+
+
+def test_stopped_job_ends_with_shell(exe: Path) -> None:
+    """止めた子を残して終わると、同じグループの子も、再開して終わること。"""
+    script = "ping -n 30 127.0.0.1 >/dev/null & sleep 0.5; kill -STOP $!; print $!"
+    pid = zsh(exe, "-fc", script).stdout.strip()
+    time.sleep(1)
+    alive = zsh(exe, "-fc", f"kill -0 {int(pid)} 2>/dev/null; print $?").stdout.strip()
+    check(int(alive), 1)
+
+
+def test_subshell_with_stopped_job(exe: Path) -> None:
+    """サブシェルが止めた子を残して終わっても、同じグループの親は続くこと。"""
+    script = (
+        "( ping -n 30 127.0.0.1 >/dev/null & sleep 0.5; kill -STOP $! ); print alive"
+    )
+    check(zsh(exe, "-fc", script).stdout.strip(), "alive")
+
+
+def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("exe", nargs="?", default=str(ROOT / "build/bin/zsh.exe"))
+    parser.add_argument("-k", default="")
+    args = parser.parse_args()
+    ensure_offscreen()
+    exe, failed = Path(args.exe).resolve(), 0
+    for name, test in list(globals().items()):
+        if not (name.startswith("test_") and callable(test)) or args.k not in name:
+            continue
+        try:
+            test(exe)
+            print(f"PASS {name}")
+        except (AssertionError, ValueError, subprocess.TimeoutExpired) as err:
+            failed += 1
+            print(f"FAIL {name}: {err}")
+    print(f"失敗 {failed} 件")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

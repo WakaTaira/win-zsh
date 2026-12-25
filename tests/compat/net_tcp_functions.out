@@ -1,0 +1,13 @@
+open 0
+<-[main] echo hello
+<-[main] second
+<-[main] echo hello
+<-[main] second
+<-[main] echo again
+<-[main] second
+expect 2 <-[main] second
+sess:main; fd:3 *
+<-[main] echo one
+<-[main] second
+last 1
+close 0

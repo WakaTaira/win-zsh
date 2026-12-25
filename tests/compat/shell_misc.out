@@ -1,0 +1,24 @@
+try
+handled
+cleanup:0
+r=3
+debug-ok
+1 --long rest=z
+a
+b
+x-y-z
+typeset -A h=( [k]=v )
+0007
+3.14
+to-real
+[captured]
+killed=143
+sub=7
+neg=1
+a b c
+....ab ab....
+ok
+:10
+onetwo
+9
+b bc

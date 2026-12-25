@@ -4,8 +4,10 @@
 自身をコンソール無しで起動し直し、その中から zsh を起動する。
 ウィンドウは、起動した zsh とその子孫が所有するものだけを調べる。
 
+ウィンドウを実際に開く検査は、--visible を付けたときだけ実行する。
+
 使い方:
-    python tests/test_headless.py [zsh.exe のパス] [-k 部分一致]
+    python tests/test_headless.py [zsh.exe のパス] [-k 部分一致] [--visible]
 """
 
 from __future__ import annotations
@@ -195,6 +197,9 @@ def test_exit_keeps_background_job(exe: str) -> None:
     assert "survived" in run.text(), run.text()
 
 
+OPENS_WINDOW = {"test_window_without_option"}
+
+
 def test_window_without_option(exe: str) -> None:
     script = "[[ -t 0 && -t 1 ]] && print -u3 tty\nprint -u3 $(print sub)\n(ping.exe -n 3 127.0.0.1)\nexit 4"
     run = Run(exe, "window", script)
@@ -227,15 +232,19 @@ def run_one(name: str, exe: str) -> tuple[bool, str]:
         return False, f"FAIL {name}\n{traceback.format_exc()}"
 
 
-def run_detached(exe: str, pattern: str, result: Path) -> int:
+def run_detached(exe: str, pattern: str, visible: bool, result: Path) -> int:
     # 親から受け継いだ標準ハンドルを zsh へ渡さない
     for std in (-10, -11, -12):
         kernel32.SetStdHandle(wintypes.DWORD(std & 0xFFFFFFFF), None)
     names = [n for n in globals() if n.startswith("test_") and pattern in n]
+    skipped = [] if visible else [n for n in names if n in OPENS_WINDOW]
+    names = [n for n in names if n not in skipped]
     with ThreadPoolExecutor(len(names) or 1) as pool:
         results = list(pool.map(lambda n: run_one(n, exe), names))
     failed = sum(not ok for ok, _ in results)
-    lines = [text for _, text in results] + [f"失敗 {failed} 件"]
+    lines = [text for _, text in results]
+    lines += [f"SKIP {n}: 画面にウィンドウを開く (--visible で実行)" for n in skipped]
+    lines.append(f"失敗 {failed} 件")
     result.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 1 if failed else 0
 
@@ -244,11 +253,14 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("exe", nargs="?", default=str(ROOT / "build" / "bin" / "zsh.exe"))
     ap.add_argument("-k", default="")
+    ap.add_argument(
+        "--visible", action="store_true", help="画面にウィンドウを開く検査も実行する"
+    )
     ap.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
     exe, result = str(Path(args.exe).resolve()), AREA / "result.txt"
     if args.detached:
-        return run_detached(exe, args.k, result)
+        return run_detached(exe, args.k, args.visible, result)
 
     sys.stdout.reconfigure(encoding="utf-8")
     if sys.getwindowsversion().build < MIN_BUILD:
@@ -257,7 +269,8 @@ def main() -> int:
     shutil.rmtree(AREA, ignore_errors=True)
     AREA.mkdir(parents=True)
     code = subprocess.run(
-        [sys.executable, __file__, exe, "-k", args.k, "--detached"],
+        [sys.executable, __file__, exe, "-k", args.k, "--detached"]
+        + ["--visible"] * args.visible,
         creationflags=subprocess.DETACHED_PROCESS,
         timeout=120,
     ).returncode

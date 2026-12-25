@@ -1,0 +1,32 @@
+quick
+rc=0
+rc=124
+rc=137
+rc=143
+rc=124
+unlimited
+rc=0
+rc=3
+rc=125
+rc=127
+rc=125
+rc=125
+rc=125
+rc=125
+rc=137
+a b|it's||rc=0
+rc=137
+bye
+rc=124
+bye
+rc=4
+pipe 124 0
+in
+cs 124
+sub 124
+bg 124
+stopped
+killed 0
+nested 124
+locked
+fast 0

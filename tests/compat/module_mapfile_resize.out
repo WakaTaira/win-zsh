@@ -1,0 +1,5 @@
+短くする: abc size=3
+長くする: size=50
+同じ長さ: ABCDEFGHIJ
+新規: size=5
+読み取り: ABCDEFGHIJ

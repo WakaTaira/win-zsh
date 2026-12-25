@@ -1,0 +1,5 @@
+x\ y 'x y' "x y" $'x y'
+3
+a b"c d" $e ; f
+k k2 v v2 
+a,b,c X Y X Y 00042

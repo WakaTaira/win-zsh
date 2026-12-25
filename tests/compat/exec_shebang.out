@@ -1,0 +1,8 @@
+z a
+sh b
+noshebang c
+st=0
+envS
+st=0
++ echo y
+y

@@ -13,16 +13,20 @@ import argparse
 import os
 import re
 import shutil
+import socket
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
 
 from conpty import Session
+from offscreen import ensure_offscreen
 
 ROOT = Path(__file__).resolve().parent.parent
 AREA = ROOT / "build" / "interactive"
 PROMPT = r"PROMPT> "
+PYTHON = f"'{Path(sys.executable).as_posix()}'"
 RC = """\
 PROMPT='PROMPT> '; RPROMPT='<RP>'
 HISTFILE=$HOME/history; HISTSIZE=1000; SAVEHIST=1000
@@ -63,6 +67,13 @@ def run(s: Session, line: str, pattern: str, timeout: float = 15) -> None:
     s.mark()
     s.send(line + "\r")
     expect(s, pattern + r".*" + PROMPT, timeout)
+
+
+def enter(s: Session, line: str, pattern: str) -> None:
+    """行を実行し、プロンプトへ戻る前の出力を待つ。"""
+    s.mark()
+    s.send(line + "\r")
+    expect(s, pattern)
 
 
 def find_msys_sleep() -> Path | None:
@@ -131,6 +142,19 @@ def test_ctrl_c_status_of_msys_command(s: Session) -> None:
     s.send("\x03")
     expect(s, PROMPT)
     run(s, "print rc=$?", r"\nrc=130")
+
+
+def test_console_as_fd_argument(s: Session) -> None:
+    """ネイティブ製プログラムが、端末を /dev/stdout や /dev/stdin として開けること。"""
+    python = f"'{Path(sys.executable).as_posix()}'"
+    code = 'import sys;open(sys.argv[1],"w").write("opened_%d\\n"%(40+2))'
+    run(s, f"{python} -c '{code}' /dev/stdout", r"opened_42")
+    code = 'import sys;print("got_"+open(sys.argv[1]).readline().strip()[::-1])'
+    s.mark()
+    s.send(f"{python} -c '{code}' /dev/stdin\r")
+    time.sleep(1)
+    s.send("abc\r")
+    expect(s, r"got_cba.*" + PROMPT)
 
 
 def test_incremental_search(s: Session) -> None:
@@ -204,7 +228,8 @@ def test_closed_stdin_command_substitution(s: Session) -> None:
 def test_nested_shell(s: Session) -> None:
     s.mark()
     s.send("zsh -f\r")
-    expect(s, r"\n\S+% ")
+    # 画面全体の描き直しと重なると、改行の代わりに空白で行が埋められて届く
+    expect(s, r"[\n ]\S+% ")
     s.mark()
     s.send("print nested=$SHLVL; exit 7\r")
     expect(s, r"nested=\d+.*" + PROMPT)
@@ -247,6 +272,24 @@ def test_resize(s: Session) -> None:
     run(s, "print $COLUMNS x $LINES", "120 x 40")
 
 
+def test_watch_in_zle(s: Session) -> None:
+    """入力の途中でも、監視 FD への zle -F が変更を受け取り、入力中の行が残ること。"""
+    lines = (
+        "zmodload zsh/win/watch zsh/zselect; mkdir -p watched; zfswatch -v wfd watched",
+        "on_watch() { zfswatch -u $1; zle -I; print -r -- GOT $reply[1,2] }",
+        "zle -F $wfd on_watch; ( zselect -t 150; : > watched/new ) &!; print SET",
+    )
+    for line in lines[:2]:
+        run(s, line, "")
+    run(s, lines[2], "SET")
+    s.mark()
+    s.send("print typed")
+    expect(s, "GOT create watched/new.*" + PROMPT + "print typed")
+    s.send("\r")
+    expect(s, r"\ntyped.*" + PROMPT)
+    run(s, "zle -F $wfd; zfswatch -c $wfd; print DONE$?", "DONE0")
+
+
 def test_exit_with_history(s: Session) -> None:
     run(s, "print last_line", r"\nlast_line")
     s.send("exit 3\r")
@@ -271,11 +314,530 @@ def test_history_replaced_while_locked(s: Session) -> None:
     assert b"first_entry" in text and b"second_entry" in text, "履歴が欠けている"
 
 
+def test_trapalrm_while_idle(s: Session) -> None:
+    """放置している間、TMOUT 秒ごとに TRAPALRM が発火すること。"""
+    s.mark()
+    s.send("TRAPALRM() { print -n AL; print RM; }; TMOUT=1\r")
+    expect(s, "ALRM.*ALRM", 8)
+
+
+def test_zle_watches_socket(s: Session) -> None:
+    """プロンプトで待っている間にソケットへ届いたデータを、zle -F の関数が受け取ること。"""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        run(
+            s,
+            f"zmodload zsh/net/tcp && ztcp 127.0.0.1 {port} && fd=$REPLY; print c=$?",
+            "c=0",
+        )
+        conn, _ = listener.accept()
+        with conn:
+            run(
+                s,
+                'got() { read -ru $1 x; zle -I; print "got <$x>"; }; zle -F $fd got; print w=$?',
+                "w=0",
+            )
+            for text in ("first", "second"):
+                s.mark()
+                conn.sendall(text.encode() + b"\n")
+                expect(s, f"got <{text}>.*" + PROMPT)
+        run(s, "zle -F $fd; ztcp -c $fd; print d=$?", "d=0")
+
+
+def test_tmout_logs_out(s: Session) -> None:
+    """TRAPALRM が無ければ、TMOUT 秒の放置で終了すること (14 は SIGALRM の番号)。"""
+    s.send("TMOUT=1\r")
+    assert s.exit_code(10) == 14, "TMOUT でログアウトしない"
+
+
+def test_stty_controls_echo(s: Session) -> None:
+    """stty -echo が、サブシェルからでも、続く read と外部プログラムの入力を隠すこと。"""
+    enter(s, "stty -echo; print A${:-1}; read x; stty echo; print got=${#x}", r"A1")
+    s.send("hidden1\r")
+    expect(s, r"got=7")
+    line = "saved=$(stty -g); (stty -echo); print A${:-2}; read x; stty $saved"
+    enter(s, line + "; print got=${#x}", r"A2")
+    s.send("hidden2\r")
+    expect(s, r"got=7")
+    python = Path(sys.executable).as_posix()
+    enter(s, f"stty -echo; {python} -c 'print(len(input(chr(62))))'; stty echo", r"\n>")
+    s.send("hidden3\r")
+    expect(s, r"\n7")
+    enter(s, "stty | grep echo; print shown=$?; read x", r"shown=1")
+    s.send("visible\r")
+    expect(s, r"visible")
+    if "hidden" in s.text():
+        raise AssertionError("隠したはずの入力が画面に出た")
+
+
+def test_stty_in_environment(s: Session) -> None:
+    """変数 STTY の設定が、そのコマンドの間だけ効くこと。"""
+    enter(s, 'STTY=-echo zsh -fc "print A\\${:-3}; read x; print got=\\$#x"', r"A3")
+    s.send("hidden\r")
+    expect(s, r"got=6")
+    if "hidden" in s.text():
+        raise AssertionError("STTY=-echo が効かず、入力が画面に出た")
+    run(s, "stty | grep -c -- -echo", r"\n0")
+
+
+def test_stty_rejects_what_console_cannot_do(s: Session) -> None:
+    """コンソールでは変えられない設定を、成功と報告しないこと。"""
+    run(s, "stty cols 50; print rc=$?", r"not supported.*rc=1")
+    run(s, "stty intr ^X; print rc=$?", r"not supported.*rc=1")
+
+
+def test_stty_in_zpty(s: Session) -> None:
+    """zpty の中では、割り込みの文字や大きさも変えられること。"""
+    run(s, "zmodload zsh/zpty; zpty -b p zsh -f; sleep 1; print up", r"\nup")
+    run(
+        s,
+        "zpty -w p 'stty intr ^X cols 33; stty -a | tr -d \"\\n\"; print'; print sent",
+        r"\nsent",
+    )
+    run(
+        s,
+        "zpty -r -m p o '*columns*intr*'; print -r -- ${(M)o:#*columns 33*intr = ^X*}",
+        r"columns 33",
+    )
+    run(s, "zpty -d p; print done", r"\ndone")
+
+
+def test_ctrl_d_ends_input(s: Session) -> None:
+    """行頭の Ctrl-D が、Enter を待たずに入力を終わらせること。"""
+    enter(s, "print A${:-4}; tee; print rc=$?", r"A4")
+    s.send("typed\r")
+    expect(s, r"typed\s+typed")
+    s.send("\x04")
+    expect(s, r"rc=0")
+
+
+def test_ctrl_c_stops_tools(s: Session) -> None:
+    """Ctrl-C が、timeout と tee の並びを子ごと止めること。"""
+    python = Path(sys.executable).as_posix()
+    line = f"timeout 60 {python} -c 'import time; print(8, flush=True); time.sleep(60)'"
+    for command in (line, f"{line} | tee"):
+        enter(s, command, r"\n8")
+        began = time.time()
+        s.send("\x03")
+        expect(s, r"PROMPT> ")
+        if time.time() - began > 5:
+            raise AssertionError("Ctrl-C からプロンプトまでに 5 秒以上かかった")
+        run(s, "print rc=$pipestatus[1]", r"rc=130")
+
+
+def test_trap_runs_while_reading_line(s: Session) -> None:
+    """行の途中まで打った read の待機中に trap が走り、打ちかけの行が残ること。"""
+    s.mark()
+    s.send(
+        "trap 'print TRAPPED' USR1; { sleep 1; kill -USR1 $$ } &!; read x; print -r -- got=$x\r"
+    )
+    time.sleep(0.4)
+    s.send("途中")
+    expect(s, r"\nTRAPPED|途中TRAPPED", 5)
+    s.send("まで\r")
+    expect(s, r"\ngot=途中まで.*" + PROMPT)
+
+
+def test_read_timeout_with_partial_line(s: Session) -> None:
+    """行の途中まで打っても read -t が時間切れになり、打った分は次に読む側へ渡ること。"""
+    s.mark()
+    s.send("read -t 1 x; print rc=$?; read y; print -r -- got=$y\r")
+    time.sleep(0.4)
+    s.send("abc")
+    expect(s, r"rc=1", 4)
+    s.send("def\r")
+    expect(s, r"\ngot=abcdef.*" + PROMPT)
+    s.mark()
+    s.send("( read -t 1 x; print rc=$? ); read y; print -r -- got=$y\r")
+    time.sleep(0.4)
+    s.send("日本")
+    expect(s, r"rc=1", 4)
+    s.send("語\r")
+    expect(s, r"\ngot=日本語.*" + PROMPT)
+
+
+LEFT, RIGHT, HOME, END, DELETE = "\x1b[D", "\x1b[C", "\x1b[H", "\x1b[F", "\x1b[3~"
+LINE_EDITS = {
+    "a日😀b\x7f\x7f\x7fz": "az",
+    "日語" + LEFT + "本": "日本語",
+    "bcx" + HOME + "a" + END + "\x7fd": "abcd",
+    "xabc" + HOME + DELETE + RIGHT + "-": "a-bc",
+    "消す\x15one two\x17three": "one three",
+    "x" * 130 + "日本\x7f\x7f\x7f" + LEFT * 128 + "Y": "xY" + "x" * 128,
+}
+
+
+def test_line_editing_in_read(s: Session) -> None:
+    """read での行編集 (後退・挿入・カーソル移動・行の消去)。折り返しをまたぐ場合を含む。"""
+    for keys, expected in LINE_EDITS.items():
+        s.mark()
+        s.send('read -r x; print -r -- "<$x>"\r')
+        time.sleep(0.3)
+        s.send(keys)
+        time.sleep(0.2)
+        s.send("\r")
+
+        def flat():
+            return re.sub(r"\s", "", s.text())
+
+        deadline = time.monotonic() + 5
+        want = "<" + re.sub(r"\s", "", expected) + ">"
+        while want not in flat() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert want in flat(), f"{keys!r}: {s.text()[-300:]!r}"
+        expect(s, PROMPT + r"\s*(<RP>)?\s*$")
+
+
+def test_echo_erases_wide_characters(s: Session) -> None:
+    """全角文字と絵文字を消すとき、カーソルが 2 桁ずつ戻ること。"""
+    s.mark()
+    s.send("read 'x?GO:'\r")
+    expect(s, "GO:$")
+    s.mark()
+    s.send("日😀")
+    expect(s, "日😀")
+    s.mark()
+    s.send("\x7f\x7f")
+    time.sleep(0.4)
+    assert re.search(r"\x1b\[\d+;4H", s.raw()), (
+        f"プロンプトの直後へ戻らない: {s.raw()!r}"
+    )
+    s.send("\r")
+
+
+def test_escape_clears_line_of_read(s: Session) -> None:
+    s.mark()
+    s.send("read x; print -r -- got=$x\r")
+    time.sleep(0.3)
+    # 続けて送ると Alt + 文字と解釈されるため、間を空ける
+    for keys in ("取消", "\x1b", "残り\r"):
+        s.send(keys)
+        time.sleep(0.3)
+    expect(s, r"\ngot=残り.*" + PROMPT)
+
+
+def test_eof_in_read(s: Session) -> None:
+    s.mark()
+    s.send("read x; print rc=$?\r")
+    time.sleep(0.3)
+    s.send("\x04")
+    expect(s, r"rc=1.*" + PROMPT)
+
+
+def test_ctrl_c_discards_partial_line_of_read(s: Session) -> None:
+    s.send("read x; print NOT_REACHED\r")
+    time.sleep(0.4)
+    s.send("half")
+    time.sleep(0.3)
+    s.mark()
+    s.send("\x03")
+    expect(s, PROMPT)
+    run(s, "print -r -- 'clean line'", r"\nclean line")
+    assert "NOT_REACHED\n" not in s.text()
+
+
+def test_large_paste_to_read(s: Session) -> None:
+    """数千文字の貼り付けが欠けないこと。"""
+    s.mark()
+    s.send("read -r x; read -r y; print -r -- len=$#x/$#y\r")
+    time.sleep(0.3)
+    s.send("日本語abc" * 800 + "\r" + "z" * 5000 + "\r")
+    expect(s, r"len=4800/5000.*" + PROMPT, 20)
+
+
+def test_tmout_ignores_program_run_from_widget(s: Session) -> None:
+    """ZLE ウィジェットから起動したプログラムを TMOUT 秒より長く使っても、ログアウトしないこと。"""
+    python = Path(sys.executable).as_posix()
+    wait = f"'{python}' -c 'import time; time.sleep(4)' </dev/tty"
+    run(
+        s,
+        f"w() {{ {wait}; v=$({wait}); BUFFER='print BACK_$((6*7))' }}; zle -N w; bindkey '^G' w",
+        "",
+    )
+    run(s, "TMOUT=2; print armed", r"\narmed")
+    s.send("\x07")
+    time.sleep(8.5)
+    s.mark()
+    s.send("\r")
+    expect(s, "BACK_42", 5)
+    assert s.exit_code(8) == 14, "放置してもログアウトしない"
+
+
+def test_win32_input_mode_is_reset(s: Session) -> None:
+    """TUI が win32-input-mode を残して終わっても、キー入力が文字の列にならないこと。"""
+    run(s, PYTHON + r""" -c 'print("\x1b[?9001h" + "LE" + "FT")'""", "LEFT")
+    s.send("\x1b[17;29;0;1;8;1_\x1b[17;29;0;0;0;1_")
+    run(s, "print clean=$((40+2))", r"\nclean=42")
+    assert "8;1_" not in s.text(), s.text()
+    # read -q は端末を行単位でない設定のままにするため、別の経路で解除される
+    s.mark()
+    s.send(r"read -q '?ok ' && print -n '\e[?9001h'" + "\r")
+    expect(s, "\nok ")
+    s.send("y")
+    expect(s, PROMPT)
+    time.sleep(0.5)
+    run(s, "print again=$((40+3))", r"\nagain=43")
+
+
+def test_ctrl_c_after_read_key(s: Session) -> None:
+    """read -q などが端末を 1 文字ずつの入力にした後のプログラムにも、Ctrl-C が効くこと。"""
+    ping = "ping -n 30 127.0.0.1"
+    for line in (
+        f"read -q; {ping}",
+        f"(read -q); {ping}",
+        f"read -q; zsh -fc '{ping}; :'",
+        f"read -q; stty -echo; stty echo; {ping}",
+        f"stty -icanon; read -k1; {ping}; stty sane",
+    ):
+        s.mark()
+        s.send(line + "\r")
+        time.sleep(1)
+        s.send("y")
+        expect(s, "127.0.0.1.*127.0.0.1")
+        time.sleep(1.2)
+        s.mark()
+        s.send("\x03")
+        expect(s, PROMPT, 5)
+        run(s, "stty sane; print ok", r"\nok")
+
+
+def test_trap_during_read_key(s: Session) -> None:
+    """read -k の待機中に、トラップが外部プログラムを起動しても、1 文字で戻ること。"""
+    whoami = "C:/Windows/System32/whoami.exe >/dev/null"
+    run(s, f"trap '{whoami}; print TRAPPED' INT; print set=$((1+1))", r"\nset=2")
+    s.mark()
+    s.send("read -k1 x; print got=$x\r")
+    time.sleep(0.7)
+    s.send("\x03")
+    expect(s, "TRAPPED")
+    s.send("a")
+    expect(s, "got=a.*" + PROMPT, 5)
+    run(s, "trap - INT; print reset=$((1+1))", r"\nreset=2")
+
+
+def test_tui_in_widget_keeps_win32_input(s: Session) -> None:
+    """ウィジェットの TUI が動いている間に、同じパイプラインの別の子が終わっても、キーの形式が変わらないこと。"""
+    code = """
+import ctypes, sys, time
+k = ctypes.windll.kernel32
+k.CreateFileW.restype = ctypes.c_void_p
+h = ctypes.c_void_p(k.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None))
+old, n, buf = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.create_string_buffer(200)
+k.GetConsoleMode(h, ctypes.byref(old))
+k.SetConsoleMode(h, 0x208)
+out = open("CONOUT$", "w")
+print("\\x1b[?9001h", end="", file=out, flush=True)
+time.sleep(2)
+print("READY", file=out, flush=True)
+k.ReadConsoleA(h, buf, 100, ctypes.byref(n), None)
+print("\\x1b[?9001lINPUT", repr(buf.raw[:n.value]), file=out, flush=True)
+k.SetConsoleMode(h, old)
+"""
+    script = AREA / "win32_input.py"
+    script.write_text(code, encoding="utf-8")
+    tui = f"{{ zselect -t 100; print a }} | {PYTHON} '{script.as_posix()}'"
+    run(
+        s,
+        f"zmodload zsh/zselect; w() {{ {tui} }}; zle -N w; bindkey '^T' w; print set=$((1+1))",
+        r"\nset=2",
+    )
+    s.mark()
+    s.send("\x14")
+    expect(s, "READY")
+    s.send("a")
+    expect(s, r"INPUT b'\\x1b\[65;")
+
+
+def test_win32_input_mode_with_daemon(s: Session) -> None:
+    """常駐プロセスがいても、ウィジェットの TUI が残した win32-input-mode を解除すること。"""
+    tui = PYTHON + r""" -c 'open("CONOUT$", "w").write("\x1b[?9001h")'"""
+    run(s, f"w() {{ x=$({tui}); zle -M FINISHED }}; print set=$((1+1))", r"\nset=2")
+    run(s, "zle -N w; bindkey '^T' w; print set=$((1+2))", r"\nset=3")
+    ping = "C:/Windows/System32/ping.exe -n 30 127.0.0.1 >/dev/null"
+    daemon = f"f() {{ setopt localoptions nomonitor; {ping} & }}; f"
+    run(s, f"{daemon}; print set=$((2+2))", r"\nset=4")
+    s.mark()
+    s.send("\x14")
+    expect(s, "FINISHED")
+    s.send("print clean=$((40+2))\r")
+    expect(s, r"\nclean=42.*" + PROMPT)
+    assert ";1_" not in s.text(), s.text()
+    run(s, "kill $!; print set=$((2+3))", r"\nset=5")
+
+
+def test_ctrl_c_after_exec_in_trap(s: Session) -> None:
+    """入力待ちの間に動いたトラップが zsh を起動し直した後も、read -q の後の Ctrl-C が効くこと。"""
+    exe = Path(shutil.which("zsh")).as_posix()
+    run(s, f"TRAPUSR1() {{ exec '{exe}' -i }}; print set=$((1+1))", r"\nset=2")
+    s.mark()
+    s.send("(zmodload zsh/zselect; zselect -t 70; kill -USR1 $$) &!\r")
+    expect(s, PROMPT + ".*" + PROMPT)
+    time.sleep(1)
+    run(s, "stty sane; print again=$((40+2))", r"\nagain=42")
+    s.mark()
+    s.send("read -q; ping -n 30 127.0.0.1\r")
+    time.sleep(1)
+    s.send("y")
+    expect(s, "127.0.0.1.*127.0.0.1")
+    time.sleep(1.2)
+    s.mark()
+    s.send("\x03")
+    expect(s, PROMPT, 5)
+
+
+def test_stopped_child_of_substitution(s: Session) -> None:
+    """コマンド置換が停止中の子を残して終わっても、対話シェルは終わらないこと。"""
+    stop = "ping -n 30 127.0.0.1 >/dev/null & sleep 0.5; kill -STOP $!"
+    run(s, f"x=$({stop}; print r); print alive=$x", r"\nalive=r")
+
+
+def test_ctrl_c_after_background_msys_command(s: Session) -> None:
+    """ZLE の編集中に起動した MSYS 製プログラムが終わった後も、Ctrl-C が効くこと。"""
+    sleep = find_msys_sleep()
+    if not sleep:
+        return
+    path = f"'{sleep.as_posix()}'"
+    run(s, f"{path} 0.6 &", r"\[\d\]")
+    s.mark()
+    s.send(f"{path} 1; ping -n 30 127.0.0.1\r")
+    expect(s, "127.0.0.1.*127.0.0.1")
+    time.sleep(1.2)
+    s.mark()
+    s.send("\x03")
+    expect(s, PROMPT, 5)
+
+
+def test_ctrl_z_in_read_of_subshell(s: Session) -> None:
+    """入力を待つサブシェルを止められ、残したまま終わっても端末がすぐ閉じること。"""
+    s.send("(read x; print got=$x)\r")
+    time.sleep(1)
+    s.mark()
+    s.send("\x1a")
+    expect(s, "suspended.*" + PROMPT)
+    enter(s, "fg", "continued")
+    s.send("abc\r")
+    expect(s, r"got=abc.*" + PROMPT)
+    s.send("(read x)\r")
+    time.sleep(1)
+    s.mark()
+    s.send("\x1a")
+    expect(s, "suspended.*" + PROMPT)
+    begin = time.monotonic()
+    s.send("exit\r")
+    expect(s, "suspended jobs.*" + PROMPT)
+    s.send("exit\r")
+    s.exit_code(8)
+    s.close()
+    assert time.monotonic() - begin < 10, "停止中の子が残り、端末が閉じない"
+
+
+def test_background_stty_is_refused(s: Session) -> None:
+    """背景のジョブが、編集中の端末の設定を変えられないこと。"""
+    s.send("{ sleep 1; stty sane 2>/dev/null; } &!\r")
+    time.sleep(0.5)
+    s.mark()
+    s.send("print he")
+    time.sleep(1.5)
+    s.send("llX\x7fo\r")
+    expect(s, r"\nhello.*" + PROMPT)
+
+
+def test_programs_keep_their_console_mode(s: Session) -> None:
+    """fzf のように端末の設定を変えたプログラムの動作中に、同じジョブの別のプログラムが設定を戻さないこと。"""
+    code = """
+import ctypes, subprocess, sys, time
+k = ctypes.windll.kernel32
+WHOAMI = "C:/Windows/System32/whoami.exe"
+k.CreateFileW.restype = ctypes.c_void_p
+h = ctypes.c_void_p(k.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None))
+old, now = ctypes.c_ulong(), ctypes.c_ulong()
+k.GetConsoleMode(h, ctypes.byref(old))
+k.SetConsoleMode(h, 0x208)
+if len(sys.argv) > 1:
+    subprocess.Popen([sys.argv[1], "-fc", WHOAMI + " >/dev/null; print -n"], stdin=subprocess.DEVNULL)
+seen = set()
+end = time.time() + 2.5
+while time.time() < end:
+    k.GetConsoleMode(h, ctypes.byref(now))
+    seen.add(now.value)
+    time.sleep(0.01)
+k.SetConsoleMode(h, old)
+print("KEPT" if seen == {0x208} else "BROKEN", [hex(v) for v in seen])
+"""
+    script = AREA / "raw.py"
+    script.write_text(code, encoding="utf-8")
+    tui = f"{PYTHON} '{script.as_posix()}'"
+    whoami = "C:/Windows/System32/whoami.exe"
+    # cmd.exe と MSYS 製のプログラムは自分でも設定を変えるため、変えないものだけで調べる
+    feeder = f"{{ repeat 12 {{ {whoami} >/dev/null; zselect -t 10 }} }}"
+    run(s, f"zmodload zsh/zselect; {feeder} | {tui}", "KEPT")
+    run(s, f"{tui} '{Path(shutil.which('zsh')).as_posix()}'", "KEPT")
+
+
+def test_explicit_raw_mode_reaches_programs(s: Session) -> None:
+    """stty や STTY で行単位の入力をやめたとき、外部プログラムが 1 文字で読めること。"""
+    reader = PYTHON + " -c 'import os; print(\"ONE\", repr(os.read(0, 1)))'"
+    for line in (
+        f"stty -icanon -echo; {reader}; stty sane",
+        f"STTY='-icanon -echo' {reader}",
+    ):
+        s.mark()
+        s.send(line + "\r")
+        time.sleep(1.5)
+        s.send("a")
+        expect(s, "ONE b'a'.*" + PROMPT)
+
+
+def test_close_while_forking(s: Session) -> None:
+    """fork を繰り返している最中に端末を閉じても、子が残って閉じられなくなることが無いこと。"""
+    s.send("while :; do print a | tee >/dev/null; done\r")
+    time.sleep(1.5)
+    closer = threading.Thread(target=s.close, daemon=True)
+    closer.start()
+    closer.join(15)
+    assert not closer.is_alive(), "端末が閉じない"
+
+
+def test_read_takes_over_echoed_keys(s: Session) -> None:
+    """read -k の余りを次の read が受け取るとき、画面へ二重に出さないこと。"""
+    s.send("print A${:-1}; read -k1 x; read y; print -r -- got=$x/$y\r")
+    expect(s, "A1")
+    time.sleep(0.5)
+    s.mark()
+    s.send("abc\r")
+    expect(s, r"got=a/bc.*" + PROMPT)
+    assert s.text().count("bc") == 2, s.text()
+
+
+def test_console_mode_after_exec(s: Session) -> None:
+    """最上位の zsh が別の zsh を exec しても、終了時に呼び出し元のコンソール設定へ戻ること。"""
+    code = """
+import ctypes, subprocess, sys
+k = ctypes.windll.kernel32
+def mode():
+    h = open("CONIN$", "r+b", buffering=0)
+    import msvcrt
+    v = ctypes.c_ulong()
+    k.GetConsoleMode(ctypes.c_void_p(msvcrt.get_osfhandle(h.fileno())), ctypes.byref(v))
+    return v.value
+before = mode()
+subprocess.call([sys.argv[1], "-fc", "stty -echo; exec zsh -fc exit"])
+print("SAME" if mode() == before else "CHANGED", flush=True)
+"""
+    script = AREA / "mode.py"
+    script.write_text(code, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "WINZSH_SHM_NAME"}
+    zsh = shutil.which("zsh")
+    with Session(sys.executable, [str(script), zsh], env=env, cwd=str(AREA)) as outer:
+        expect(outer, "SAME", 20)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("exe", nargs="?", default=str(ROOT / "build" / "bin" / "zsh.exe"))
     ap.add_argument("-k", default="")
     args = ap.parse_args()
+    ensure_offscreen()
     sys.stdout.reconfigure(encoding="utf-8")
     prepare_area()
     os.environ["PATH"] = (

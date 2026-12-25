@@ -262,6 +262,8 @@ class Session:
     def resize(self, cols: int, rows: int) -> None:
         K32.ResizePseudoConsole(self._pc, COORD(cols, rows))
 
+    _closed = False
+
     def exit_code(self, timeout: float = 5) -> int | None:
         if K32.WaitForSingleObject(self._pi.hProcess, int(timeout * 1000)) != 0:
             return None
@@ -270,6 +272,9 @@ class Session:
         return code.value
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         # 疑似コンソールを閉じると、接続中のプロセスには CTRL_CLOSE_EVENT が届く
         K32.ClosePseudoConsole(self._pc)
         if self.exit_code(6) is None:

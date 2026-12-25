@@ -1,0 +1,26 @@
+main:ztcp:2: bad service name or port number
+port 0: 1
+main:ztcp:3: could not bind to port PORT: address already in use
+nothing to accept: 1
+ready: 0
+L 0.0.0.0 PORT 0.0.0.0 0
+O 0.0.0.0 0 localhost PORT
+I 0.0.0.0 0 localhost N
+socket: 0
+got hello
+got back
+idle: 1
+writable: 0 -w
+read timeout: 1
+sysread timeout: 4
+redirected: to socket
+seek: 2
+rest 1 tail
+eof 1 
+main:ztcp:19: fd 97 not found in tcp table
+bad close: 1
+main:ztcp:20: connection failed: connection refused
+main:ztcp:21: host resolution failure: ::1
+IPv6: 1
+main:ztcp:22: fd 98 is not registered as a tcp connection
+bad accept: 1

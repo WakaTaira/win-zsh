@@ -1,0 +1,9 @@
+SIGPIPE 141
+syswrite 2
+still open
+trapped
+accept 0
+after signal
+killed 143
+int
+interrupted 130
