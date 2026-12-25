@@ -356,6 +356,36 @@ static void flush_line(wzsh_pty_t *p, pty_local_t *l) {
     send_to_slave(l, line, n);
 }
 
+/*
+ * 組み立て中の行は、入力するマスターと、カノニカルモードを解除したスレーブの両方が触る。
+ * 長さと中身が食い違わないよう、必ず共有ロックの中で変更する。
+ */
+static void clear_line(wzsh_pty_t *p) {
+    wzsh_shm_lock();
+    p->line_len = 0;
+    wzsh_shm_unlock();
+}
+
+/* 行へ 1 バイト足す。これ以上入らなければ 1 を返す */
+static int append_to_line(wzsh_pty_t *p, unsigned char c) {
+    wzsh_shm_lock();
+    if (p->line_len < sizeof(p->line)) p->line[p->line_len++] = c;
+    int full = p->line_len == sizeof(p->line);
+    wzsh_shm_unlock();
+    return full;
+}
+
+/* 行末の 1 文字 (UTF-8 の複数バイトを含む) を取り除く。行が空なら 0 を返す */
+static int remove_last_char(wzsh_pty_t *p) {
+    wzsh_shm_lock();
+    int removed = p->line_len > 0;
+    if (removed) {
+        while (--p->line_len > 0 && (p->line[p->line_len] & 0xC0) == 0x80) { }
+    }
+    wzsh_shm_unlock();
+    return removed;
+}
+
 /* c が有効な制御文字 which に一致するか判定する */
 static int is_cc(const wzsh_pty_t *p, unsigned char c, int which) {
     return c != _POSIX_VDISABLE && c == p->tio.c_cc[which];
@@ -370,11 +400,11 @@ static int signal_for_key(const wzsh_pty_t *p, unsigned char c) {
     return 0;
 }
 
-/* 行末の 1 文字 (UTF-8 の複数バイトを含む) を消す */
-static void erase_last_char(wzsh_pty_t *p, pty_local_t *l) {
-    if (p->line_len == 0) return;
-    while (--p->line_len > 0 && (p->line[p->line_len] & 0xC0) == 0x80) { }
+/* 行末の 1 文字を消し、画面からも消す。行が空なら 0 を返す */
+static int erase_last_char(wzsh_pty_t *p, pty_local_t *l) {
+    if (!remove_last_char(p)) return 0;
     if (p->tio.c_lflag & ECHO) rx_append(l, "\b \b", 3);
+    return 1;
 }
 
 /* カノニカルモードの 1 バイト処理 */
@@ -382,7 +412,7 @@ static void canonical_input(wzsh_pty_t *p, pty_local_t *l, unsigned char c) {
     if (is_cc(p, c, VERASE)) {
         erase_last_char(p, l);
     } else if (is_cc(p, c, VKILL)) {
-        while (p->line_len > 0) erase_last_char(p, l);
+        while (erase_last_char(p, l)) { }
     } else if (is_cc(p, c, VEOF)) {
         if (p->line_len > 0) {
             flush_line(p, l);
@@ -390,9 +420,9 @@ static void canonical_input(wzsh_pty_t *p, pty_local_t *l, unsigned char c) {
             InterlockedIncrement(&p->eof_count);
         }
     } else {
-        p->line[p->line_len++] = c;
+        int full = append_to_line(p, c);
         echo_byte(p, l, c);
-        if (c == '\n' || p->line_len == sizeof(p->line)) flush_line(p, l);
+        if (c == '\n' || full) flush_line(p, l);
     }
 }
 
@@ -400,7 +430,7 @@ static void canonical_input(wzsh_pty_t *p, pty_local_t *l, unsigned char c) {
 static void process_input_byte(wzsh_pty_t *p, pty_local_t *l, unsigned char c) {
     int sig = signal_for_key(p, c);
     if (sig) {
-        if (!(p->tio.c_lflag & NOFLSH)) p->line_len = 0;
+        if (!(p->tio.c_lflag & NOFLSH)) clear_line(p);
         echo_byte(p, l, c);
         if (p->fg_pgid) wzsh_killpg((pid_t)p->fg_pgid, sig);
         return;
@@ -445,7 +475,7 @@ static size_t take_partial_line(wzsh_pty_t *p, unsigned char *buf, size_t count)
     return n;
 }
 
-/* 届いているデータを読む。カノニカルモードでは 1 行を超えて読まない */
+/* 届いているデータを読む。カノニカルモードでは 1 行を超えて読まない。切断されたか、他の読み手が先に読んだときは 0 を返す */
 static ssize_t read_available(HANDLE h, int canonical, unsigned char *buf, DWORD want) {
     DWORD got = 0;
     if (canonical) {
@@ -467,15 +497,22 @@ ssize_t wzsh_pty_slave_read(int fd, void *buf, size_t count) {
         /* マスターが閉じられた: 端末の切断として EOF を返す */
         if (!PeekNamedPipe(l->slave_read, NULL, 0, NULL, &avail, NULL)) return 0;
         int canonical = p && (p->tio.c_lflag & ICANON);
+        /* 0 バイトをそのまま返すと入力の終わりと誤解される。取り合いに負けただけなら待ち直す */
         if (avail > 0) {
-            return read_available(l->slave_read, canonical, (unsigned char *)buf,
-                                  avail < count ? avail : (DWORD)count);
+            ssize_t got = read_available(l->slave_read, canonical, (unsigned char *)buf,
+                                         avail < count ? avail : (DWORD)count);
+            if (got != 0) return got;
+            continue;
         }
         if (canonical && p->eof_count > 0) {
             InterlockedDecrement(&p->eof_count);
             return 0;
         }
-        if (p && !canonical && p->line_len > 0) return (ssize_t)take_partial_line(p, (unsigned char *)buf, count);
+        if (p && !canonical && p->line_len > 0) {
+            size_t taken = take_partial_line(p, (unsigned char *)buf, count);
+            if (taken > 0) return (ssize_t)taken;
+            continue;
+        }
         if (g_fd_meta[fd].fl_flags & O_NONBLOCK) { errno = EAGAIN; return -1; }
         if (p && !canonical && p->tio.c_cc[VMIN] == 0 &&
             GetTickCount64() - start >= p->tio.c_cc[VTIME] * 100ULL) {
@@ -516,7 +553,7 @@ void wzsh_pty_discard_input(int fd) {
     if (!l || !p || g_fd_meta[fd].type != WZSH_FD_PTY_SLAVE) return;
     unsigned char sink[1024];
     DWORD avail = 0, got = 0;
-    p->line_len = 0;
+    clear_line(p);
     while (PeekNamedPipe(l->slave_read, NULL, 0, NULL, &avail, NULL) && avail > 0) {
         if (!ReadFile(l->slave_read, sink, avail < sizeof(sink) ? avail : sizeof(sink), &got, NULL)) break;
     }
