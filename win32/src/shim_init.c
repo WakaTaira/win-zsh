@@ -56,7 +56,7 @@ static int load_ntdll_functions(void) {
         !g_NtResumeProcess || !g_NtQueryInformationFile || !g_NtQueryPerformanceCounter) {
         return -1;
     }
-    wzsh_clone_find_stale_lock(hNtdll);
+    wzsh_clone_find_stale_locks(hNtdll);
     return 0;
 }
 
