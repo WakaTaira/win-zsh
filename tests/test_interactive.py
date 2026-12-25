@@ -163,7 +163,11 @@ def test_ctrl_c_with_traps(s: Session) -> None:
     for trap, result in cases:
         run(s, f"{trap}; print set", r"\nset")
         s.mark()
-        s.send(f"repeat 180 {{ {body} }}; print end=$((n))\r")
+        # 回数で区切ると、速い PC では押し終わる前に終わってしまう
+        s.send(
+            "typeset -F SECONDS; stop=$((SECONDS + 4)); "
+            f"while (( SECONDS < stop )) {{ {body} }}; print end=$((n))\r"
+        )
         for i in range(10):
             time.sleep(0.21 + i * 0.007)
             s.send("\x03")

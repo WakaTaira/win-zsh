@@ -51,7 +51,12 @@ def isolated_env(exe: Path, home: Path, msys: Path) -> dict[str, str]:
     path = os.pathsep.join(
         [str(exe.parent), str(msys), str(Path(sys.executable).parent), env["PATH"]]
     )
-    return env | {"PATH": path, "HOME": home.as_posix(), "LANG": "C.UTF-8"}
+    return env | {
+        "PATH": path,
+        "HOME": home.as_posix(),
+        "LANG": "C.UTF-8",
+        "TZ": "Asia/Tokyo",
+    }
 
 
 def decode(raw: bytes) -> str:

@@ -18,6 +18,8 @@ from ctypes import wintypes as wt
 from dataclasses import dataclass
 from pathlib import Path
 
+# CI の実行環境は低い優先度で動いており、そのまま引き継ぐと優先度の検査が成り立たない
+NORMAL = subprocess.NORMAL_PRIORITY_CLASS
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 K32 = ct.WinDLL("kernel32", use_last_error=True)
 K32.CreateToolhelp32Snapshot.restype = wt.HANDLE
@@ -194,7 +196,7 @@ class Peer:
                 stdin=subprocess.DEVNULL,
                 stdout=sink,
                 stderr=subprocess.STDOUT,
-                creationflags=NO_WINDOW,
+                creationflags=NO_WINDOW | NORMAL,
             )
         self.pid = self.proc.pid
         self.process = identify(self.pid)

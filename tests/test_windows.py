@@ -47,6 +47,8 @@ from peer import (
 from windows_logins import logged_on_users
 
 ROOT = Path(__file__).resolve().parent.parent
+# CI の実行環境は低い優先度で動いており、そのまま引き継ぐと優先度の検査が成り立たない
+NORMAL = subprocess.NORMAL_PRIORITY_CLASS
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SHOW_ARGS = "import json,sys;sys.stdout.write(json.dumps(sys.argv[1:]))"
 
@@ -60,7 +62,7 @@ def zsh(exe: Path, *args: str, **env: str) -> subprocess.CompletedProcess:
         encoding="utf-8",
         errors="replace",
         timeout=30,
-        creationflags=NO_WINDOW,
+        creationflags=NO_WINDOW | NORMAL,
     )
 
 

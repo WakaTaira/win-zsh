@@ -15,6 +15,7 @@ run_tests.py - 本家 zsh の Test/*.ztst を並列かつタイムアウト付�
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import re
@@ -125,6 +126,15 @@ def compare_expected(results: list[dict], path: Path) -> int:
     return 1 if bad else 0
 
 
+def without_spaces(folder: str) -> str:
+    """空白を含むフォルダを短い名前に変える。一部のテストは、PATH で見つけた sh を #! 行に書くためである。"""
+    if " " not in folder:
+        return folder
+    short = ctypes.create_unicode_buffer(1024)
+    found = ctypes.windll.kernel32.GetShortPathNameW(folder, short, len(short))
+    return short.value if found else folder
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("suites", nargs="*", help="スイート名の前方一致 (省略時は全部)")
@@ -164,7 +174,7 @@ def main() -> int:
             str(build / "bin"),
             str(build / "bin" / "ztst_helpers"),
             str(coreutils),
-            env["PATH"],
+            *map(without_spaces, env["PATH"].split(os.pathsep)),
         ]
     )
     env["ZTST_exe"] = "../Src/zsh"
