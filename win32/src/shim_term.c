@@ -61,11 +61,16 @@ static int is_chosen_raw(const struct termios *tio) {
     return !(tio->c_lflag & ICANON) && (tio->c_lflag & WZSH_EXPLICIT_RAW) && !is_zle_mode(tio);
 }
 
+/* 割り込みのキー (Ctrl-C) が有効な設定か */
+static int has_interrupt_key(const struct termios *tio) {
+    return (tio->c_lflag & ISIG) && tio->c_cc[VINTR] != _POSIX_VDISABLE;
+}
+
 /* tio に対応するコンソールの入力モード。簡易編集モードなど、利用者のコンソール設定は current から引き継ぐ */
 static DWORD input_mode_for(const struct termios *tio, DWORD current) {
     DWORD keep = current & (ENABLE_EXTENDED_FLAGS | ENABLE_QUICK_EDIT_MODE | ENABLE_INSERT_MODE);
     /* ZLE / raw モード: VT エスケープ入力とウィンドウリサイズイベントを有効化 */
-    int intr_works = (tio->c_lflag & ISIG) && tio->c_cc[VINTR] != _POSIX_VDISABLE;
+    int intr_works = has_interrupt_key(tio);
     if (!(tio->c_lflag & ICANON)) {
         DWORD raw = ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | keep;
         /* stty -icanon で選ばれた設定は外部プログラムも使う。Unix と同じく、ISIG が残っていれば Ctrl-C を効かせる */
@@ -182,14 +187,57 @@ static int is_leftover_cbreak(const struct termios *tio) {
 static void disable_win32_input_mode(void);
 static int s_win32_input_leftover;      /* win32-input-mode の解除を、次に入力を待つときまで見送っている */
 
+static ULONGLONG s_zle_busy_since;      /* ZLE が最後に入力を待ち終えた時刻 (0 = ZLE の中ではない) */
+#define ZLE_BUSY_MS 50
+
+/* コンソールの入力モードの set を立て、clear を下ろす。行単位の設定になっている間は触らない */
+static void change_raw_input_mode(DWORD set, DWORD clear) {
+    HANDLE hIn = open_console(L"CONIN$");
+    if (hIn == INVALID_HANDLE_VALUE) return;
+    DWORD mode = 0;
+    if (GetConsoleMode(hIn, &mode) && !(mode & ENABLE_LINE_INPUT)) SetConsoleMode(hIn, (mode | set) & ~clear);
+    CloseHandle(hIn);
+}
+
+/*
+ * ZLE の設定では、Ctrl-C はただの文字として入力の列に入る。そのままでは、ウィジェットの中の処理や
+ * 外部プログラムを止められない。その間だけ Ctrl-C を有効にし、ZLE が次に入力を待つときに戻す。
+ * 編集中も有効にすると、プロンプトで押した Ctrl-C が、zsh を起動した側のプログラムにも届いてしまう。
+ * 有効にするのは一度だけであり、後から起動したプログラムが、先に動いている fzf などの設定を壊すことはない。
+ */
+static void lend_interrupt_key(void) {
+    if (!is_zle_mode(&s_cur_tio) || !has_interrupt_key(&s_cur_tio)) return;
+    if (InterlockedExchange(&g_shm->zle_interrupt_lent, 1) == 0) change_raw_input_mode(ENABLE_PROCESSED_INPUT, 0);
+}
+
+/* ZLE が入力を待ち始めるときに呼ぶ */
+static void take_back_interrupt_key(void) {
+    if (!g_shm || !is_zle_mode(&s_cur_tio)) return;
+    g_shm->zle_pid = g_my_pid;
+    if (!g_shm->zle_interrupt_lent) return;
+    if (InterlockedExchange(&g_shm->zle_interrupt_lent, 0)) change_raw_input_mode(0, ENABLE_PROCESSED_INPUT);
+}
+
+/*
+ * ウィジェットの処理が長引いていれば Ctrl-C を有効にする。コマンドの実行と、端末以外を待つ間に繰り返し呼ぶ。
+ * 打鍵のたびに動く短いウィジェットを遅くしないよう、一定時間続いたものに限る。
+ */
+void wzsh_console_check_busy_widget(void) {
+    if (!s_zle_busy_since || g_is_forked_child || g_ctty != WZSH_CTTY_CONSOLE || !g_shm) return;
+    if (g_shm->zle_interrupt_lent || (g_my_slot && g_my_slot->terminal_reads > 0)) return;
+    if (GetTickCount64() - s_zle_busy_since >= ZLE_BUSY_MS) lend_interrupt_key();
+}
+
 /* 端末の入力を待ち始めたことと、待ち終えたことを記録する。待つ間に動くトラップも、待っている間に含まれる */
 void wzsh_console_begin_read(void) {
     if (g_my_slot) InterlockedIncrement(&g_my_slot->terminal_reads);
     if (s_win32_input_leftover && !g_is_forked_child) disable_win32_input_mode();
+    take_back_interrupt_key();
 }
 
 void wzsh_console_end_read(void) {
     if (g_my_slot) InterlockedDecrement(&g_my_slot->terminal_reads);
+    s_zle_busy_since = is_zle_mode(&s_cur_tio) ? GetTickCount64() : 0;
 }
 
 /* いずれかの zsh が端末の入力を待っているか */
@@ -205,16 +253,23 @@ static int is_terminal_being_read(void) {
 }
 
 /*
+ * 外部プログラムを起動する前に呼び、Ctrl-C が効く設定にする。ZLE のウィジェットからの起動では lend_interrupt_key() による。
  * read -k や read -q は、端末を 1 文字ずつの入力 (cbreak) のままにする。Unix ではその後に起動したプログラムにも
- * Ctrl-C が効くが、コンソールでは行単位の設定でないと効かない。外部プログラムを起動する前に、行単位の設定へ戻す。
+ * Ctrl-C が効くが、コンソールでは効かないため、行単位の設定へ戻す。
  * 戻すのは一度だけであり、後から起動したプログラムが、先に動いている fzf などの設定を壊すことはない。
  * 端末の設定は共有しているため、サブシェルや別の zsh が残したものも戻せる。入力を待っている zsh がいれば、
  * その read -k が Enter を待つようになってしまうため触らない。
  */
-void wzsh_console_prepare_for_program(void) {
+void wzsh_console_prepare_for_program(int is_shell) {
     if (g_ctty != WZSH_CTTY_CONSOLE || !g_shm || !g_shm->console_tio_ready) return;
     if (g_shm->fg_pgid != 0 && g_shm->fg_pgid != g_my_pgid) return;
-    if (!is_leftover_cbreak(&s_cur_tio) || is_terminal_being_read()) return;
+    int in_widget = is_zle_mode(&s_cur_tio);
+    if (!in_widget && (is_shell || !is_leftover_cbreak(&s_cur_tio))) return;
+    if (is_terminal_being_read()) return;
+    if (in_widget) {
+        lend_interrupt_key();
+        return;
+    }
     s_cur_tio.c_lflag |= ICANON;
     apply_console_modes_from_termios(&s_cur_tio);
 }
@@ -422,12 +477,12 @@ int wzsh_console_input_ready(HANDLE hConIn) {
             }
         }
         if (ir.EventType == WINDOW_BUFFER_SIZE_EVENT) {
-            ReadConsoleInputW(hConIn, &ir, 1, &peeked);
+            wzsh_read_console_nowait(hConIn, &ir, 1, &peeked);
             wzsh_post_signal_to_self(SIGWINCH);
             continue;
         }
         /* キー離上やモディファイア単体押下は破棄して次を見る */
-        ReadConsoleInputW(hConIn, &ir, 1, &peeked);
+        wzsh_read_console_nowait(hConIn, &ir, 1, &peeked);
     }
     return 0;
 }
@@ -492,7 +547,7 @@ static ssize_t read_console(HANDLE hIn, void *buf, size_t count) {
             }
             /*
              * Ctrl-C のように conhost が先に取り除いた入力でもハンドルは一度シグナル状態になる。
-             * 空のまま ReadConsoleInputW を呼ぶと次のキーまで戻らず、シグナルの処理も止まる。
+             * 空のまま待つ読み取りを行うと次のキーまで戻らず、シグナルの処理も止まる。
              */
             DWORD queued = 0;
             if (GetNumberOfConsoleInputEvents(hIn, &queued) && queued == 0) continue;
@@ -544,6 +599,7 @@ ssize_t wzsh_console_read(int fd, void *buf, size_t count) {
  * プロンプトの更新などで走る短いコマンドまで操作とみなすと TMOUT が効かなくなるため、一定時間続いたものに限る。
  */
 void wzsh_console_note_wait(ULONGLONG since) {
+    wzsh_console_check_busy_widget();
     if (GetTickCount64() - since >= LONG_WAIT_MS) s_last_input_time = time(NULL);
 }
 
@@ -672,7 +728,27 @@ void wzsh_console_reset_after_child(void) {
     else disable_win32_input_mode();
 }
 
-int wzsh_tcsetattr(int fd, int optional_actions, const struct termios *termios_p) {
+/*
+ * ZLE の設定では、Ctrl-C も普通のキーとして入力に並び、zsh が読んだ時点でシグナルになる。行を読み終えてから
+ * 設定を戻すまでに押された分は誰も読まないため、ここで取り出してシグナルにする。それより前の先行入力は捨てる。
+ */
+static void take_unread_interrupt(void) {
+    if (!(s_cur_tio.c_lflag & ISIG) || s_cur_tio.c_cc[VINTR] != 0x03) return;
+    HANDLE hIn = open_console(L"CONIN$");
+    if (hIn == INVALID_HANDLE_VALUE) return;
+    INPUT_RECORD irs[64];
+    DWORD queued = 0, i = 0;
+    if (!PeekConsoleInputW(hIn, irs, 64, &queued)) queued = 0;
+    while (i < queued && !(wzsh_is_character_event(&irs[i]) && irs[i].Event.KeyEvent.uChar.UnicodeChar == 0x03)) i++;
+    if (i < queued) {
+        wzsh_read_console_nowait(hIn, irs, i + 1, &queued);
+        discard_local_input();
+        wzsh_post_signal_to_self(SIGINT);
+    }
+    CloseHandle(hIn);
+}
+
+static int set_terminal_attributes(int fd, int optional_actions, const struct termios *termios_p) {
     if (!termios_p) { errno = EFAULT; return -1; }
     if (!wzsh_isatty(fd)) { errno = ENOTTY; return -1; }
     init_default_termios();
@@ -688,10 +764,23 @@ int wzsh_tcsetattr(int fd, int optional_actions, const struct termios *termios_p
     }
     if (optional_actions == TCSAFLUSH) discard_local_input();
     if (!(termios_p->c_lflag & ICANON)) wzsh_lineedit_release(keybuf_push_byte);
+    int was_zle = is_zle_mode(&s_cur_tio);
     s_cur_tio = *termios_p;
+    if (g_shm) g_shm->zle_interrupt_lent = 0;
+    s_zle_busy_since = 0;
     apply_console_modes_from_termios(&s_cur_tio);
     if (!(s_cur_tio.c_lflag & ICANON)) disable_win32_input_mode();
+    else if (was_zle) take_unread_interrupt();
     return 0;
+}
+
+int wzsh_tcsetattr(int fd, int optional_actions, const struct termios *termios_p) {
+    int rc = set_terminal_attributes(fd, optional_actions, termios_p);
+    if (termios_p) {
+        WZSH_TRACE("tcsetattr", "fd=%d icanon=%d echo=%d isig=%d result=%d", fd, !!(termios_p->c_lflag & ICANON),
+                   !!(termios_p->c_lflag & ECHO), !!(termios_p->c_lflag & ISIG), rc);
+    }
+    return rc;
 }
 
 int wzsh_tcdrain(int fd) { (void)fd; return 0; }
@@ -721,6 +810,7 @@ pid_t wzsh_tcgetpgrp(int fd) {
 int wzsh_tcsetpgrp(int fd, pid_t pgrp) {
     if (!wzsh_isatty(fd)) { errno = ENOTTY; return -1; }
     if (pgrp <= 0) { errno = EINVAL; return -1; }
+    WZSH_TRACE("tcsetpgrp", "fd=%d pgrp=%d", fd, (int)pgrp);
     wzsh_pty_t *pty = wzsh_pty_from_fd(fd);
     if (pty) {
         pty->fg_pgid = (DWORD)pgrp;
@@ -728,6 +818,7 @@ int wzsh_tcsetpgrp(int fd, pid_t pgrp) {
     }
     if (g_shm) {
         LONG old = InterlockedExchange((volatile LONG *)&g_shm->fg_pgid, (LONG)pgrp);
+        if ((DWORD)pgrp == (DWORD)wzsh_getpgrp()) wzsh_interrupt_after_foreground();
         if (old != (LONG)pgrp) wzsh_console_reassert_modes();
     }
     return 0;

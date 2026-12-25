@@ -37,17 +37,28 @@ void wzsh_socket_close_all(void) {
     }
 }
 
+/* 依頼を送り、応答を待つ接続を返す。送る途中で Broker が落ちた場合は、起動し直された Broker へ送り直す */
 static HANDLE send_request(const wzsh_socket_req_t *req) {
-    HANDLE pipe = wzsh_broker_connect();
-    if (pipe == INVALID_HANDLE_VALUE) return NULL;
     wzsh_broker_req_hdr_t hdr;
     ZeroMemory(&hdr, sizeof(hdr));
     hdr.op = WZSH_BROKER_REQ_SOCKET;
     hdr.requester_pid = g_real_pid;
-    DWORD n = 0;
-    if (WriteFile(pipe, &hdr, sizeof(hdr), &n, NULL) && WriteFile(pipe, req, sizeof(*req), &n, NULL)) return pipe;
-    CloseHandle(pipe);
+    for (int i = 0; i < WZSH_BROKER_TRIES; i++) {
+        DWORD n = 0;
+        HANDLE pipe = wzsh_broker_connect();
+        if (pipe == INVALID_HANDLE_VALUE) return NULL;
+        if (WriteFile(pipe, &hdr, sizeof(hdr), &n, NULL) && WriteFile(pipe, req, sizeof(*req), &n, NULL)) return pipe;
+        CloseHandle(pipe);
+    }
     return NULL;
+}
+
+/*
+ * 応答の前に Broker が落ちたとき、同じ依頼を繰り返してよいか。
+ * 接続・割り当て・帯域外データの送信は、済んでいるか分からないまま繰り返せないため、失敗として返す。
+ */
+static int is_repeatable(const wzsh_socket_req_t *req) {
+    return req->op != WZSH_SOCK_CONNECT && req->op != WZSH_SOCK_BIND && req->op != WZSH_SOCK_SEND_URGENT;
 }
 
 static int read_response(HANDLE pipe, wzsh_socket_resp_t *resp) {
@@ -57,15 +68,20 @@ static int read_response(HANDLE pipe, wzsh_socket_resp_t *resp) {
 
 /* 直ちに終わる操作を依頼する。戻り値は WSA エラー番号 */
 static int call_broker(const wzsh_socket_req_t *req, wzsh_socket_resp_t *resp) {
-    HANDLE pipe = send_request(req);
-    if (!pipe) return WSASYSNOTREADY;
-    int rc = read_response(pipe, resp);
-    CloseHandle(pipe);
-    return rc == 0 ? resp->err : WSASYSNOTREADY;
+    for (int i = 0; i < WZSH_BROKER_TRIES; i++) {
+        HANDLE pipe = send_request(req);
+        if (!pipe) break;
+        int rc = read_response(pipe, resp);
+        CloseHandle(pipe);
+        if (rc == 0) return resp->err;
+        if (!is_repeatable(req)) break;
+    }
+    return WSASYSNOTREADY;
 }
 
 /*
  * s_pending の応答を待つ。シグナルのハンドラを実行し、stop_on_signal が真ならそこで WSAEINTR を返す。
+ * 応答の前に Broker が落ちたら WSASYSNOTREADY を返す。
  * ハンドラが longjmp で抜けた場合や、別の依頼を始めた場合にも、s_pending を通じて後始末する。
  */
 static int wait_pending(wzsh_socket_resp_t *resp, int stop_on_signal) {
@@ -84,13 +100,17 @@ static int wait_pending(wzsh_socket_resp_t *resp, int stop_on_signal) {
 
 /* 時間のかかりうる操作を依頼し、シグナルを処理しながら待つ */
 static int call_broker_slowly(const wzsh_socket_req_t *req, HANDLE sock, wzsh_socket_resp_t *resp, int stop_on_signal) {
-    abandon_pending();
-    HANDLE pipe = send_request(req);
-    if (!pipe) return WSASYSNOTREADY;
-    s_pending.pipe = pipe;
-    s_pending.sock = sock;
-    s_pending.owner = g_real_pid;
-    return wait_pending(resp, stop_on_signal);
+    for (int i = 0; i < WZSH_BROKER_TRIES; i++) {
+        abandon_pending();
+        HANDLE pipe = send_request(req);
+        if (!pipe) break;
+        s_pending.pipe = pipe;
+        s_pending.sock = sock;
+        s_pending.owner = g_real_pid;
+        int err = wait_pending(resp, stop_on_signal);
+        if (err != WSASYSNOTREADY || !is_repeatable(req)) return err;
+    }
+    return WSASYSNOTREADY;
 }
 
 static int fail_with(int wsa_err) {

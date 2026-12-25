@@ -3,10 +3,41 @@
  *
  * 他のプログラムの応答待ちで固まっても zsh を巻き込まないよう、1 回の読み書きごとに独立したプロセスで行う。
  * 画像の変換に使う gdiplus.dll と ole32.dll は、必要になったときだけ読み込む。
+ * user32.dll も、リンクせずにここで読み込む。これを読み込んだプロセスは GUI アプリとみなされ、
+ * ログオフとシャットダウンの通知 (CTRL_LOGOFF_EVENT、CTRL_SHUTDOWN_EVENT) が届かなくなるためである。
  */
 #include "winzsh_internal.h"
 #include "winzsh_clipboard.h"
 #include <objidl.h>
+
+/* --- user32.dll の関数 --- */
+#define USER32_FUNCTIONS(X) \
+    X(CloseClipboard) X(CreateWindowExW) X(EmptyClipboard) X(EnumClipboardFormats) X(GetClipboardData) \
+    X(GetClipboardFormatNameW) X(IsClipboardFormatAvailable) X(OpenClipboard) X(RegisterClipboardFormatW) \
+    X(SetClipboardData)
+
+#define DECLARE_FUNCTION(name) __typeof__(&name) name;
+static struct { USER32_FUNCTIONS(DECLARE_FUNCTION) } s_user32;
+
+static int load_user32(void) {
+    HMODULE dll = LoadLibraryExW(L"user32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return -1;
+#define RESOLVE_FUNCTION(name) \
+    if (!(s_user32.name = (__typeof__(&name))(void *)GetProcAddress(dll, #name))) return -1;
+    USER32_FUNCTIONS(RESOLVE_FUNCTION)
+    return 0;
+}
+
+#define CloseClipboard             s_user32.CloseClipboard
+#define CreateWindowExW            s_user32.CreateWindowExW
+#define EmptyClipboard             s_user32.EmptyClipboard
+#define EnumClipboardFormats       s_user32.EnumClipboardFormats
+#define GetClipboardData           s_user32.GetClipboardData
+#define GetClipboardFormatNameW    s_user32.GetClipboardFormatNameW
+#define IsClipboardFormatAvailable s_user32.IsClipboardFormatAvailable
+#define OpenClipboard              s_user32.OpenClipboard
+#define RegisterClipboardFormatW   s_user32.RegisterClipboardFormatW
+#define SetClipboardData           s_user32.SetClipboardData
 
 #define OPEN_RETRY_MS 3000
 #define DIB_BYTES_MAX 0x7fffff00u
@@ -595,6 +626,7 @@ static int run_append(void) {
 }
 
 int wzsh_clipboard_helper_main(const char *action, const char *format) {
+    if (load_user32() != 0) return fail(WZSH_CLIP_FAILED);
     if (strcmp(action, "get") == 0) return run_get(format);
     if (strcmp(action, "set") == 0) return run_set(format);
     if (strcmp(action, "append") == 0 && strcmp(format, "text") == 0) return run_append();

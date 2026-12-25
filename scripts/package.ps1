@@ -13,16 +13,27 @@ $zip = Join-Path $source "win-zsh-$Version-x64.zip"
 # GPL の補完関数。本家の LICENCE が認めるとおり、配布物からは除く
 $gplFunctions = "_darcs", "_osc", "_qdbus", "_zypper"
 
+$zsh = Join-Path $source "bin\zsh.exe"
+$pcreLicense = Join-Path $source "licenses\LICENSE-pcre2"
+
+# PCRE2 を外したビルドを、気付かずに配布しない。ライセンスは構成の時点で置かれ、
+# その後にビルドしていなければ zsh.exe は古いままなので、実際に読み込んで確かめる
+if (-not (Test-Path $pcreLicense)) { throw "PCRE2 を組み込んでいない構成である: $source" }
+& $zsh -fc "zmodload zsh/pcre"
+if ($LASTEXITCODE -ne 0) { throw "zsh/pcre を読み込めない。ビルドし直すこと: $zsh" }
+
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 if (Test-Path $zip) { Remove-Item -Force $zip }
 $bin = Join-Path $stage "bin"
 $functions = Join-Path $stage "share\zsh\functions"
 New-Item -ItemType Directory -Force $bin, $functions | Out-Null
 
-Copy-Item (Join-Path $source "bin\zsh.exe") $bin
+Copy-Item $zsh $bin
 Copy-Item (Join-Path $source "share\zsh\functions\*") $functions -Recurse -Exclude ($gplFunctions + ".staged_stamp")
 Copy-Item (Join-Path $root "LICENSE") $stage
 Copy-Item (Join-Path $root $ZshRoot "LICENCE") (Join-Path $stage "LICENSE-zsh")
+# 組み込んだライブラリのライセンス。CMake の構成時に置かれる (cmake/pcre2.cmake)
+Copy-Item $pcreLicense $stage
 
 # 除外し損ねた GPL のファイルがあれば、配布物を作らない
 $left = Get-ChildItem $functions -File -Recurse | Select-String -Pattern "released under the GPL|GNU General Public License as" -List

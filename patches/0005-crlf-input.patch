@@ -6,10 +6,10 @@ CRLF で書かれたスクリプト・関数ファイルと、CRLF を出力す�
   Src/input.c  +4 -0
 
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..fc5110f73 100644
+index 5b4370441..a7267c791 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
-@@ -4838,6 +4872,12 @@ readoutput(int in, int qt, int *readerror)
+@@ -4838,6 +4885,12 @@ readoutput(int in, int qt, int *readerror)
  	}
  	for (bufptr = inbuf; bufptr < inbuf + readret; bufptr++) {
  	    c = *bufptr;
@@ -22,7 +22,7 @@ index 5b4370441..fc5110f73 100644
  	    if (imeta(c)) {
  		*ptr++ = Meta;
  		c ^= 32;
-@@ -4860,7 +4900,11 @@ readoutput(int in, int qt, int *readerror)
+@@ -4860,7 +4913,11 @@ readoutput(int in, int qt, int *readerror)
      if (readerror)
  	*readerror = readret < 0 ? errno : 0;
      close(in);
@@ -34,7 +34,7 @@ index 5b4370441..fc5110f73 100644
  	ptr--, cnt--;
      *ptr = '\0';
      if (qt) {
-@@ -6272,6 +6320,17 @@ getfpfunc(char *s, int *ksh, char **fdir, char **alt_path, int test_only)
+@@ -6272,6 +6333,17 @@ getfpfunc(char *s, int *ksh, char **fdir, char **alt_path, int test_only)
  		    char *oldscriptname = scriptname;
  
  		    close(fd);

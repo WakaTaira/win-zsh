@@ -120,6 +120,7 @@ int wzsh_mkfifo(const char *path, mode_t mode) {
     f->creator_pid = g_my_pid;
     strncpy(f->posix_path, path, sizeof(f->posix_path) - 1);
     remember_created(name);
+    WZSH_TRACE("mkfifo", "path=\"%s\"", path);
     return 0;
 }
 

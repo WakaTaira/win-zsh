@@ -208,21 +208,53 @@ void wzsh_pty_on_close(int fd) {
     if (p && p->owner_pid == g_my_pid) p->id = 0;
 }
 
-/* exec の前に呼ぶ。標準入出力のうち擬似端末であるものを、exec 先の zsh へ伝える */
-void wzsh_pty_hand_over_stdio(void) {
+/*
+ * exec の前に呼ぶ。制御端末と、標準入出力のうち擬似端末であるものを、exec 先の zsh へ伝える。
+ * 制御端末のハンドルは、ラッパとして残るこのプロセスから、相手が複製して受け取る。
+ */
+void wzsh_pty_hand_over(void) {
     if (!g_my_slot) return;
+    const pty_local_t *ctty = local_find(g_ctty);
+    g_my_slot->ctty_pty = ctty ? ctty->id : 0;
+    g_my_slot->ctty_holder = g_real_pid;
+    g_my_slot->ctty_read = ctty ? (uint64_t)(uintptr_t)ctty->slave_read : 0;
+    g_my_slot->ctty_write = ctty ? (uint64_t)(uintptr_t)ctty->slave_write : 0;
     for (int fd = 0; fd <= 2; fd++) {
         g_my_slot->stdio_ptys[fd] = g_fd_meta[fd].type == WZSH_FD_PTY_SLAVE ? g_fd_meta[fd].pty_id : 0;
     }
 }
 
+static HANDLE dup_from_process(HANDLE process, uint64_t value) {
+    HANDLE out = NULL;
+    if (!value || !DuplicateHandle(process, (HANDLE)(uintptr_t)value, GetCurrentProcess(), &out, 0, TRUE,
+                                   DUPLICATE_SAME_ACCESS)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* 標準入出力がどれも端末でなくても /dev/tty を開けるよう、ラッパの制御端末を引き継ぐ */
+static void adopt_ctty(const wzsh_proc_slot_t *slot) {
+    if (!pty_find(slot->ctty_pty)) return;
+    HANDLE wrapper = OpenProcess(PROCESS_DUP_HANDLE, FALSE, slot->ctty_holder);
+    if (!wrapper) return;
+    pty_local_t *l = &s_local[slot->ctty_pty % WZSH_MAX_PTYS];
+    l->id = slot->ctty_pty;
+    l->slave_read = dup_from_process(wrapper, slot->ctty_read);
+    l->slave_write = dup_from_process(wrapper, slot->ctty_write);
+    g_ctty = l->id;
+    CloseHandle(wrapper);
+}
+
 /*
- * exec で起動された zsh の標準入出力のうち、擬似端末であるものを端末として登録し直す。
+ * exec で起動された zsh で、制御端末を引き継ぎ、標準入出力のうち擬似端末であるものを端末として登録し直す。
  * パイプの名前からは判定しない。他のプロセスが読み取りを待っている間、名前の照会が戻らないためである。
  */
-void wzsh_pty_adopt_stdio(void) {
+void wzsh_pty_adopt(void) {
+    if (!g_my_slot) return;
+    adopt_ctty(g_my_slot);
     for (int fd = 0; fd <= 2; fd++) {
-        int id = g_my_slot ? g_my_slot->stdio_ptys[fd] : 0;
+        int id = g_my_slot->stdio_ptys[fd];
         if (!id || g_fd_meta[fd].type != WZSH_FD_PIPE || !pty_find(id)) continue;
 
         pty_local_t *l = &s_local[id % WZSH_MAX_PTYS];
@@ -232,7 +264,6 @@ void wzsh_pty_adopt_stdio(void) {
         if (!*end) *end = dup_inheritable(wzsh_fd_get_handle(fd));
         g_fd_meta[fd].type = WZSH_FD_PTY_SLAVE;
         g_fd_meta[fd].pty_id = id;
-        g_ctty = id;
     }
 }
 

@@ -53,15 +53,28 @@ static void replace_lost_console(void) {
 }
 
 /*
+ * 閉じられる端末から離れる。通知が Broker より先に zsh へ届くと、trap から起動したプログラムが端末と一緒に
+ * 終了させられるため、要求元から知らされたとき (wzsh_broker_req_hdr_t の console_lost) にも呼ぶ。
+ */
+static void leave_console(void) {
+    static SRWLOCK s_leaving = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&s_leaving);
+    if (!s_console_lost) {
+        replace_lost_console();
+        s_console_lost = TRUE;
+        FreeConsole();
+    }
+    ReleaseSRWLockExclusive(&s_leaving);
+}
+
+/*
  * Ctrl-C では終了しない。端末が閉じられたときは、ハンドラから戻ると OS に終了させられるため、
  * 端末から離れてスレッドだけを終える。Broker が残らないと、disown したジョブが以後コマンドを起動できず、
  * 別の端末からシグナルを送ることもできなくなる。全 zsh が終われば sentinel_watcher_thread が終了させる。
  */
 static BOOL WINAPI broker_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type != CTRL_CLOSE_EVENT) return TRUE;
-    s_console_lost = TRUE;
-    replace_lost_console();
-    FreeConsole();
+    leave_console();
     ExitThread(0);
 }
 
@@ -221,7 +234,7 @@ static HANDLE dup_requester_handle(HANDLE hReqProc, uint64_t raw_h, BOOL *out_ne
 }
 
 /* パイプから指定バイト数を確実に読み取る */
-static BOOL read_exact(HANDLE hPipe, void *dst, DWORD bytes) {
+BOOL wzsh_read_exact(HANDLE hPipe, void *dst, DWORD bytes) {
     BYTE *p = (BYTE *)dst;
     DWORD rem = bytes;
     while (rem > 0) {
@@ -328,7 +341,7 @@ static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
     BYTE *fd_table = build_crt_fd_table(hdr->extra_fds, extra, extra_n, &si.StartupInfo.cbReserved2);
     si.StartupInfo.lpReserved2 = fd_table;
 
-    /* 要求元が共有メモリへ対応関係を書き終えてから走らせるため、停止状態で起動する (start_when_confirmed) */
+    /* 要求元が共有メモリへ対応関係を書き終えてから走らせるため、停止状態で起動する (hand_over_process) */
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
     /* バックグラウンドジョブは独立コンソールプロセスグループに分離し、端末の Ctrl-C から保護する */
     if (hdr->new_group) {
@@ -385,8 +398,8 @@ static void receive_spawn_request(HANDLE hPipe, const wzsh_broker_req_hdr_t *hdr
     wchar_t *cmdline = (wchar_t *)calloc((size_t)hdr->cmdline_len + 2, sizeof(wchar_t));
     wchar_t *env_blk = (wchar_t *)calloc((size_t)hdr->env_wchars + 2, sizeof(wchar_t));
     if (cmdline && env_blk &&
-        read_exact(hPipe, cmdline, hdr->cmdline_len * sizeof(wchar_t)) &&
-        read_exact(hPipe, env_blk, hdr->env_wchars * sizeof(wchar_t))) {
+        wzsh_read_exact(hPipe, cmdline, hdr->cmdline_len * sizeof(wchar_t)) &&
+        wzsh_read_exact(hPipe, env_blk, hdr->env_wchars * sizeof(wchar_t))) {
         handle_spawn_request(hdr, cmdline, env_blk, resp, out_process);
     } else {
         resp->win32_err = ERROR_INVALID_PARAMETER;
@@ -396,30 +409,45 @@ static void receive_spawn_request(HANDLE hPipe, const wzsh_broker_req_hdr_t *hdr
 }
 
 /* 起動するプログラムが zsh であるか。execve() が引数の変換を決めるときと同じく、ファイル名で判断する */
-static int is_shell_path(const wchar_t *path) {
+int wzsh_is_shell_path(const wchar_t *path) {
     const wchar_t *leaf = wcsrchr(path, L'\\');
     return _wcsicmp(leaf ? leaf + 1 : path, L"zsh.exe") == 0;
 }
 
-/*
- * 要求元から開始の合図を受け取り、停止状態のプロセスを走らせる。
- * 合図の前に要求元が消えた場合は、起こす者のいないプロセスを残さず終了させる。
- */
-static void start_when_confirmed(HANDLE hPipe, HANDLE hProcess, HANDLE hWrapper, const wzsh_broker_req_hdr_t *hdr) {
+/* 登録済みの Job を要求元へ複製する。Broker が落ちて起動し直されたときに、要求元から取り戻すためである */
+static HANDLE share_registered_job(DWORD key, DWORD requester_pid) {
+    HANDLE shared = NULL;
+    HANDLE hReq = OpenProcess(PROCESS_DUP_HANDLE, FALSE, requester_pid);
+    if (!hReq) return NULL;
+    EnterCriticalSection(&s_jobs_lock);
+    for (int i = 0; i < s_jobs_cap && !shared; i++) {
+        if (!s_jobs[i].hJob || s_jobs[i].key != key) continue;
+        DuplicateHandle(GetCurrentProcess(), s_jobs[i].hJob, hReq, &shared, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    }
+    LeaveCriticalSection(&s_jobs_lock);
+    CloseHandle(hReq);
+    return shared;
+}
+
+/* 要求元がプロセスを走らせるのを見届ける。走らせる前に要求元が消えたら 0 を返す */
+static BOOL wait_until_resumed(HANDLE hPipe, const wzsh_broker_req_hdr_t *hdr) {
     char go;
-    if (hWrapper && read_exact(hPipe, &go, sizeof(go))) {
-        untie_registered_job(hdr->job_key);
-        g_NtResumeProcess(hProcess);
-        if (hdr->job_key & WZSH_HELPER_JOB_KEY) {
-            /* 補助プロセスは、起動した zsh より長く動いてよい。標準入力の EOF で自ら終わる */
-            CloseHandle(hWrapper);
-            CloseHandle(hProcess);
-            return;
-        }
-        wzsh_follow_wrapper(hWrapper, hProcess, hdr->job_key, is_shell_path(hdr->app_path));
+    DWORD n = 0;
+    if (!wzsh_read_exact(hPipe, &go, sizeof(go))) return FALSE;
+    untie_registered_job(hdr->job_key);
+    wzsh_broker_ready_t ready = { (uint64_t)(uintptr_t)share_registered_job(hdr->job_key, hdr->requester_pid) };
+    return WriteFile(hPipe, &ready, sizeof(ready), &n, NULL) && wzsh_read_exact(hPipe, &go, sizeof(go));
+}
+
+/* 停止状態のプロセスを要求元に走らせてもらう。その前に要求元が消えた場合は、起こす者のいないプロセスを残さず終了させる */
+static void hand_over_process(HANDLE hPipe, HANDLE hProcess, HANDLE hWrapper, const wzsh_broker_req_hdr_t *hdr) {
+    BOOL resumed = hWrapper && wait_until_resumed(hPipe, hdr);
+    /* 補助プロセスは、起動した zsh より長く動いてよい。標準入力の EOF で自ら終わる */
+    if (resumed && !(hdr->job_key & WZSH_HELPER_JOB_KEY)) {
+        wzsh_follow_wrapper(hWrapper, hProcess, hdr->job_key, wzsh_is_shell_path(hdr->app_path));
         return;
     }
-    TerminateProcess(hProcess, 1);
+    if (!resumed) TerminateProcess(hProcess, 1);
     CloseHandle(hProcess);
     if (hWrapper) CloseHandle(hWrapper);
 }
@@ -431,9 +459,13 @@ static void start_when_confirmed(HANDLE hPipe, HANDLE hProcess, HANDLE hWrapper,
 static DWORD WINAPI serve_client_thread(LPVOID param) {
     HANDLE hPipe = (HANDLE)param;
     wzsh_broker_req_hdr_t hdr;
-    BOOL received = read_exact(hPipe, &hdr, sizeof(hdr));
+    BOOL received = wzsh_read_exact(hPipe, &hdr, sizeof(hdr));
     if (received && hdr.op == WZSH_BROKER_REQ_SOCKET) {
         wzsh_socket_broker_serve(hPipe, hdr.requester_pid);
+        FlushFileBuffers(hPipe);
+        DisconnectNamedPipe(hPipe);
+    } else if (received && hdr.op == WZSH_BROKER_REQ_LOGINS) {
+        wzsh_logins_broker_serve(hPipe);
         FlushFileBuffers(hPipe);
         DisconnectNamedPipe(hPipe);
     } else if (received) {
@@ -441,6 +473,7 @@ static DWORD WINAPI serve_client_thread(LPVOID param) {
         ZeroMemory(&resp, sizeof(resp));
         HANDLE hProcess = NULL;
         if (hdr.op == WZSH_BROKER_REQ_SPAWN) {
+            if (hdr.console_lost) leave_console();
             receive_spawn_request(hPipe, &hdr, &resp, &hProcess);
         } else {
             resp.win32_err = apply_job_operation(hdr.job_key, hdr.op, hdr.sig);
@@ -451,17 +484,55 @@ static DWORD WINAPI serve_client_thread(LPVOID param) {
         DWORD written = 0;
         WriteFile(hPipe, &resp, sizeof(resp), &written, NULL);
         FlushFileBuffers(hPipe);
-        if (hProcess) start_when_confirmed(hPipe, hProcess, hWrapper, &hdr);
+        if (hProcess) hand_over_process(hPipe, hProcess, hWrapper, &hdr);
         DisconnectNamedPipe(hPipe);
     }
     CloseHandle(hPipe);
     return 0;
 }
 
-static HANDLE create_broker_pipe_instance(const wchar_t *pipe_name) {
-    return CreateNamedPipeW(pipe_name, PIPE_ACCESS_DUPLEX,
+static HANDLE create_broker_pipe_instance(const wchar_t *pipe_name, DWORD extra_flags) {
+    return CreateNamedPipeW(pipe_name, PIPE_ACCESS_DUPLEX | extra_flags,
                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                             PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, NULL);
+}
+
+/* スロットが指すラッパと中身を開き、先代の Broker が担っていた制御と見張りを引き継ぐ */
+static void take_over_program(const wzsh_proc_slot_t *slot) {
+    HANDLE hJob = NULL;
+    BOOL contained = FALSE;
+    HANDLE hWrapper = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE, FALSE,
+                                  slot->wrapper_pid);
+    HANDLE hChild = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE,
+                                slot->win32_exec_pid);
+    if (hWrapper) {
+        DuplicateHandle(hWrapper, (HANDLE)(uintptr_t)slot->exec_job, GetCurrentProcess(), &hJob, 0, FALSE,
+                        DUPLICATE_SAME_ACCESS);
+    }
+    /* どちらの PID も再利用されていないことを、中身がその Job に属することで確かめる */
+    if (hChild && hJob && IsProcessInJob(hChild, hJob, &contained) && contained) {
+        wchar_t image[MAX_PATH * 2] = L"";
+        DWORD len = MAX_PATH * 2;
+        QueryFullProcessImageNameW(hChild, 0, image, &len);
+        register_job(slot->pid, hJob);
+        wzsh_follow_wrapper(hWrapper, hChild, slot->pid, wzsh_is_shell_path(image));
+        return;
+    }
+    if (hJob) CloseHandle(hJob);
+    if (hChild) CloseHandle(hChild);
+    if (hWrapper) CloseHandle(hWrapper);
+}
+
+/* 起動し直された Broker が、動作中の外部プログラムを引き継ぐ。最初の起動では対象が無い */
+static void take_over_programs(void) {
+    if (!g_shm) return;
+    for (LONG i = 0; i < g_shm->procs_used; i++) {
+        wzsh_shm_lock();
+        wzsh_proc_slot_t slot = i < g_shm->procs_used ? g_shm->procs[i] : (wzsh_proc_slot_t){0};
+        wzsh_shm_unlock();
+        int running = slot.state == WZSH_PROC_RUNNING || slot.state == WZSH_PROC_STOPPED;
+        if (slot.in_use && running && slot.win32_exec_pid && slot.exec_job) take_over_program(&slot);
+    }
 }
 
 /* Spawn Broker メインループ */
@@ -472,6 +543,8 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
      */
     SetConsoleCtrlHandler(broker_ctrl_handler, TRUE);
     SetConsoleCtrlHandler(NULL, FALSE);
+    /* ログオフやシャットダウンの trap から外部プログラムを使えるよう、既定 (0x280) の zsh より後に終わらせる */
+    SetProcessShutdownParameters(0x100, 0);
     InitializeCriticalSection(&s_jobs_lock);
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -486,11 +559,14 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
         if (hThread) CloseHandle(hThread);
     }
 
-    HANDLE hPipe = create_broker_pipe_instance(pipe_name);
+    take_over_programs();
+
+    /* 既に別の Broker が待ち受けていれば、二重に動かないよう失敗させる */
+    HANDLE hPipe = create_broker_pipe_instance(pipe_name, FILE_FLAG_FIRST_PIPE_INSTANCE);
     while (hPipe != INVALID_HANDLE_VALUE) {
         BOOL connected = ConnectNamedPipe(hPipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED;
         /* 待ち受けインスタンスが 0 個になる瞬間を作らないよう、次を用意してから現在の要求を渡す */
-        HANDLE hNext = create_broker_pipe_instance(pipe_name);
+        HANDLE hNext = create_broker_pipe_instance(pipe_name, 0);
         HANDLE hThread = connected ? CreateThread(NULL, 0, serve_client_thread, hPipe, 0, NULL) : NULL;
         if (hThread) {
             CloseHandle(hThread);
@@ -500,23 +576,6 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
         hPipe = hNext;
     }
     return 1;
-}
-
-/* Broker の名前付きパイプへ接続する。起動直後と混雑時は待って再試行する */
-HANDLE wzsh_broker_connect(void) {
-    if (!g_shm || !g_shm->broker_pipe[0]) return INVALID_HANDLE_VALUE;
-    ULONGLONG deadline = GetTickCount64() + 10000;
-    for (;;) {
-        HANDLE hPipe = CreateFileW(g_shm->broker_pipe, GENERIC_READ | GENERIC_WRITE,
-                                   0, NULL, OPEN_EXISTING, 0, NULL);
-        if (hPipe != INVALID_HANDLE_VALUE) return hPipe;
-        DWORD err = GetLastError();
-        if ((err != ERROR_PIPE_BUSY && err != ERROR_FILE_NOT_FOUND) || GetTickCount64() > deadline) {
-            return INVALID_HANDLE_VALUE;
-        }
-        if (err == ERROR_FILE_NOT_FOUND && !wzsh_is_win32_pid_alive(g_shm->broker_pid)) return INVALID_HANDLE_VALUE;
-        if (err == ERROR_FILE_NOT_FOUND || !WaitNamedPipeW(g_shm->broker_pipe, 50)) wzsh_wait_poll_tick(0);
-    }
 }
 
 /* Broker へ Job 単位の制御操作 (KILL/SUSPEND/RESUME) を要求する */

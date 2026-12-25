@@ -257,6 +257,7 @@ static int dup_to_min_fd(int oldfd, int min_fd, int cloexec) {
         return -1;
     }
     copy_fd_meta(oldfd, target, cloexec);
+    WZSH_TRACE("dup", "from=%d to=%d", oldfd, target);
     return target;
 }
 
@@ -290,6 +291,7 @@ int wzsh_dup2(int oldfd, int newfd) {
     if (newfd == 1) SetStdHandle(STD_OUTPUT_HANDLE, wzsh_fd_get_handle(1));
     if (newfd == 2) SetStdHandle(STD_ERROR_HANDLE, wzsh_fd_get_handle(2));
     wzsh_clipboard_after_close(clip);
+    WZSH_TRACE("dup", "from=%d to=%d", oldfd, newfd);
     return newfd;
 }
 
@@ -308,6 +310,7 @@ int wzsh_close(int fd) {
     wzsh_socket_on_close(fd);
     ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
     int rc = _close(fd);
+    WZSH_TRACE("close", "fd=%d", fd);
     wzsh_clipboard_after_close(clip);
     return rc;
 }
@@ -372,20 +375,12 @@ int wzsh_pipe(int pipefd[2]) {
     g_fd_meta[wfd].pipe_unit = WZSH_PIPE_UNIT;
     pipefd[0] = rfd;
     pipefd[1] = wfd;
+    WZSH_TRACE("pipe", "read=%d write=%d", rfd, wfd);
     return 0;
 }
 
-/* open() 実装: 仮想デバイス・Named Pipe FIFO・FILE_SHARE_DELETE 付き通常ファイルを開く */
-int wzsh_open(const char *pathname, int flags, ...) {
-    mode_t mode = 0666;
-    if (flags & O_CREAT) {
-        va_list ap;
-        va_start(ap, flags);
-        mode = (mode_t)va_arg(ap, int);
-        va_end(ap);
-    }
-    (void)mode;
-
+/* 仮想デバイス・Named Pipe FIFO・FILE_SHARE_DELETE 付き通常ファイルを開く */
+static int open_path(const char *pathname, int flags) {
     if (!pathname) {
         errno = EFAULT;
         return -1;
@@ -532,6 +527,13 @@ int wzsh_open(const char *pathname, int flags, ...) {
         return -1;
     }
     wzsh_fd_register(fd, WZSH_FD_FILE, cloexec, flags);
+    return fd;
+}
+
+/* open() 実装。NTFS に権限のビットが無いため、第 3 引数の mode は使わない */
+int wzsh_open(const char *pathname, int flags, ...) {
+    int fd = open_path(pathname, flags);
+    if (g_trace_enabled) wzsh_trace_open(pathname, flags, fd);
     return fd;
 }
 
@@ -852,6 +854,7 @@ static int poll_until_ready(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
             return ready_count;
         }
 
+        wzsh_console_check_busy_widget();
         DWORD wait_ms = 10;
         if (timeout > 0) {
             DWORD elapsed = GetTickCount() - start_tick;

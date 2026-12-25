@@ -16,6 +16,12 @@ set(SHARE_FN_DIR "${CMAKE_BINARY_DIR}/share/zsh/functions")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+include(cmake/pcre2.cmake)
+set(GEN_EXCLUDES)
+if(NOT WINZSH_HAVE_PCRE2)
+    list(APPEND GEN_EXCLUDES --exclude zsh/pcre)
+endif()
+
 # CMake 構成時に zsh の自動生成コード一式を作成する
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_zsh_code.py"
@@ -25,6 +31,7 @@ execute_process(
             --out-dir "${GEN_DIR}"
             --share-dir "${SHARE_FN_DIR}"
             --cc "${CMAKE_C_COMPILER}"
+            ${GEN_EXCLUDES}
     RESULT_VARIABLE GEN_RC
 )
 if(NOT GEN_RC EQUAL 0)
@@ -84,15 +91,24 @@ target_link_libraries(zsh PRIVATE
     winzsh_shim
     ws2_32
     advapi32
-    user32
+    # user32 はリンクしない (理由は shim_clipboard_helper.c)
     ntdll
 )
+
+if(WINZSH_HAVE_PCRE2)
+    target_compile_definitions(zsh PRIVATE HAVE_PCRE2_H=1 HAVE_PCRE2_COMPILE_8=1)
+    target_link_libraries(zsh PRIVATE pcre2-8)
+endif()
 
 # ConPTY 対話統合テスト実行バイナリ
 add_executable(test_conpty_interactive "${CMAKE_SOURCE_DIR}/tests/test_conpty_interactive.c")
 target_compile_options(test_conpty_interactive PRIVATE -O2 -municode)
 target_link_options(test_conpty_interactive PRIVATE -municode)
 target_link_libraries(test_conpty_interactive PRIVATE kernel32)
+
+# Ctrl-C の検査で動かす、後始末をするプログラム
+add_executable(test_cleanup_on_interrupt "${CMAKE_SOURCE_DIR}/tests/test_cleanup_on_interrupt.c")
+target_compile_options(test_cleanup_on_interrupt PRIVATE -O2)
 
 # ztst.zsh 用の MSYS2 非依存ネイティブ diff / chmod / grep / sed / ln / rm ヘルパー
 add_executable(diff "${CMAKE_SOURCE_DIR}/tests/ztst_diff.c")
@@ -122,5 +138,5 @@ foreach(helper ln rm)
     add_executable(${helper} "${CMAKE_SOURCE_DIR}/tests/ztst_${helper}.c" "${CMAKE_SOURCE_DIR}/tests/ztst_noglob.c")
     set_target_properties(${helper} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/ztst_helpers")
     target_include_directories(${helper} PRIVATE "${WIN32_INCLUDE_DIR}")
-    target_link_libraries(${helper} PRIVATE winzsh_shim ws2_32 advapi32 user32 ntdll)
+    target_link_libraries(${helper} PRIVATE winzsh_shim ws2_32 advapi32 ntdll)
 endforeach()

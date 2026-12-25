@@ -49,41 +49,13 @@ static int is_stop_signal(int sig) {
     return sig == SIGTSTP || sig == SIGSTOP || sig == SIGTTIN || sig == SIGTTOU;
 }
 
-static int slot_is_alive(const wzsh_proc_slot_t *s) {
+int wzsh_slot_is_alive(const wzsh_proc_slot_t *s) {
     return s->in_use && s->state != WZSH_PROC_EXITED && s->state != WZSH_PROC_SIGNALED;
 }
 
 /* シグナルを自力で解釈できる zsh プロセスか (外部プログラムを待つだけの exec ラッパではないか) */
-static int slot_is_shell(const wzsh_proc_slot_t *s) {
+int wzsh_slot_is_shell(const wzsh_proc_slot_t *s) {
     return s->win32_exec_pid == 0 || s->exec_is_shell;
-}
-
-/*
- * 端末の Ctrl-C をフォアグラウンドのプロセスグループへ配る。
- * 外部プログラムには conhost が直接 CTRL_C_EVENT を届けるため、ここでは zsh プロセスと、
- * 別コンソールグループで起動された (Ctrl-C が届かない) 外部プログラムだけを扱う。
- */
-static void forward_console_interrupt(void) {
-    DWORD notify[WZSH_MAX_PROCS], breaks[WZSH_MAX_PROCS];
-    int ncnt = 0, bcnt = 0;
-    wzsh_shm_lock();
-    DWORD fg = g_shm->fg_pgid ? g_shm->fg_pgid : g_my_pgid;
-    for (int i = 0; i < g_shm->procs_used; i++) {
-        wzsh_proc_slot_t *s = &g_shm->procs[i];
-        if (!slot_is_alive(s) || s->pgid != fg || (s->ignored_sigs & SIGBIT(SIGINT))) continue;
-        if (slot_is_shell(s)) {
-            s->pending_sigs |= SIGBIT(SIGINT);
-            notify[ncnt++] = s->pid;
-        } else if (s->exec_new_group) {
-            breaks[bcnt++] = s->win32_exec_pid;
-        }
-    }
-    wzsh_shm_unlock();
-    for (int i = 0; i < ncnt; i++) {
-        wzsh_notify_pid_event(notify[i]);
-        wzsh_interrupt_pipe_write(notify[i]);
-    }
-    for (int i = 0; i < bcnt; i++) GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, breaks[i]);
 }
 
 /*
@@ -108,12 +80,12 @@ static int is_superseded_wrapper(void) {
  */
 static volatile LONG s_ctrl_handlers;       /* 動いているハンドラの数 */
 static volatile LONG s_ctrl_events;         /* ハンドラが動き始めた回数 */
-static volatile LONG s_console_closing;     /* 端末が閉じられようとしている。ハンドラは終了まで戻らない */
+static volatile LONG s_terminating;         /* 終了を求める通知が届いた。ハンドラは終了まで戻らない */
 
 /* fork の前に呼ぶ。Ctrl-C の配送はすぐに終わるため、待ってから fork する。戻り値は wzsh_console_was_interrupted() へ渡す */
 LONG wzsh_console_wait_ctrl_handler(void) {
     LONG events = s_ctrl_events;
-    for (int i = 0; i < 1000 && s_ctrl_handlers && !s_console_closing; i++) {
+    for (int i = 0; i < 1000 && s_ctrl_handlers && !s_terminating; i++) {
         Sleep(1);
         events = s_ctrl_events;
     }
@@ -122,10 +94,10 @@ LONG wzsh_console_wait_ctrl_handler(void) {
 
 /*
  * fork した直後の親で呼ぶ。待ち終えてから今までにハンドラが動いたなら 1 を返す。その子はロックを写し取っている
- * おそれがあるため、捨ててやり直す。端末が閉じられるときは、やり直しても変わらないため 0 を返す。
+ * おそれがあるため、捨ててやり直す。終了を求める通知の処理中は、やり直しても変わらないため 0 を返す。
  */
 int wzsh_console_was_interrupted(LONG since) {
-    return !s_console_closing && (s_ctrl_handlers != 0 || s_ctrl_events != since);
+    return !s_terminating && (s_ctrl_handlers != 0 || s_ctrl_events != since);
 }
 
 /* fork した子で呼ぶ。ハンドラの実行中に写し取られ、コンソールを操作できない場合に 1 を返す */
@@ -135,35 +107,90 @@ int wzsh_console_forget_ctrl_handler(void) {
     return unusable;
 }
 
-/* コンソールの制御イベントを処理する */
-static BOOL handle_console_event(DWORD ctrl_type) {
-    if (!g_shm) return FALSE;
-    /* セッションの代表 1 プロセスだけが配送を担い、重複配送を防ぐ */
-    if (g_my_pid != g_shm->root_pid || is_superseded_wrapper()) return TRUE;
-    switch (ctrl_type) {
-    case CTRL_C_EVENT:
-    case CTRL_BREAK_EVENT:
-        wzsh_console_discard_input();
-        forward_console_interrupt();
-        return TRUE;
-    case CTRL_CLOSE_EVENT:
-    case CTRL_LOGOFF_EVENT:
-        InterlockedExchange(&s_console_closing, 1);
-        /* ハンドラが戻ると即座に強制終了されるため、メインスレッドが履歴保存等を終えるまで待つ */
-        wzsh_post_signal_to_self(SIGHUP);
-        wzsh_interrupt_pipe_write(g_my_pid);
-        Sleep(4000);
-        return TRUE;
-    default:
-        return FALSE;
+/*
+ * 終了を求める通知に対応するシグナル。シャットダウンは、init が全プロセスへ送る SIGTERM に当たる。
+ * 対話シェルは SIGTERM を無視するため、systemd と同じく SIGHUP で終わらせる。
+ */
+static int signal_for_termination(DWORD ctrl_type, const wzsh_proc_slot_t *target) {
+    int term_ignored = target && (target->ignored_sigs & SIGBIT(SIGTERM));
+    return ctrl_type == CTRL_SHUTDOWN_EVENT && !term_ignored ? SIGTERM : SIGHUP;
+}
+
+/*
+ * 前面のグループにいる、fork した zsh へも伝える。OS は、クローンした子には制御イベントを通知しないためである。
+ * 外部プログラムと、代表や入れ子の zsh は、自分で通知を受け取るため除く。
+ * 通知は入れ子の内側から順に届き、内側が終わると前面のグループも替わる。そのため、最初に受けた zsh が 1 回だけ行う。
+ */
+static void forward_termination(DWORD ctrl_type) {
+    static DWORD targets[WZSH_MAX_PROCS];
+    int count = 0;
+    wzsh_shm_lock();
+    DWORD fg = g_shm->fg_pgid ? g_shm->fg_pgid : g_my_pgid;
+    for (int i = 0; i < g_shm->procs_used; i++) {
+        wzsh_proc_slot_t *s = &g_shm->procs[i];
+        if (!wzsh_slot_is_alive(s) || s->pgid != fg || s->win32_exec_pid || s->starter_pid) continue;
+        int sig = signal_for_termination(ctrl_type, s);
+        if (s->ignored_sigs & SIGBIT(sig)) continue;
+        s->pending_sigs |= SIGBIT(sig);
+        targets[count++] = s->pid;
     }
+    wzsh_shm_unlock();
+    for (int i = 0; i < count; i++) {
+        wzsh_notify_pid_event(targets[i]);
+        wzsh_interrupt_pipe_write(targets[i]);
+    }
+}
+
+/*
+ * 端末のクローズ・ログオフ・シャットダウンを処理する。ハンドラが戻ると即座に強制終了されるため、
+ * メインスレッドが trap や履歴の保存を終えるまで待つ。OS が待つのは 5 秒までである。
+ * どのプロセスも個別に強制終了されるため、代表に限らず、通知を受けた全員が自分へ送る。
+ */
+static BOOL handle_termination(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_CLOSE_EVENT) InterlockedExchange(&g_shm->console_closing, 1);
+    InterlockedExchange(&s_terminating, 1);
+    if (!is_superseded_wrapper()) {
+        if (InterlockedExchange(&g_shm->termination_forwarded, 1) == 0) forward_termination(ctrl_type);
+        wzsh_post_signal_to_self(signal_for_termination(ctrl_type, g_my_slot));
+        wzsh_interrupt_pipe_write(g_my_pid);
+    }
+    Sleep(4000);
+    return TRUE;
+}
+
+/*
+ * Ctrl-C で終わった子と、端末が閉じられて終わった子は、終了コードでは区別できない。
+ * 同じ通知が自分のセッションの代表へ届くのを少しだけ待ち、どちらであったかを確定させる。
+ */
+void wzsh_console_settle_exit_reason(DWORD exit_code) {
+    enum { RECENT_MS = 1000, WAIT_MS = 50 };
+    if (exit_code != EXIT_BY_CONSOLE_EVENT || !g_shm) return;
+    ULONGLONG start = GetTickCount64();
+    while (!g_shm->console_closing && GetTickCount64() - (ULONGLONG)g_shm->last_interrupt > RECENT_MS &&
+           GetTickCount64() - start < WAIT_MS) {
+        Sleep(1);
+    }
+}
+
+/* コンソールの制御イベントを処理する */
+static BOOL handle_console_event(DWORD ctrl_type, uint64_t received_at) {
+    if (!g_shm) return FALSE;
+    if (ctrl_type != CTRL_C_EVENT && ctrl_type != CTRL_BREAK_EVENT) return handle_termination(ctrl_type);
+    InterlockedExchange64(&g_shm->last_interrupt, (LONG64)GetTickCount64());
+    /* 割り込みは、セッションの代表 1 プロセスだけが配送を担い、重複配送を防ぐ */
+    if (g_my_pid != g_shm->root_pid || is_superseded_wrapper()) return TRUE;
+    wzsh_forward_console_interrupt(received_at);
+    return TRUE;
 }
 
 /* コンソール Ctrl-C / Ctrl-Break / ウィンドウクローズハンドラ (専用スレッドで呼ばれる) */
 static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     InterlockedIncrement(&s_ctrl_handlers);
     InterlockedIncrement(&s_ctrl_events);
-    BOOL handled = handle_console_event(ctrl_type);
+    /* 外部プログラムの終了時刻と比べるため、他の処理より先に読む */
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    BOOL handled = handle_console_event(ctrl_type, (uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime);
     InterlockedDecrement(&s_ctrl_handlers);
     return handled;
 }
@@ -200,6 +227,7 @@ void wzsh_signal_reset_after_fork(void) {
     s_alarm_deadline = 0;
     s_hold_sigchld_until = 0;
     create_signal_event();
+    wzsh_interrupt_init_forked_child();
 }
 
 /* 期限の来た alarm() を SIGALRM として保留する */
@@ -271,7 +299,7 @@ static void apply_default_action(int sig) {
         return;
     }
     wzsh_shm_lock();
-    if (g_my_slot) g_my_slot->term_sig = sig;
+    if (g_my_slot && (sig != SIGINT || wzsh_interrupt_reports_signal())) g_my_slot->term_sig = sig;
     wzsh_shm_unlock();
     /* POSIX と同じく、stdio に残った出力は書かずに終わる。書くと、読まれないパイプで待ち続ける */
     wzsh_exit_unflushed(128 + sig);
@@ -284,6 +312,7 @@ static void run_handler(int sig) {
     s_blocked_mask |= act.sa_mask;
     if (!(act.sa_flags & SA_NODEFER)) s_blocked_mask |= SIGBIT(sig);
     if (act.sa_flags & SA_RESETHAND) s_actions[sig].sa_handler = SIG_DFL;
+    if (sig == SIGINT) wzsh_interrupt_note_handler_run();
     act.sa_handler(sig);
     s_blocked_mask = saved_mask;
 }
@@ -291,6 +320,8 @@ static void run_handler(int sig) {
 /* 取り出したシグナルを配送する。登録ハンドラを実行したら 1 を返す */
 static int dispatch_signal(int sig) {
     wzsh_sighandler_t fn = s_actions[sig].sa_handler;
+    WZSH_TRACE("signal", "sig=%s action=%s", wzsh_trace_signal_name(sig),
+               fn == SIG_DFL ? "default" : fn == SIG_IGN ? "ignore" : "handler");
     if (fn == SIG_DFL) {
         apply_default_action(sig);
         return 0;
@@ -300,6 +331,13 @@ static int dispatch_signal(int sig) {
     return 1;
 }
 
+/* シグナルの検査のたびに、待機中でも進めるべき処理を行う */
+static void run_background_duties(void) {
+    wzsh_reap_direct_children_nonblocking();
+    check_alarm_deadline();
+    if (g_shm->broker_wanted) wzsh_broker_answer_request();
+}
+
 /*
  * 保留中のアンブロック済みシグナルを取り出して登録ハンドラを実行する。
  * 再入の可否は POSIX と同じくマスクだけで制御する。ハンドラ (trap) の中で外部コマンドを
@@ -307,8 +345,7 @@ static int dispatch_signal(int sig) {
  */
 int wzsh_check_signals(void) {
     if (!g_shm || !g_my_slot || GetCurrentThreadId() != g_main_tid) return 0;
-    wzsh_reap_direct_children_nonblocking();
-    check_alarm_deadline();
+    run_background_duties();
 
     int dispatched = 0;
     for (;;) {
@@ -331,8 +368,7 @@ int wzsh_check_signals(void) {
  */
 static int check_one_signal(void) {
     if (!g_shm || !g_my_slot || GetCurrentThreadId() != g_main_tid) return 0;
-    wzsh_reap_direct_children_nonblocking();
-    check_alarm_deadline();
+    run_background_duties();
 
     int dispatched = 0;
     while (dispatched == 0) {
@@ -351,7 +387,8 @@ static int check_one_signal(void) {
 void wzsh_poll_signals_hook(void) {
     if (!g_my_slot) return;
     if (wzsh_limits_watching_cpu()) wzsh_limits_poll_cpu();
-    if ((g_my_slot->pending_sigs & ~s_blocked_mask) || s_alarm_deadline) wzsh_check_signals();
+    wzsh_console_check_busy_widget();
+    if ((g_my_slot->pending_sigs & ~s_blocked_mask) || s_alarm_deadline || g_shm->broker_wanted) wzsh_check_signals();
 }
 
 int wzsh_sigaction(int signum, const struct wzsh_sigaction *act, struct wzsh_sigaction *oldact) {
@@ -381,6 +418,7 @@ int wzsh_sigaction(int signum, const struct wzsh_sigaction *act, struct wzsh_sig
             wzsh_shm_unlock();
         }
         if (signum == SIGXCPU) wzsh_limits_on_xcpu_action();
+        if (signum == SIGINT) wzsh_interrupt_note_action(act->sa_handler);
     }
     return 0;
 }
@@ -462,7 +500,7 @@ int wzsh_peek_console_ctrl_z(void) {
             DWORD ks = ir.Event.KeyEvent.dwControlKeyState;
             BOOL ctrl = (ks & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
             if (ch == 0x1A || (ctrl && vk == 'Z')) {
-                ReadConsoleInputW(hConIn, &ir, 1, &peeked);
+                wzsh_read_console_nowait(hConIn, &ir, 1, &peeked);
                 triggered = 1;
                 break;
             }
@@ -470,7 +508,7 @@ int wzsh_peek_console_ctrl_z(void) {
         /* Ctrl-Z 以外の通常キー入力は子プロセスのため残す（モディファイア押下単体イベントのみ消費） */
         if (ir.EventType == KEY_EVENT &&
             (ir.Event.KeyEvent.wVirtualKeyCode == VK_CONTROL || !ir.Event.KeyEvent.bKeyDown)) {
-            ReadConsoleInputW(hConIn, &ir, 1, &peeked);
+            wzsh_read_console_nowait(hConIn, &ir, 1, &peeked);
             continue;
         }
         break;
@@ -591,7 +629,7 @@ static void stop_slot(wzsh_proc_slot_t *slot, int sig, signal_effect_t *fx) {
     slot->state = WZSH_PROC_STOPPED;
     slot->stop_sig = sig;
     slot->stop_reported = 0;
-    if (slot_is_shell(slot)) {
+    if (wzsh_slot_is_shell(slot)) {
         /* 対象が共有メモリのロックを握ったまま止まらないよう、必ずこちらがロックを保持した状態で止める */
         slot->suspended_pid = slot->exec_is_shell ? slot->win32_exec_pid : slot->pid;
         suspend_or_resume_win32_pid(slot->suspended_pid, 1);
@@ -610,7 +648,7 @@ static void continue_slot(wzsh_proc_slot_t *slot, signal_effect_t *fx) {
         if (slot->suspended_pid) {
             suspend_or_resume_win32_pid(slot->suspended_pid, 0);
             slot->suspended_pid = 0;
-        } else if (!slot_is_shell(slot)) {
+        } else if (!wzsh_slot_is_shell(slot)) {
             fx->job_op = WZSH_BROKER_REQ_RESUME;
         }
         flag_parent(slot, fx);
@@ -628,7 +666,7 @@ static void apply_signal_to_slot(wzsh_proc_slot_t *slot, int sig, signal_effect_
         continue_slot(slot, fx);
     } else if (is_stop_signal(sig) && !(slot->caught_sigs & SIGBIT(sig))) {
         stop_slot(slot, sig, fx);
-    } else if (!slot_is_shell(slot)) {
+    } else if (!wzsh_slot_is_shell(slot)) {
         if (DEFAULT_IGNORED_SIGS & SIGBIT(sig)) return;
         slot->term_sig = sig;
         fx->job_op = WZSH_BROKER_REQ_KILL;
@@ -663,7 +701,7 @@ int wzsh_signal_session_process(DWORD target_pid, int sig) {
     wzsh_shm_lock();
     wzsh_proc_slot_t *slot = wzsh_shm_find_proc(target_pid);
     if (slot && wzsh_shm_drop_stale_slot(slot)) slot = NULL;
-    if (slot && sig != 0 && slot_is_alive(slot)) apply_signal_to_slot(slot, sig, &fx);
+    if (slot && sig != 0 && wzsh_slot_is_alive(slot)) apply_signal_to_slot(slot, sig, &fx);
     wzsh_shm_unlock();
     if (!slot) return 0;
 
@@ -693,7 +731,9 @@ static int deliver_signal(DWORD target_pid, int sig) {
     return relayed == WZSH_RELAY_NOT_ZSH ? signal_native_process(target_pid, sig) : relayed;
 }
 
-int wzsh_kill(pid_t pid, int sig) {
+static int kill_group(pid_t pgrp, int sig);
+
+static int send_signal(pid_t pid, int sig) {
     if (sig < 0 || sig >= NSIG) {
         errno = EINVAL;
         return -1;
@@ -702,13 +742,25 @@ int wzsh_kill(pid_t pid, int sig) {
         return deliver_signal((DWORD)pid, sig);
     }
     if (pid == 0) {
-        return wzsh_killpg(wzsh_getpgrp(), sig);
+        return kill_group(wzsh_getpgrp(), sig);
     }
     if (pid == -1) {
         errno = EPERM;
         return -1;
     }
-    return wzsh_killpg(-pid, sig);
+    return kill_group(-pid, sig);
+}
+
+static void trace_kill(pid_t target, int sig, int result) {
+    if (result == 0) wzsh_trace("kill", "target=%d sig=%s result=0", (int)target, wzsh_trace_signal_name(sig));
+    else wzsh_trace("kill", "target=%d sig=%s result=-1 error=\"%s\"", (int)target, wzsh_trace_signal_name(sig), wzsh_strerror(errno));
+}
+
+/* 自分を終わらせるシグナルでは戻らない。その場合は signal の行だけが残る */
+int wzsh_kill(pid_t pid, int sig) {
+    int rc = send_signal(pid, sig);
+    if (g_trace_enabled) trace_kill(pid, sig, rc);
+    return rc;
 }
 
 /* プロセス表にあるプロセスグループの全員へ配送する。該当者が居なければ 0 を返す。Broker の中でも動く */
@@ -719,7 +771,7 @@ int wzsh_signal_session_group(DWORD pgid, int sig) {
     wzsh_shm_lock();
     for (int i = 0; i < g_shm->procs_used; i++) {
         wzsh_proc_slot_t *s = &g_shm->procs[i];
-        if (slot_is_alive(s) && s->pgid == pgid && !wzsh_shm_drop_stale_slot(s)) {
+        if (wzsh_slot_is_alive(s) && s->pgid == pgid && !wzsh_shm_drop_stale_slot(s)) {
             targets[count++] = s->pid;
         }
     }
@@ -746,7 +798,7 @@ int wzsh_signal_session_group(DWORD pgid, int sig) {
 static int links_group_outside(DWORD pgid) {
     if (pgid != g_my_pgid || g_my_pid == g_shm->root_pid) return 1;
     const wzsh_proc_slot_t *parent = g_my_slot && g_my_slot->ppid > 1 ? wzsh_shm_find_proc(g_my_slot->ppid) : NULL;
-    return parent && slot_is_alive(parent) && parent->pgid != pgid;
+    return parent && wzsh_slot_is_alive(parent) && parent->pgid != pgid;
 }
 
 /* 自分が終わると、pgid のグループが孤立するか。グループの外にいて再開させられる親が、他に残らなければ孤立する（ロック保持前提） */
@@ -754,9 +806,9 @@ static int becomes_orphaned(DWORD pgid) {
     if (!links_group_outside(pgid)) return 0;
     for (int i = 0; i < g_shm->procs_used; i++) {
         const wzsh_proc_slot_t *s = &g_shm->procs[i];
-        if (!slot_is_alive(s) || s->pgid != pgid || s->pid == g_my_pid || s->ppid == g_my_pid) continue;
+        if (!wzsh_slot_is_alive(s) || s->pgid != pgid || s->pid == g_my_pid || s->ppid == g_my_pid) continue;
         const wzsh_proc_slot_t *parent = s->ppid > 1 ? wzsh_shm_find_proc(s->ppid) : NULL;
-        if (parent && slot_is_alive(parent) && parent->pgid != pgid) return 0;
+        if (parent && wzsh_slot_is_alive(parent) && parent->pgid != pgid) return 0;
     }
     return 1;
 }
@@ -795,7 +847,7 @@ void wzsh_hangup_stopped_children(void) {
     }
 }
 
-int wzsh_killpg(pid_t pgrp, int sig) {
+static int kill_group(pid_t pgrp, int sig) {
     if (pgrp <= 0 || sig < 0 || sig >= NSIG) {
         errno = EINVAL;
         return -1;
@@ -807,6 +859,12 @@ int wzsh_killpg(pid_t pgrp, int sig) {
         return -1;
     }
     return wzsh_relay_killpg((DWORD)pgrp, sig);
+}
+
+int wzsh_killpg(pid_t pgrp, int sig) {
+    int rc = kill_group(pgrp, sig);
+    if (g_trace_enabled) trace_kill(-pgrp, sig, rc);
+    return rc;
 }
 
 int wzsh_raise(int sig) {

@@ -23,6 +23,7 @@ wzsh_fd_meta_t g_fd_meta[WZSH_MAX_FDS];
 wzsh_shm_t *g_shm = NULL;
 HANDLE g_shm_handle = NULL;
 HANDLE g_sentinel_write = NULL;
+HANDLE g_sentinel_read = NULL;
 HANDLE g_my_sig_event = NULL;
 
 DWORD g_my_pid = 0;
@@ -110,7 +111,7 @@ wzsh_proc_slot_t *wzsh_shm_find_proc(DWORD pid) {
 }
 
 /* プロセスの生成時刻を返す。既に終了しているか、開けなければ 0 を返す */
-static uint64_t process_start_time(DWORD pid) {
+uint64_t wzsh_process_start_time(DWORD pid) {
     FILETIME created, exited, kernel, user;
     uint64_t start = 0;
     HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -124,7 +125,7 @@ static uint64_t process_start_time(DWORD pid) {
 
 /* スロットのプロセスが既に居ないか、PID が別のプロセスに再利用されているか */
 static int is_slot_process_gone(const wzsh_proc_slot_t *s) {
-    if (!s->start_time || process_start_time(s->pid) == s->start_time) return 0;
+    if (!s->start_time || wzsh_process_start_time(s->pid) == s->start_time) return 0;
     return !s->exec_is_shell || !wzsh_is_win32_pid_alive(s->win32_exec_pid);
 }
 
@@ -214,7 +215,7 @@ wzsh_proc_slot_t *wzsh_shm_alloc_proc(DWORD pid, DWORD ppid, DWORD pgid) {
     slot->state = WZSH_PROC_RUNNING;
     slot->stop_reported = 1;
     slot->cont_reported = 1;
-    slot->start_time = process_start_time(pid);
+    slot->start_time = wzsh_process_start_time(pid);
     slot->birth_seq = InterlockedIncrement(&g_shm->fifo_seq);
     InterlockedExchange(&slot->in_use, 1);
     LONG index = (LONG)(slot - g_shm->procs);
@@ -343,70 +344,19 @@ static DWORD detect_console_owner_pid(void) {
     return 0;
 }
 
-/*
- * Out-of-Process Win32 Spawn Broker を起動する。
- * 準備の完了は待たない (起動時間の約 4 割を占めるため)。最初に使う側が wzsh_broker_connect() で待つ。
- */
-static int start_spawn_broker(const wchar_t *pipe_name) {
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    HANDLE hSentRead = NULL, hSentWrite = NULL;
-    if (!CreatePipe(&hSentRead, &hSentWrite, &sa, 0)) {
-        return -1;
-    }
-    /* hSentWrite は fork で継承させ、外部コマンドにはリスト外として漏らさない */
-    g_sentinel_write = hSentWrite;
-
-    SIZE_T attrSize = 0;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &attrSize);
-    LPPROC_THREAD_ATTRIBUTE_LIST attrList =
-        (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attrSize);
-    InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize);
-    UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                              &hSentRead, sizeof(HANDLE), NULL, NULL);
-
-    wchar_t cmd[1024];
-    _snwprintf(cmd, 1024, L"\"%ls\" --winzsh-broker \"%ls\" %llu \"%ls\"",
-               g_self_exe_w, pipe_name, (unsigned long long)(uintptr_t)hSentRead, g_shm->shm_name);
-
-    STARTUPINFOEXW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    ZeroMemory(&pi, sizeof(pi));
-    si.StartupInfo.cb = sizeof(si);
-    si.lpAttributeList = attrList;
-
-    /*
-     * Broker が自分のハンドラを用意する前に Ctrl-C で終了しないよう、「無視する」設定を継承させる。
-     * 自身の設定は wzsh_signal_init_process() が解除する。
-     */
-    SetConsoleCtrlHandler(NULL, TRUE);
-    /* 作業フォルダを掴んだままにすると、zsh の終了直後にそのフォルダを消せないため、別の場所で動かす */
-    wchar_t sysdir[MAX_PATH];
-    UINT sysdir_len = GetSystemDirectoryW(sysdir, MAX_PATH);
-    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
-                             EXTENDED_STARTUPINFO_PRESENT, NULL,
-                             sysdir_len > 0 && sysdir_len < MAX_PATH ? sysdir : NULL,
-                             &si.StartupInfo, &pi);
-    DeleteProcThreadAttributeList(attrList);
-    HeapFree(GetProcessHeap(), 0, attrList);
-    CloseHandle(hSentRead);
-
-    if (!ok) return -1;
-    g_shm->broker_pid = pi.dwProcessId;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return 0;
+/* ラッパが持つハンドルを、継承可能な形で複製する。失敗時は NULL を返す */
+static HANDLE dup_from_wrapper(HANDLE wrapper, uint64_t value) {
+    HANDLE dup = NULL;
+    DuplicateHandle(wrapper, (HANDLE)(uintptr_t)value, GetCurrentProcess(), &dup, 0, TRUE, DUPLICATE_SAME_ACCESS);
+    return dup;
 }
 
 /* exec ラッパが保持するセンチネルを複製し、自身と子孫が生きている間 Broker を存続させる */
 static void inherit_sentinel_from_wrapper(DWORD wrapper_pid) {
     HANDLE hWrap = OpenProcess(PROCESS_DUP_HANDLE, FALSE, wrapper_pid);
     if (!hWrap) return;
-    HANDLE hDup = NULL;
-    if (DuplicateHandle(hWrap, (HANDLE)(uintptr_t)g_shm->sentinel_write, GetCurrentProcess(),
-                        &hDup, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
-        g_sentinel_write = hDup;
-    }
+    g_sentinel_write = dup_from_wrapper(hWrap, g_shm->sentinel_write);
+    g_sentinel_read = dup_from_wrapper(hWrap, g_shm->sentinel_read);
     CloseHandle(hWrap);
 }
 
@@ -427,6 +377,7 @@ static int adopt_exec_slot(void) {
     if (slot) {
         slot->exec_is_shell = 1;
         slot->caught_sigs = 0;
+        slot->starter_pid = 0;
         g_my_slot = slot;
         g_my_pid = slot->pid;
         g_my_ppid = slot->ppid;
@@ -436,6 +387,8 @@ static int adopt_exec_slot(void) {
     if (!slot) return 0;
     inherit_sentinel_from_wrapper(slot->pid);
     wzsh_limits_adopt(slot);
+    /* 抜け出せない上限の中で起動した Broker は、以後のすべてのプログラムにその上限を課してしまう */
+    if (!wzsh_limits_are_inescapable()) slot->starter_pid = g_real_pid;
     return 1;
 }
 
@@ -499,6 +452,7 @@ static int create_session(void) {
     mapped->root_pid = g_my_pid;
     mapped->console_owner_pid = detect_console_owner_pid();
     mapped->fg_pgid = g_my_pid;
+    mapped->shell_pgid = g_my_pid;
     wcsncpy(mapped->shm_name, shm_name, 127);
     _snwprintf(mapped->broker_pipe, 128, L"\\\\.\\pipe\\winzsh-broker-%lu-%llu",
                (unsigned long)g_my_pid, (unsigned long long)GetTickCount64());
@@ -508,9 +462,8 @@ static int create_session(void) {
     g_shm = mapped;
     g_my_slot = wzsh_shm_alloc_proc(g_my_pid, 1, g_my_pid);
 
-    if (start_spawn_broker(mapped->broker_pipe) != 0) return -1;
-    mapped->sentinel_write = (uint64_t)(uintptr_t)g_sentinel_write;
-    return 0;
+    if (g_my_slot) g_my_slot->starter_pid = g_real_pid;
+    return wzsh_broker_create();
 }
 
 /* Windows のセミコロン区切り PATH を zsh 用のコロン区切り＋スラッシュ正規化へ変換する */
@@ -693,6 +646,7 @@ int wzsh_runtime_init(int *argc, char ***argv) {
         uint64_t sent_val = _strtoui64((*argv)[3], NULL, 10);
         /* コンソールの無いセッションでも、起動するコマンドごとにウィンドウが開かないようにする */
         wzsh_console_attach(1);
+        wzsh_trace_init();
         if (*argc >= 5) {
             wchar_t shm_w[128] = {0};
             wzsh_utf8_to_wide((*argv)[4], shm_w, 128);
@@ -730,6 +684,7 @@ int wzsh_runtime_init(int *argc, char ***argv) {
     g_my_pid = g_real_pid;
     g_my_pgid = g_my_pid;
     init_self_paths();
+    wzsh_trace_init();
     wzsh_fd_init_stdio();
 
     int is_nested = join_parent_session();
@@ -737,7 +692,7 @@ int wzsh_runtime_init(int *argc, char ***argv) {
         fprintf(stderr, "win-zsh: failed to initialize session shared memory / broker\n");
         ExitProcess(1);
     }
-    if (is_nested) wzsh_pty_adopt_stdio();
+    if (is_nested) wzsh_pty_adopt();
     /* セッション名は execve() 時に環境ブロックへ直接書き込むため、シェルの環境変数としては見せない */
     wzsh_unsetenv("WINZSH_SHM_NAME");
 
@@ -745,5 +700,7 @@ int wzsh_runtime_init(int *argc, char ***argv) {
     wzsh_term_init();
     normalize_initial_env(is_nested);
     normalize_argv0(argc, argv);
+    WZSH_TRACE("start", "ppid=%lu pgid=%lu win32_pid=%lu nested=%d", (unsigned long)g_my_ppid, (unsigned long)g_my_pgid,
+               (unsigned long)g_real_pid, is_nested);
     return 0;
 }

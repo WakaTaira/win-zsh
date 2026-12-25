@@ -11,6 +11,7 @@ struct timeout_request {
     double limit, kill_after;	/* 秒。0 なら無効 */
     int sig;
     int foreground, preserve, verbose;
+    int shared_group;		/* 他のプロセスと同じグループで動いている */
 };
 
 enum {
@@ -97,18 +98,31 @@ timeout_spawn(char *nam, char *text)
     return pid;
 }
 
-/* コマンドと、背景のグループで動かしているときは、その子孫の zsh へもシグナルを送る */
+/*
+ * コマンドと、--foreground でなければ、入れ子の zsh とその外部プログラムへもシグナルを送る。
+ * グループを共有しているときは、呼び出し元や仲間を巻き込まないよう、コマンドの子孫に限る。
+ */
+/**/
+static void
+timeout_send_one(const struct timeout_request *r, pid_t pid, int sig)
+{
+    if (!r->foreground && r->shared_group) {
+	wzsh_signal_with_descendants(pid, sig);
+	return;
+    }
+    kill(pid, sig);
+    if (!r->foreground)
+	wzsh_signal_group_others(sig);
+}
+
 /**/
 static void
 timeout_send(const struct timeout_request *r, pid_t pid, int sig)
 {
-    kill(pid, sig);
-    if (!r->foreground)
-	wzsh_signal_group_others(sig);
-    if (sig != SIGKILL && sig != SIGCONT) {
-	/* 停止中のプロセスにもシグナルを処理させる */
-	kill(pid, SIGCONT);
-    }
+    timeout_send_one(r, pid, sig);
+    /* 停止中のプロセスにもシグナルを処理させる */
+    if (sig != SIGKILL && sig != SIGCONT)
+	timeout_send_one(r, pid, SIGCONT);
 }
 
 /**/
@@ -133,7 +147,11 @@ timeout_wait(const struct timeout_request *r, pid_t pid, const char *command, in
 	if (got < 0 && errno != EINTR)
 	    return TIMEOUT_FAILED << 8;
 	if (received_signal) {
-	    timeout_send(r, pid, received_signal);
+	    /* 端末の Ctrl-C はグループの全員に届いている。外部プログラムへ重ねて送ると、後始末の前に強制終了してしまう */
+	    if (r->shared_group && received_signal == SIGINT)
+		kill(pid, SIGINT);
+	    else
+		timeout_send(r, pid, received_signal);
 	    received_signal = 0;
 	}
 	if (deadline > 0 && tool_now() >= deadline) {
@@ -194,9 +212,8 @@ timeout_supervise(struct timeout_request *r, char **words)
 	return found ? TIMEOUT_CANNOT_RUN : TIMEOUT_NOT_FOUND;
     }
     /* パイプラインのジョブの一員なら、グループを離れると Ctrl-Z で一緒に止まらず、グループへ送ると仲間まで止めてしまう */
-    if (group != getpid() && group != mypgrp)
-	r->foreground = 1;
-    if (!r->foreground)
+    r->shared_group = group != getpid() && group != mypgrp;
+    if (!r->foreground && !r->shared_group)
 	setpgid(0, 0);
     child_block();
     if ((pid = timeout_spawn(r->nam, text)) < 0) {
@@ -216,7 +233,7 @@ timeout_supervise(struct timeout_request *r, char **words)
     for (i = 0; i < FORWARDED_COUNT; i++)
 	sigaction(forwarded[i], &saved[i], NULL);
     child_unblock();
-    if (!r->foreground)
+    if (!r->foreground && !r->shared_group)
 	setpgid(0, group);
     timeout_die_like(status, timed_out);
     return timeout_status(r, status, timed_out);
@@ -286,7 +303,7 @@ bin_timeout(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
 	{ "preserve-status", 0, 'p' }, { "signal", 1, 's' },
 	{ "verbose", 0, 'v' }, { NULL, 0, 0 }
     };
-    struct timeout_request r = { nam, 0, 0, SIGTERM, 0, 0, 0 };
+    struct timeout_request r = { nam, 0, 0, SIGTERM, 0, 0, 0, 0 };
     struct tool_args a;
     int rc;
 

@@ -1,0 +1,29 @@
+0015-reused-pid-status
+
+バックグラウンドの子の終了状態を記録するとき、同じ PID の古い記録を捨てる。
+Windows は PID を短い間隔で使い回すため、残っていると wait が前の子の終了状態を返す。
+
+  Src/jobs.c  +4 -0
+
+diff --git a/Src/jobs.c b/Src/jobs.c
+index 6950d6ac9..3b7cae2cd 100644
+--- a/Src/jobs.c
++++ b/Src/jobs.c
+@@ -2224,6 +2228,8 @@ static void rembgstatus(LinkNode node)
+     bgstatus_count--;
+ }
+ 
++static int getbgstatus(pid_t pid);
++
+ /*
+  * Record the status of a background process that exited so we
+  * can execute the builtin wait for it.
+@@ -2278,6 +2284,8 @@ addbgstatus(pid_t pid, int status)
+ 	}
+     }
+ #endif
++    /* PIDs can wrap: drop the status of an older process with this pid */
++    (void)getbgstatus(pid);
+     /* Add an entry for the pid */
+     if (bgstatus_count == child_max) {
+ 	/* Overflow.  List is in order, remove first */

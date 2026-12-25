@@ -227,6 +227,31 @@ void wzsh_signal_group_others(int sig) {
     for (int i = 0; i < count; i++) wzsh_kill((pid_t)targets[i], sig);
 }
 
+/* 自分と同じグループにいる pid の子孫を、親が先になる順で found へ並べ、その数を返す（ロック保持前提） */
+static int list_descendants(DWORD pid, DWORD found[WZSH_MAX_PROCS]) {
+    int count = 0;
+    DWORD parent = pid;
+    for (int next = 0; ; parent = found[next++]) {
+        for (int i = 0; i < g_shm->procs_used && count < WZSH_MAX_PROCS; i++) {
+            const wzsh_proc_slot_t *s = &g_shm->procs[i];
+            if (s->ppid == parent && s->pid != parent && s->pgid == g_my_pgid && wzsh_slot_is_alive(s)) found[count++] = s->pid;
+        }
+        if (next == count) return count;
+    }
+}
+
+void wzsh_signal_with_descendants(int pid, int sig) {
+    DWORD targets[WZSH_MAX_PROCS];
+    if (!g_shm) return;
+    /* 先に pid を終わらせると子孫をたどれなくなるため、すべて調べてから送る */
+    wzsh_shm_lock();
+    int count = list_descendants((DWORD)pid, targets);
+    wzsh_shm_unlock();
+    wzsh_kill(pid, sig);
+    /* 調べた後に終わった相手の PID が、無関係なプログラムに使われていても届かないよう、プロセス表にある相手だけへ送る */
+    for (int i = 0; i < count; i++) wzsh_signal_session_process(targets[i], sig);
+}
+
 int wzsh_tty_is_console(int fd) {
     return wzsh_isatty(fd) && !wzsh_pty_from_fd(fd);
 }

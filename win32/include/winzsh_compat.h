@@ -170,6 +170,7 @@ void wzsh_qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, cons
 int wzsh_runtime_init(int *argc, char ***argv);
 /* 組み込みコマンドだけのループ中でもシグナルを受け取るための安全点。execlist() から呼ばれる */
 void wzsh_poll_signals_hook(void);
+void wzsh_interrupt_note_handler_run(void);
 /* 直前に閉じた /dev/clipboard の反映が失敗していれば 1 を返し、記録を消す */
 int wzsh_clipboard_take_failure(void);
 

@@ -99,10 +99,13 @@ static int signal_from_msys_exit_code(DWORD ec) {
 
 /*
  * Win32 の終了コードを POSIX の終了シグナルへ対応付ける。シグナル相当でなければ 0 を返す。
+ * 端末が閉じられたことによる終了と Ctrl-C は、同じ終了コードになる。前者を SIGINT とみなすと、
+ * zsh は利用者の割り込みと解釈し、trap の中の exit を取り消してしまう。
  */
 static int signal_from_exit_code(DWORD ec) {
     switch (ec) {
-    case 0xC000013AU: return SIGINT;    /* STATUS_CONTROL_C_EXIT */
+    case EXIT_BY_CONSOLE_EVENT:
+        return g_shm && g_shm->console_closing ? SIGHUP : SIGINT;
     case 0xC0000005U:                   /* STATUS_ACCESS_VIOLATION */
     case 0xC00000FDU: return SIGSEGV;   /* STATUS_STACK_OVERFLOW */
     case STATUS_QUOTA_EXCEEDED_CODE: return SIGXCPU;
@@ -144,6 +147,7 @@ void wzsh_reap_direct_children_nonblocking(void) {
         GetExitCodeProcess(g_children[i].hProcess, &ec);
         DWORD cpid = g_children[i].pid;
 
+        wzsh_console_settle_exit_reason(ec);
         wzsh_shm_lock();
         wzsh_proc_slot_t *slot = wzsh_shm_find_proc(cpid);
         int slot_left_terminal = !g_is_forked_child && slot && slot->pgid != g_shm->fg_pgid && g_shm->fg_pgid == g_my_pgid;
@@ -302,6 +306,7 @@ pid_t wzsh_fork(void) {
     DWORD parent_pid = g_my_pid;
     DWORD parent_real_pid = g_real_pid;
     LONG birth_floor = g_shm ? g_shm->fifo_seq : 0;
+    wzsh_interrupt_before_fork();
     share_cwd_handle();
 
     NTSTATUS st = clone_process(&info);
@@ -309,9 +314,11 @@ pid_t wzsh_fork(void) {
         init_forked_child(parent_pid, parent_real_pid, birth_floor);
         wzsh_signal_reset_after_fork();
         wzsh_stdio_init_forked_child();
+        WZSH_TRACE("forked", "parent=%lu", (unsigned long)parent_pid);
         return 0;
     }
     if (st != STATUS_SUCCESS) {
+        WZSH_TRACE("fork", "status=0x%08lx", (unsigned long)st);
         errno = EAGAIN;
         return -1;
     }
@@ -326,16 +333,19 @@ pid_t wzsh_fork(void) {
     if (slot && g_my_slot) {
         slot->ignored_sigs = g_my_slot->ignored_sigs;
         slot->caught_sigs = g_my_slot->caught_sigs;
+        wzsh_interrupt_share_with_child(slot);
     }
     wzsh_shm_unlock();
     if (!slot) {
         /* プロセス表が満杯: 追跡できない子を走らせず、POSIX と同じく EAGAIN で失敗させる */
         discard_clone(&info);
+        WZSH_TRACE("fork", "process table is full");
         errno = EAGAIN;
         return -1;
     }
     register_direct_child(child_pid, info.ProcessHandle);
     CloseHandle(info.ThreadHandle);
+    WZSH_TRACE("fork", "child=%lu", (unsigned long)child_pid);
     return (pid_t)child_pid;
 }
 
@@ -344,6 +354,7 @@ static void publish_exit(DWORD exit_code) {
     if (!g_shm) return;
     uint64_t ut = s_children_utime, stm = s_children_stime;
     add_process_times(GetCurrentProcess(), &ut, &stm);
+    wzsh_console_settle_exit_reason(exit_code);
 
     DWORD notify = 0;
     wzsh_shm_lock();
@@ -353,6 +364,7 @@ static void publish_exit(DWORD exit_code) {
     if (slot && slot->state != WZSH_PROC_EXITED && slot->state != WZSH_PROC_SIGNALED) {
         slot->utime_100ns = ut;
         slot->stime_100ns = stm;
+        if (!slot->term_sig && wzsh_exits_by_interrupt(slot)) slot->term_sig = SIGINT;
         mark_slot_exited(slot, exit_code);
         wzsh_proc_slot_t *parent = wzsh_shm_find_proc(slot->ppid);
         if (parent && slot->ppid > 1) {
@@ -386,6 +398,7 @@ static void __attribute__((noreturn)) exit_with_code(DWORD exit_code) {
     if (!g_is_forked_child) wzsh_term_restore();
     wzsh_release_created_fifos();
     wzsh_socket_close_all();
+    WZSH_TRACE("exit", "code=%d", posix_exit_byte(exit_code));
     publish_exit(exit_code);
     wzsh_console_release_descendants();
     g_NtTerminateProcess(GetCurrentProcess(), (NTSTATUS)posix_exit_byte(exit_code));
@@ -1153,38 +1166,72 @@ static int build_batch_cmdline(wstr_t *w, const wchar_t *comspec, const wchar_t 
     return 0;
 }
 
-/*
- * Broker へ起動要求を送り、停止状態で起動したプロセスのハンドルと PID を受け取る。
- * out_pipe は開始の合図に使う接続であり、confirm_spawn で閉じる。
- */
-static HANDLE request_spawn(wzsh_broker_req_hdr_t *hdr, const wchar_t *cmdline,
-                            const wchar_t *env_blk, DWORD *out_pid, HANDLE *out_pipe) {
-    HANDLE hPipe = wzsh_broker_connect();
-    if (hPipe == INVALID_HANDLE_VALUE) {
-        errno = EAGAIN;
-        return NULL;
-    }
+/* 停止状態で起動したプロセス。resume_spawned() で走らせる */
+typedef struct {
+    HANDLE pipe;                    /* 走らせたことを Broker へ伝える接続 */
+    HANDLE process;
+    HANDLE job;
+    DWORD pid;
+} spawned_t;
+
+typedef enum { SPAWN_OK, SPAWN_FAILED, SPAWN_BROKER_LOST } spawn_result_t;
+
+/* 応答を受け取ったことを伝え、Job の寿命が Broker から切り離されるのを待つ */
+static int wait_until_ready(HANDLE hPipe, wzsh_broker_ready_t *ready) {
+    DWORD n = 0;
+    return WriteFile(hPipe, "", 1, &n, NULL) &&
+           ReadFile(hPipe, ready, sizeof(*ready), &n, NULL) && n == sizeof(*ready);
+}
+
+/* 接続 1 本で起動を依頼する。SPAWN_FAILED のときは errno を設定する */
+static spawn_result_t try_spawn(HANDLE hPipe, const wzsh_broker_req_hdr_t *hdr, const wchar_t *cmdline,
+                                const wchar_t *env_blk, spawned_t *out) {
     DWORD n = 0;
     wzsh_broker_resp_t resp = {0};
+    wzsh_broker_ready_t ready = {0};
     BOOL ok = WriteFile(hPipe, hdr, sizeof(*hdr), &n, NULL) &&
               WriteFile(hPipe, cmdline, hdr->cmdline_len * sizeof(wchar_t), &n, NULL) &&
               WriteFile(hPipe, env_blk, hdr->env_wchars * sizeof(wchar_t), &n, NULL) &&
               ReadFile(hPipe, &resp, sizeof(resp), &n, NULL) && n == sizeof(resp);
-    if (!ok || resp.win32_err != 0) {
-        CloseHandle(hPipe);
-        wzsh_win32_err_to_errno(ok ? resp.win32_err : ERROR_GEN_FAILURE);
-        return NULL;
+    if (!ok) return SPAWN_BROKER_LOST;
+    if (resp.win32_err != 0) {
+        wzsh_win32_err_to_errno(resp.win32_err);
+        return SPAWN_FAILED;
     }
-    *out_pid = resp.child_pid;
-    *out_pipe = hPipe;
-    return (HANDLE)(uintptr_t)resp.h_process_in_requester;
+    HANDLE process = (HANDLE)(uintptr_t)resp.h_process_in_requester;
+    if (!wait_until_ready(hPipe, &ready)) {
+        TerminateProcess(process, 1);
+        CloseHandle(process);
+        return SPAWN_BROKER_LOST;
+    }
+    *out = (spawned_t){ hPipe, process, (HANDLE)(uintptr_t)ready.h_job_in_requester, resp.child_pid };
+    return SPAWN_OK;
 }
 
-/* 停止状態の子を走らせるよう Broker に伝える */
-static void confirm_spawn(HANDLE hPipe) {
+/*
+ * Broker に起動を依頼し、停止状態のプロセスを受け取る。途中で Broker が落ちた場合は、
+ * まだ何も実行されていないため、起動し直された Broker へ依頼し直す。失敗時は errno を設定して -1 を返す。
+ */
+static int request_spawn(const wzsh_broker_req_hdr_t *hdr, const wchar_t *cmdline, const wchar_t *env_blk,
+                         spawned_t *out) {
+    for (int i = 0; i < WZSH_BROKER_TRIES; i++) {
+        HANDLE hPipe = wzsh_broker_connect();
+        if (hPipe == INVALID_HANDLE_VALUE) break;
+        spawn_result_t result = try_spawn(hPipe, hdr, cmdline, env_blk, out);
+        if (result == SPAWN_OK) return 0;
+        CloseHandle(hPipe);
+        if (result == SPAWN_FAILED) return -1;
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
+/* 停止状態のプロセスを走らせ、Broker へ伝える */
+static void resume_spawned(const spawned_t *s) {
     DWORD n = 0;
-    WriteFile(hPipe, "", 1, &n, NULL);
-    CloseHandle(hPipe);
+    g_NtResumeProcess(s->process);
+    WriteFile(s->pipe, "", 1, &n, NULL);
+    CloseHandle(s->pipe);
 }
 
 /*
@@ -1195,8 +1242,7 @@ HANDLE wzsh_spawn_helper(wchar_t *cmdline, HANDLE hIn, HANDLE hOut) {
     wzsh_broker_req_hdr_t *hdr = (wzsh_broker_req_hdr_t *)calloc(1, sizeof(*hdr));
     uint32_t env_wchars = 0;
     wchar_t *env_blk = wzsh_build_env_block(environ, &env_wchars);
-    HANDLE hPipe = NULL, hProcess = NULL;
-    DWORD pid = 0;
+    spawned_t spawned = {0};
     if (hdr && env_blk) {
         hdr->op = WZSH_BROKER_REQ_SPAWN;
         hdr->requester_pid = g_real_pid;
@@ -1213,29 +1259,32 @@ HANDLE wzsh_spawn_helper(wchar_t *cmdline, HANDLE hIn, HANDLE hOut) {
         GetCurrentDirectoryW(1023, hdr->cwd);
         hdr->cmdline_len = (uint32_t)wcslen(cmdline);
         hdr->env_wchars = env_wchars;
-        hProcess = request_spawn(hdr, cmdline, env_blk, &pid, &hPipe);
-        if (hProcess) confirm_spawn(hPipe);
+        if (request_spawn(hdr, cmdline, env_blk, &spawned) == 0) resume_spawned(&spawned);
+        if (spawned.job) CloseHandle(spawned.job);
     }
     int saved = errno;
     free(env_blk);
     free(hdr);
     errno = saved;
-    return hProcess;
+    return spawned.process;
 }
 
 /*
  * 外部プロセスを走らせ、その終了をもって自身も終了する (Win32 には exec が無いため、
  * クローンされた zsh 自身がラッパとして残り、PID と終了状態を代表する)。
  */
-static void __attribute__((noreturn)) run_as_exec_wrapper(HANDLE hChild, DWORD child_pid,
-                                                          const wzsh_broker_req_hdr_t *hdr, HANDLE hPipe,
+static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawned, const wzsh_broker_req_hdr_t *hdr,
                                                           wzsh_fd_type_t feed_type, HANDLE hFeed) {
+    HANDLE hChild = spawned->process;
     /* 停止状態の子が動き出す前に対応関係を公開する。zsh が起動した場合はこの値で自分のスロットを見つける */
     wzsh_shm_lock();
     wzsh_proc_slot_t *slot = wzsh_shm_find_proc(g_my_pid);
     if (slot) {
-        slot->win32_exec_pid = child_pid;
+        slot->win32_exec_pid = spawned->pid;
+        slot->wrapper_pid = g_real_pid;
+        slot->exec_job = (uint64_t)(uintptr_t)spawned->job;
         slot->exec_new_group = (int)hdr->new_group;
+        slot->interrupted_at = 0;
         slot->exec_is_shell = 0;
         slot->caught_sigs = 0;
         /* 入力待ちの間に動いたトラップからの exec では、待ち終えた記録が付かない */
@@ -1265,12 +1314,14 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(HANDLE hChild, DWORD c
     }
 
     wzsh_stack_release_unused();
-    confirm_spawn(hPipe);
+    resume_spawned(spawned);
+    WZSH_TRACE("exec-start", "win32_pid=%lu", (unsigned long)GetProcessId(hChild));
     if (hFeed) wzsh_device_feed_run(feed_type, hFeed, hChild);
     int limit_sig = wzsh_limits_wait_child(hChild, hdr->cpu_limit_100ns);
     wzsh_finish_fd_args();
     DWORD exit_code = 0;
     GetExitCodeProcess(hChild, &exit_code);
+    WZSH_TRACE("exec-end", "win32_pid=%lu win32_code=0x%lx", (unsigned long)GetProcessId(hChild), (unsigned long)exit_code);
     if (limit_sig) {
         exit_code = 128 + (DWORD)limit_sig;
         wzsh_shm_lock();
@@ -1278,6 +1329,7 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(HANDLE hChild, DWORD c
         wzsh_shm_unlock();
     }
     add_process_times(hChild, &s_children_utime, &s_children_stime);
+    wzsh_interrupt_note_program_end(hChild, spawned->job, hdr->app_path);
     CloseHandle(hChild);
     exit_with_code(exit_code);
 }
@@ -1296,6 +1348,7 @@ static void fill_spawn_request(wzsh_broker_req_hdr_t *hdr, const wchar_t *app) {
     int background = g_ctty != WZSH_CTTY_CONSOLE;
     if (!background) background = g_shm->fg_pgid != 0 && g_shm->fg_pgid != (DWORD)wzsh_getpgrp();
     hdr->new_group = (background || sigint_ignored) ? 1U : 0U;
+    hdr->console_lost = g_shm->console_closing ? 1U : 0U;
     hdr->h_stdin  = encode_fd_for_broker(0);
     hdr->h_stdout = encode_fd_for_broker(1);
     hdr->h_stderr = encode_fd_for_broker(2);
@@ -1420,27 +1473,32 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     wchar_t *env_blk = wzsh_build_env_block(envp ? envp : environ, &env_wchars);
     hdr.cmdline_len = (uint32_t)cmdline.len;
     hdr.env_wchars = env_wchars;
-    DWORD child_pid = 0;
-    HANDLE hPipe = NULL;
-    if (_wcsicmp(hdr.app_path, g_self_exe_w) != 0) wzsh_console_prepare_for_program();
-    wzsh_pty_hand_over_stdio();
-    HANDLE hChild = request_spawn(&hdr, cmdline.buf, env_blk, &child_pid, &hPipe);
+    spawned_t spawned = {0};
+    wzsh_console_prepare_for_program(_wcsicmp(hdr.app_path, g_self_exe_w) == 0);
+    wzsh_pty_hand_over();
+    if (g_my_slot) {
+        g_my_slot->exec_ignores_interrupt = kind != WZSH_EXE_NATIVE && feed_type != WZSH_FD_CONSOLE_IN;
+    }
+    int failed = request_spawn(&hdr, cmdline.buf, env_blk, &spawned);
     int saved_errno = errno;
     free(cmdline.buf);
     free(env_blk);
     if (hFeed) CloseHandle(hFeedRead);
-    if (!hChild) {
+    if (failed) {
         if (hFeed) CloseHandle(hFeed);
         wzsh_finish_fd_args();
         errno = saved_errno;
         return -1;
     }
-    run_as_exec_wrapper(hChild, child_pid, &hdr, hPipe, feed_type, hFeed);
+    run_as_exec_wrapper(&spawned, &hdr, feed_type, hFeed);
 }
 
 int wzsh_execve(const char *pathname, char *const argv[], char *const envp[]) {
     wzsh_console_return_input();
-    return execve_depth(pathname, argv, envp, 0);
+    if (g_trace_enabled) wzsh_trace_exec(pathname, argv);
+    int rc = execve_depth(pathname, argv, envp, 0);
+    WZSH_TRACE("exec-failed", "error=\"%s\"", wzsh_strerror(errno));
+    return rc;
 }
 
 /* waitpid マッチ判定ヘルパー */
@@ -1524,6 +1582,7 @@ pid_t wzsh_waitpid(pid_t pid, int *status, int options) {
                 }
             }
             if (status) *status = encoded_status;
+            if (g_trace_enabled) wzsh_trace_wait(found_pid, encoded_status);
             return found_pid;
         }
 
@@ -1588,6 +1647,7 @@ pid_t wzsh_getpgrp(void) {
 int wzsh_setpgid(pid_t pid, pid_t pgid) {
     DWORD tpid = (pid == 0) ? g_my_pid : (DWORD)pid;
     DWORD tpgid = (pgid == 0) ? tpid : (DWORD)pgid;
+    WZSH_TRACE("setpgid", "pid=%lu pgid=%lu", (unsigned long)tpid, (unsigned long)tpgid);
     if (tpid == g_my_pid) {
         g_my_pgid = tpgid;
     }
@@ -1600,6 +1660,7 @@ int wzsh_setpgid(pid_t pid, pid_t pgid) {
             errno = ESRCH;
             return -1;
         }
+        if (tpid == g_my_pid) wzsh_interrupt_after_join();
     }
     return 0;
 }

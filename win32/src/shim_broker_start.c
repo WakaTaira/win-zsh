@@ -1,0 +1,205 @@
+/*
+ * shim_broker_start.c - Spawn Broker の起動・接続と、落ちたときの起動し直し (zsh 側)
+ *
+ * fork した子は CreateProcessW を使えない。Broker が落ちていることに子が気付いた場合は、共有メモリの
+ * broker_wanted を立て、セッションに残る正規の Win32 プロセス (代表のシェルと、入れ子で起動した zsh) に任せる。
+ * 頼まれた側は、シグナルの検査と同じ箇所で応じる。正規のプロセスが 1 つも残っていなければ起動し直せない。
+ */
+#include "winzsh_internal.h"
+
+#define CONNECT_LIMIT_MS 10000
+#define MAX_STARTERS     16
+
+/* 全 zsh の終了を Broker へ伝えるパイプを作る。両端とも fork で継承させ、外部コマンドへは渡さない */
+static int create_sentinel(void) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    if (!CreatePipe(&g_sentinel_read, &g_sentinel_write, &sa, 0)) return -1;
+    g_shm->sentinel_read = (uint64_t)(uintptr_t)g_sentinel_read;
+    g_shm->sentinel_write = (uint64_t)(uintptr_t)g_sentinel_write;
+    return 0;
+}
+
+/* センチネルの読み取り端だけを継承させて、Broker のプロセスを作る */
+static BOOL create_broker_process(PROCESS_INFORMATION *pi) {
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attrSize);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrList =
+        (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attrSize);
+    if (!attrList) return FALSE;
+    InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize);
+    UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                              &g_sentinel_read, sizeof(HANDLE), NULL, NULL);
+
+    wchar_t cmd[1024];
+    _snwprintf(cmd, 1024, L"\"%ls\" --winzsh-broker \"%ls\" %llu \"%ls\"",
+               g_self_exe_w, g_shm->broker_pipe, (unsigned long long)(uintptr_t)g_sentinel_read, g_shm->shm_name);
+
+    STARTUPINFOEXW si;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(pi, sizeof(*pi));
+    si.StartupInfo.cb = sizeof(si);
+    si.lpAttributeList = attrList;
+    /* 標準ハンドルを空と明示しないと OS が複製して渡し、残ったジョブがある間、zsh の出力を読む側に EOF が届かない */
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+
+    /* 作業フォルダを掴んだままにすると、zsh の終了直後にそのフォルダを消せないため、別の場所で動かす */
+    wchar_t sysdir[MAX_PATH];
+    UINT sysdir_len = GetSystemDirectoryW(sysdir, MAX_PATH);
+    /*
+     * 優先度を指定しないと、BG_NICE などで下げた zsh が起動し直したときに、以後のすべてのプログラムが低い優先度を
+     * 受け継ぐ。要求元の優先度が低い場合は、要求ごとに伝わる (wzsh_limits_fill_spawn)。
+     */
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
+                             EXTENDED_STARTUPINFO_PRESENT | NORMAL_PRIORITY_CLASS, NULL,
+                             sysdir_len > 0 && sysdir_len < MAX_PATH ? sysdir : NULL,
+                             &si.StartupInfo, pi);
+    DeleteProcThreadAttributeList(attrList);
+    HeapFree(GetProcessHeap(), 0, attrList);
+    return ok;
+}
+
+/*
+ * Broker を起動して共有メモリへ記録する。準備の完了は待たない (起動時間の約 4 割を占めるため)。
+ * Broker が自分のハンドラを用意する前に Ctrl-C で終了しないよう、「無視する」設定を継承させる。
+ * 自身の設定は呼び出し元が解除する。
+ */
+static int launch_broker(void) {
+    PROCESS_INFORMATION pi;
+    SetConsoleCtrlHandler(NULL, TRUE);
+    if (!g_sentinel_read || !create_broker_process(&pi)) return -1;
+    g_shm->broker_pid = pi.dwProcessId;
+    g_shm->broker_start_time = wzsh_process_start_time(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
+/* 新しいセッションの Broker を起動する。「Ctrl-C を無視する」設定は wzsh_signal_init_process() が解除する */
+int wzsh_broker_create(void) {
+    return create_sentinel() == 0 && launch_broker() == 0 ? 0 : -1;
+}
+
+/* --- 起動し直し --- */
+
+static int is_broker_alive(void) {
+    uint64_t start = g_shm->broker_start_time;
+    return start != 0 && wzsh_process_start_time(g_shm->broker_pid) == start;
+}
+
+/* 自分が Broker を起動できる正規のプロセスであるか */
+static int can_start_broker(void) {
+    return g_my_slot && g_my_slot->starter_pid == g_real_pid;
+}
+
+/* 起動し直す役を 1 プロセスに絞る。前の担当が途中で消えていれば引き継ぐ */
+static int claim_restart(void) {
+    LONG owner = InterlockedCompareExchange(&g_shm->broker_starter, (LONG)g_real_pid, 0);
+    if (owner == 0) return 1;
+    return !wzsh_is_win32_pid_alive((DWORD)owner) &&
+           InterlockedCompareExchange(&g_shm->broker_starter, (LONG)g_real_pid, owner) == owner;
+}
+
+/* Broker が落ちていれば起動し直す。他のプロセスが起動している最中なら任せる。起動に失敗したときだけ -1 を返す */
+static int restart_broker(void) {
+    if (!claim_restart()) return 0;
+    int rc = 0;
+    if (!is_broker_alive()) {
+        rc = launch_broker();
+        SetConsoleCtrlHandler(NULL, FALSE);
+    }
+    InterlockedExchange(&g_shm->broker_wanted, 0);
+    InterlockedExchange(&g_shm->broker_starter, 0);
+    return rc;
+}
+
+/* 起動し直しの求めに応じる。broker_wanted が立っているときに、主スレッドから呼ぶ */
+void wzsh_broker_answer_request(void) {
+    int saved = errno;
+    if (can_start_broker()) restart_broker();
+    errno = saved;
+}
+
+/* 頼める正規のプロセスを pids へ並べ、その数を返す。停止中のものは応じられないため除く */
+static int list_starters(DWORD pids[MAX_STARTERS]) {
+    int count = 0;
+    wzsh_shm_lock();
+    for (int i = 0; i < g_shm->procs_used && count < MAX_STARTERS; i++) {
+        const wzsh_proc_slot_t *s = &g_shm->procs[i];
+        if (!s->in_use || s->state != WZSH_PROC_RUNNING || !s->starter_pid) continue;
+        if (wzsh_is_win32_pid_alive(s->starter_pid)) pids[count++] = s->pid;
+    }
+    wzsh_shm_unlock();
+    return count;
+}
+
+/* 正規のプロセスに起動し直しを頼む。頼む相手がいなければ -1 を返す */
+static int ask_for_restart(void) {
+    DWORD pids[MAX_STARTERS];
+    int count = list_starters(pids);
+    if (count == 0) return -1;
+    InterlockedExchange(&g_shm->broker_wanted, 1);
+    for (int i = 0; i < count; i++) {
+        wzsh_notify_pid_event(pids[i]);
+        wzsh_interrupt_pipe_write(pids[i]);
+    }
+    return 0;
+}
+
+/* 他のプロセスが、Broker を起動し直している最中か */
+static int is_other_restarting(void) {
+    DWORD owner = (DWORD)g_shm->broker_starter;
+    return owner != 0 && owner != g_real_pid && wzsh_is_win32_pid_alive(owner);
+}
+
+/* 落ちた Broker の代わりを用意する。見込みがなければ -1 を返す。tries は、この呼び出し元が試みた回数である */
+static int replace_dead_broker(int *tries) {
+    DWORD pids[MAX_STARTERS];
+    if (is_other_restarting()) return 0;
+    if (!can_start_broker() && g_shm->broker_wanted) return list_starters(pids) > 0 ? 0 : -1;
+    if (++*tries > WZSH_BROKER_TRIES) return -1;
+    return can_start_broker() ? restart_broker() : ask_for_restart();
+}
+
+/*
+ * Broker の名前付きパイプへ接続する。起動直後と混雑時は待って再試行し、落ちていれば起動し直す。
+ * 頼まれた正規のプロセスは、長い計算の間は応じられない。そのため、起動し直しを待つ間は期限を設けず、
+ * 頼める相手が居なくなるか、シグナルを受けて終了するまで待つ。
+ */
+HANDLE wzsh_broker_connect(void) {
+    if (!g_shm || !g_shm->broker_pipe[0]) return INVALID_HANDLE_VALUE;
+    ULONGLONG deadline = GetTickCount64() + CONNECT_LIMIT_MS;
+    int tries = 0;
+    for (unsigned idle = 0;; idle++) {
+        HANDLE hPipe = CreateFileW(g_shm->broker_pipe, GENERIC_READ | GENERIC_WRITE,
+                                   0, NULL, OPEN_EXISTING, 0, NULL);
+        if (hPipe != INVALID_HANDLE_VALUE) return hPipe;
+        DWORD err = GetLastError();
+        if ((err != ERROR_PIPE_BUSY && err != ERROR_FILE_NOT_FOUND) || GetTickCount64() > deadline) {
+            return INVALID_HANDLE_VALUE;
+        }
+        if (err == ERROR_FILE_NOT_FOUND && !is_broker_alive()) {
+            if (replace_dead_broker(&tries) != 0) return INVALID_HANDLE_VALUE;
+            wzsh_check_signals();
+            deadline = GetTickCount64() + CONNECT_LIMIT_MS;
+        }
+        if (err == ERROR_FILE_NOT_FOUND || !WaitNamedPipeW(g_shm->broker_pipe, 50)) wzsh_wait_poll_tick(idle);
+    }
+}
+
+/*
+ * exec で置き換わった外部プログラムの終了を待つ。自分が正規のプロセスであれば、待つ間も起動し直しの求めに応じる。
+ * 中身が zsh の場合は、その zsh が役目とイベントを引き継ぐため、終了だけを待つ。
+ */
+void wzsh_broker_wait_child(HANDLE child) {
+    wchar_t image[MAX_PATH * 2] = L"";
+    DWORD len = MAX_PATH * 2;
+    HANDLE waits[2] = { child, g_my_sig_event };
+    if (!can_start_broker() || !g_my_sig_event || !QueryFullProcessImageNameW(child, 0, image, &len) ||
+        wzsh_is_shell_path(image)) {
+        WaitForSingleObject(child, INFINITE);
+        return;
+    }
+    while (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+        if (g_shm->broker_wanted) wzsh_broker_answer_request();
+    }
+}

@@ -10,8 +10,6 @@
  */
 #include "winzsh_internal.h"
 
-#define EXIT_BY_CONSOLE_CLOSE 0xC000013AU   /* STATUS_CONTROL_C_EXIT */
-
 static SRWLOCK s_registering = SRWLOCK_INIT;
 static volatile LONG s_active;
 
@@ -35,7 +33,7 @@ static VOID CALLBACK on_wrapper_exit(PVOID param, BOOLEAN timed_out) {
     (void)timed_out;
     GetExitCodeProcess(f->wrapper, &code);
     /* 端末を閉じたことによる終了では、中身の生死は中身自身の扱いに任せる */
-    if (code != EXIT_BY_CONSOLE_CLOSE && WaitForSingleObject(f->child, 0) == WAIT_TIMEOUT) end_child(f);
+    if (code != EXIT_BY_CONSOLE_EVENT && WaitForSingleObject(f->child, 0) == WAIT_TIMEOUT) end_child(f);
     CloseHandle(f->wrapper);
     CloseHandle(f->child);
     /* 登録の途中で呼ばれることがある。f->wait が書き込まれるまで待ってから解除する */

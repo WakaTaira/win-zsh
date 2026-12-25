@@ -1,0 +1,40 @@
+0014-pipeline-interrupt
+
+パイプラインの先頭が先に終わっていても、Ctrl-C でループなどを止める。
+5.9.3 は先頭の終了状態だけを見るため、`while :; do a | b; done` の b だけが止まり、ループが続く (5.9.1 では止まる)。
+
+  Src/jobs.c  +6 -2
+
+diff --git a/Src/jobs.c b/Src/jobs.c
+index 6950d6ac9..3b7cae2cd 100644
+--- a/Src/jobs.c
++++ b/Src/jobs.c
+@@ -441,7 +441,7 @@ update_job(Job jn)
+ {
+     Process pn;
+     int job;
+-    int val = 0, status = 0;
++    int val = 0, status = 0, laststatus = 0;
+     int somestopped = 0, inforeground = 0, signalled = 0;
+ 
+     for (pn = jn->auxprocs; pn; pn = pn->next) {
+@@ -472,6 +472,7 @@ update_job(Job jn)
+ 		    0200 | WSTOPSIG(pn->status) :
+ 		    WEXITSTATUS(pn->status)));
+ 	    signalled = WIFSIGNALED(pn->status);
++	    laststatus = pn->status;
+ 	}
+ 	if (pn->pid == jn->gleader)        /* if this process is process group leader      */
+ 	    status = pn->status;
+@@ -627,7 +628,10 @@ update_job(Job jn)
+     /* When MONITOR is set, the foreground process runs in a different *
+      * process group from the shell, so the shell will not receive     *
+      * terminal signals, therefore we pretend that the shell got       *
+-     * the signal too.                                                 */
++     * the signal too.  If the group leader had already exited, go by  *
++     * the last process of the pipeline.                               */
++    if (!WIFSIGNALED(status))
++	status = laststatus;
+     if (inforeground == 2 && isset(MONITOR) && WIFSIGNALED(status)) {
+ 	int sig = WTERMSIG(status);
+ 

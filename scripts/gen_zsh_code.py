@@ -20,14 +20,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-# サードパーティ外部Cライブラリ依存やLinux固有カーネル機能モジュールのみ除外
+# サードパーティ外部Cライブラリ依存やLinux固有カーネル機能モジュールのみ除外。
+# ビルドの構成によって外すものは --exclude で受け取る
 EXCLUDED_MODULES = {
-    "zsh/attr",  # sys/xattr.h (Linux xattr)
     "zsh/cap",  # sys/capability.h (Linux POSIX.1e capabilities)
     "zsh/curses",  # 外部 libncursesw GUI ウィジェット
     "zsh/db/gdbm",  # 外部 libgdbm
-    "zsh/pcre",  # 外部 libpcre2 (POSIX ERE は zsh/regex で内蔵サポート)
-    "zsh/watch",  # utmpx ログイン監視
     "zsh/example",  # サンプルモジュール
 }
 
@@ -634,11 +632,13 @@ def generate_bltinmods_and_xmods(mods: list[dict], gen_src: Path) -> None:
     write_if_changed(gen_src / "bltinmods.list", "\n".join(blt) + "\n")
 
 
-def generate_config_modules(all_mods: list[dict], out_path: Path) -> None:
+def generate_config_modules(
+    all_mods: list[dict], excluded: set[str], out_path: Path
+) -> None:
     """configure が作る config.modules 相当。どのモジュールを組み込んだかの一覧で、公式テストも参照する。"""
     lines = ["# 自動生成 (scripts/gen_zsh_code.py)"]
     for m in all_mods:
-        link = "no" if m["name"] in EXCLUDED_MODULES else "static"
+        link = "no" if m["name"] in excluded else "static"
         load = "yes" if m["load_yes"] else "no"
         modfile = f"{m['subdir']}/{m['mdd_path'].name}"
         lines.append(
@@ -698,7 +698,11 @@ def main() -> int:
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--share-dir", required=True, type=Path)
     ap.add_argument("--cc", default="gcc")
+    ap.add_argument(
+        "--exclude", action="append", default=[], help="追加で外すモジュール"
+    )
     args = ap.parse_args()
+    excluded = EXCLUDED_MODULES | set(args.exclude)
 
     zsh_root: Path = args.zsh_root.resolve()
     src_root = zsh_root / "Src"
@@ -756,10 +760,8 @@ def main() -> int:
         all_mods.extend(info for info in parsed if info["name"])
     # 公式テストは一覧にある .mdd を本家の Src から読むため、win-zsh 専用のものは載せない
     upstream_mods = [m for m in all_mods if m["mdd_path"].is_relative_to(src_root)]
-    generate_config_modules(upstream_mods, out_dir / "config.modules")
-    ordered_mods = topo_sort_modules(
-        [m for m in all_mods if m["name"] not in EXCLUDED_MODULES]
-    )
+    generate_config_modules(upstream_mods, excluded, out_dir / "config.modules")
+    ordered_mods = topo_sort_modules([m for m in all_mods if m["name"] not in excluded])
 
     # .epro / .pro を全対象 .c (生成された signames.c / errnames.c + main.c を含む) について出力
     c_targets: list[tuple[Path, str, Path]] = []

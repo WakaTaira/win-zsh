@@ -215,6 +215,12 @@ void wzsh_limits_export(wzsh_proc_slot_t *slot) {
     memcpy(slot->rlimits, s_limits, sizeof(s_limits));
 }
 
+/* 自分から起動するプロセスが、起動時に課された Job の上限から抜け出せないか (wzsh_limits_fill_spawn を参照) */
+int wzsh_limits_are_inescapable(void) {
+    return s_limits[RLIMIT_CPU].rlim_max != RLIM_INFINITY || s_limits[RLIMIT_AS].rlim_max != RLIM_INFINITY ||
+           s_limits[RLIMIT_DATA].rlim_max != RLIM_INFINITY;
+}
+
 /* exec 元の win-zsh がスロットへ書いた上限を引き継ぐ */
 void wzsh_limits_adopt(const wzsh_proc_slot_t *slot) {
     memcpy(s_limits, slot->rlimits, sizeof(s_limits));
@@ -231,7 +237,7 @@ void wzsh_limits_adopt(const wzsh_proc_slot_t *slot) {
  */
 int wzsh_limits_wait_child(HANDLE child, uint64_t limit) {
     if (!limit) {
-        WaitForSingleObject(child, INFINITE);
+        wzsh_broker_wait_child(child);
         return 0;
     }
     int sig = s_limits[RLIMIT_CPU].rlim_cur >= s_limits[RLIMIT_CPU].rlim_max ? SIGKILL : SIGXCPU;
@@ -239,6 +245,7 @@ int wzsh_limits_wait_child(HANDLE child, uint64_t limit) {
     for (;;) {
         uint64_t used = process_cpu_ticks(child);
         if (used >= limit) break;
+        if (g_shm->broker_wanted) wzsh_broker_answer_request();
         /* 全ての CPU を使い続けても上限を大きく超えない間隔で調べる */
         uint64_t wait_ms = (limit - used) / 10000 / (cpus ? cpus : 1);
         if (WaitForSingleObject(child, wait_ms < 10 ? 10 : wait_ms > 1000 ? 1000 : (DWORD)wait_ms) == WAIT_OBJECT_0) {

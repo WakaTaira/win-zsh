@@ -182,6 +182,13 @@
 #define HAVE_SETREGID 1
 #define HAVE_SETRESGID 1
 #define HAVE_GETHOSTNAME 1
+#define HAVE_UTMPX_H 1
+#define HAVE_STRUCT_UTMPX 1
+#define HAVE_STRUCT_UTMPX_UT_XTIME 1
+#define HAVE_STRUCT_UTMPX_UT_HOST 1
+#define HAVE_SETUTXENT 1
+#define HAVE_GETUTXENT 1
+#define HAVE_ENDUTXENT 1
 #define HAVE_UNAME 1
 
 /* I/O 多重化・メモリマップ・動的ロード */

@@ -24,6 +24,7 @@ class Slot(C.Structure):
         ("pgid", W.DWORD),
         ("win32_exec_pid", W.DWORD),
         ("exec_is_shell", C.c_int),
+        ("exec_ignores_interrupt", C.c_int),
         ("exec_new_group", C.c_int),
         ("suspended_pid", W.DWORD),
         ("state", C.c_int),
@@ -35,6 +36,7 @@ class Slot(C.Structure):
         ("pending", C.c_uint64),
         ("ignored", C.c_uint64),
         ("caught", C.c_uint64),
+        ("interrupted_at", C.c_uint64),
         ("birth_seq", W.LONG),
         ("fifo_waiting", C.c_int),
         ("utime", C.c_uint64),
@@ -46,6 +48,13 @@ class Slot(C.Structure):
         ("write_seq", W.LONG),
         ("terminal_reads", W.LONG),
         ("stdio_ptys", C.c_int * 3),
+        ("starter_pid", W.DWORD),
+        ("wrapper_pid", W.DWORD),
+        ("exec_job", C.c_uint64),
+        ("ctty_pty", C.c_int),
+        ("ctty_holder", W.DWORD),
+        ("ctty_read", C.c_uint64),
+        ("ctty_write", C.c_uint64),
     ]
 
 
@@ -79,9 +88,21 @@ class Shm(C.Structure):
         ("root_pid", W.DWORD),
         ("console_owner_pid", W.DWORD),
         ("fg_pgid", W.DWORD),
+        ("shell_pgid", W.DWORD),
+        ("interrupts", W.LONG),
+        ("interrupted_pgid", W.DWORD),
+        ("zle_pid", W.DWORD),
+        ("zle_interrupt_lent", W.LONG),
         ("input_discards", W.LONG),
         ("sentinel", C.c_uint64),
+        ("sentinel_read", C.c_uint64),
         ("broker_pid", W.DWORD),
+        ("broker_start_time", C.c_uint64),
+        ("broker_starter", W.LONG),
+        ("broker_wanted", W.LONG),
+        ("console_closing", W.LONG),
+        ("termination_forwarded", W.LONG),
+        ("last_interrupt", C.c_int64),
         ("console_tio_ready", C.c_int),
         ("console_tio", Termios),
         ("broker_pipe", C.c_wchar * 128),
@@ -130,24 +151,40 @@ def os_state(pid):
     return "alive" if code.value == 259 else f"dead({code.value:#x})"
 
 
-def dump(root):
+def open_table(root):
+    """root のセッションの共有メモリを開く。無いか、構造体の定義が異なれば None を返す。"""
     h = k32.OpenFileMappingW(4, False, f"Local\\winzsh-shm-{root}")
     if not h:
-        return
+        return None
     shm = C.cast(k32.MapViewOfFile(h, 4, 0, 0, 0), C.POINTER(Shm)).contents
+    k32.CloseHandle(W.HANDLE(h))
     if shm.magic != MAGIC:
         print(f"== shm root={root}: 構造体の定義が zsh.exe と異なるため表示できない")
+        return None
+    return shm
+
+
+def close_table(shm):
+    k32.UnmapViewOfFile(C.byref(shm))
+
+
+def slots_of(shm):
+    slots = (Slot * shm.procs_used).from_address(C.addressof(shm) + Shm.procs.offset)
+    return [s for s in slots if s.in_use]
+
+
+def dump(root):
+    shm = open_table(root)
+    if not shm:
         return
     print(
         f"== shm root={root} lock={shm.lock} console={shm.console_owner_pid} fg={shm.fg_pgid}"
     )
-    slots = (Slot * shm.procs_used).from_address(C.addressof(shm) + Shm.procs.offset)
-    for s in slots:
-        if s.in_use:
-            print(
-                f"  pid={s.pid} ppid={s.ppid} pgid={s.pgid} exec={s.win32_exec_pid} {STATES.get(s.state)}"
-                f" ec={s.exit_code} sig={s.term_sig} pend={s.pending:#x} ign={s.ignored:#x} caught={s.caught:#x} os={os_state(s.pid)}"
-            )
+    for s in slots_of(shm):
+        print(
+            f"  pid={s.pid} ppid={s.ppid} pgid={s.pgid} exec={s.win32_exec_pid} {STATES.get(s.state)}"
+            f" ec={s.exit_code} sig={s.term_sig} pend={s.pending:#x} ign={s.ignored:#x} caught={s.caught:#x} os={os_state(s.pid)}"
+        )
     for p in shm.ptys:
         if p.id:
             print(

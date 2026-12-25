@@ -77,7 +77,7 @@ TOPICS = (
         "変数 STTY の適用には、端末設定を共有する組み込みの stty を使う。\n"
         "外部コマンドの代わりをする組み込みは、外部コマンドと同じく fork して実行し、前置した変数を渡す。",
         r"Src/exec\.c",
-        r"wzsh_alloc_namedpipe_path|wzsh_poll_signals_hook|wzsh_clipboard_take_failure|builtin stty|wzsh_tool_|is_tool|fork_tool",
+        r"wzsh_alloc_namedpipe_path|wzsh_poll_signals_hook|wzsh_interrupt_|wzsh_clipboard_take_failure|builtin stty|wzsh_tool_|is_tool|fork_tool",
     ),
     Topic(
         "0012-bgnice-default",
@@ -104,6 +104,20 @@ TOPICS = (
         "**/ の探索では、フォルダかどうかを readdir が返す種別で判断する。",
         r"Src/(cond|glob)\.c",
         r"need_exec_bits|wzsh_l?stat_noexec|wzsh_dirent_type",
+    ),
+    Topic(
+        "0014-pipeline-interrupt",
+        "パイプラインの先頭が先に終わっていても、Ctrl-C でループなどを止める。\n"
+        "5.9.3 は先頭の終了状態だけを見るため、`while :; do a | b; done` の b だけが止まり、ループが続く (5.9.1 では止まる)。",
+        r"Src/jobs\.c",
+        r"laststatus",
+    ),
+    Topic(
+        "0015-reused-pid-status",
+        "バックグラウンドの子の終了状態を記録するとき、同じ PID の古い記録を捨てる。\n"
+        "Windows は PID を短い間隔で使い回すため、残っていると wait が前の子の終了状態を返す。",
+        r"Src/jobs\.c",
+        r"getbgstatus",
     ),
     Topic(
         "0008-absolute-paths",
@@ -357,7 +371,8 @@ def drop_absorbed_pending() -> None:
 
 def do_adopt(args: argparse.Namespace) -> None:
     do_verify(args)
-    tree = ROOT / "build" / "sync" / f"zsh-{re.sub(r'[^\w.-]+', '-', args.ref)}"
+    slug = re.sub(r"[^\w.-]+", "-", args.ref)
+    tree = ROOT / "build" / "sync" / f"zsh-{slug}"
     if not tree.exists():
         sys.exit(f"先に try {args.ref} を通すこと")
     commit = output("rev-parse", "HEAD", cwd=tree)

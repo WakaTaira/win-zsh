@@ -2,6 +2,7 @@
  * shim_fs.c - UTF-8 パス仮想マウント変換・NTFS 64bit st_ino 対応 stat・Symlink/Junction 制御
  */
 #include "winzsh_internal.h"
+#include <utmpx.h>
 
 
 /* REPARSE_DATA_BUFFER 構造体定義 (NTFS Symlink / Junction 解決用) */
@@ -522,6 +523,16 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
     /* /bin/env や /usr/bin/env の仮想存在を保証 */
     if (strcmp(path, "/usr/bin/env") == 0 || strcmp(path, "/bin/env") == 0) {
         return do_stat_path(g_self_exe_posix, buf, 1);
+    }
+
+    if (strcmp(path, _PATH_UTMPX) == 0) {
+        ZeroMemory(buf, sizeof(*buf));
+        buf->st_mode = S_IFREG | 0444;
+        buf->st_nlink = 1;
+        buf->st_uid = 1000;
+        buf->st_gid = 1000;
+        buf->st_mtim.tv_sec = time(NULL);
+        return 0;
     }
 
     int by_name_rc;

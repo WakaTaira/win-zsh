@@ -32,6 +32,9 @@ void wzsh_free_processes(wzsh_process_t *list, int count);
 /* 自分と同じプロセスグループに属する、自分以外の zsh プロセスとその外部プログラムへシグナルを送る */
 void wzsh_signal_group_others(int sig);
 
+/* pid と、その子孫のうち自分と同じプロセスグループに属するものへシグナルを送る */
+void wzsh_signal_with_descendants(int pid, int sig);
+
 /* --- 端末 --- */
 int wzsh_tty_is_console(int fd);
 void wzsh_default_termios(struct termios *tio);

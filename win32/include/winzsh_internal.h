@@ -134,6 +134,7 @@ typedef struct {
     DWORD pgid;
     DWORD win32_exec_pid;           /* execve() で置き換わった実プロセスの PID (未 exec なら 0) */
     volatile int exec_is_shell;     /* exec 先が win-zsh 自身で、このスロットの身元を引き継いでいる */
+    volatile int exec_ignores_interrupt; /* 端末の Ctrl-C を受け取っても無視する (標準入力が端末でない MSYS 製) */
     volatile int exec_new_group;    /* CREATE_NEW_PROCESS_GROUP で起動した (端末の Ctrl-C が届かない) */
     volatile DWORD suspended_pid;   /* NtSuspendProcess で直接止めた zsh プロセスの実 PID (Job 単位の停止なら 0) */
     volatile int state;
@@ -145,6 +146,7 @@ typedef struct {
     volatile uint64_t pending_sigs;
     volatile uint64_t ignored_sigs;
     volatile uint64_t caught_sigs;
+    uint64_t interrupted_at;        /* 外部プログラムの実行中に、最後に Ctrl-C が押された時刻 (FILETIME)。無ければ 0 */
     LONG birth_seq;                 /* 生成順。fifo_seq と同じ列から採番する */
     volatile int fifo_waiting;      /* 自分が中身を担うプロセス置換を、相手が開くのを待っている */
     uint64_t utime_100ns;           /* 自身と待ち終えた子孫の CPU 時間 */
@@ -156,6 +158,13 @@ typedef struct {
     volatile LONG write_seq;        /* 書き込みのたびに増える */
     volatile LONG terminal_reads;   /* 端末からの 1 文字ずつの入力を待っている深さ (トラップの中の read で 2 以上になる) */
     volatile int stdio_ptys[3];     /* exec 先の win-zsh へ引き継ぐ FD 0〜2 のうち、擬似端末であるものの番号 (それ以外は 0) */
+    volatile DWORD starter_pid;     /* Broker を起動し直せる正規の Win32 プロセスの実 PID (fork した子では 0) */
+    volatile DWORD wrapper_pid;     /* win32_exec_pid の終了を待つラッパの実 PID */
+    volatile uint64_t exec_job;     /* win32_exec_pid の Job の、ラッパでのハンドル値 */
+    volatile int ctty_pty;          /* exec 先の win-zsh へ引き継ぐ、制御端末の擬似端末の番号 (無ければ 0) */
+    volatile DWORD ctty_holder;     /* 次の 2 つのハンドルを持つプロセスの実 PID。exec を重ねると pid とは異なる */
+    volatile uint64_t ctty_read;    /* 上記の擬似端末のスレーブ側 */
+    volatile uint64_t ctty_write;
 } wzsh_proc_slot_t;
 
 /* zpty 用の擬似端末 (shim_pty.c) */
@@ -178,9 +187,21 @@ typedef struct {
     DWORD root_pid;
     DWORD console_owner_pid;
     volatile DWORD fg_pgid;
+    volatile DWORD shell_pgid;      /* 最後に自分のグループを前面にしたシェルのグループ */
+    volatile LONG interrupts;       /* Ctrl-C を配った回数 */
+    volatile DWORD interrupted_pgid; /* 最後の Ctrl-C を受け取ったグループ */
+    volatile DWORD zle_pid;         /* 最後に ZLE で入力を待った zsh */
+    volatile LONG zle_interrupt_lent; /* ZLE のウィジェットが動く間、コンソールの Ctrl-C を有効にしている */
     volatile LONG input_discards;   /* Ctrl-C で未読の入力を捨てた回数。各プロセスは手元の分を捨てる契機にする */
     uint64_t sentinel_write;        /* 全 zsh プロセスが同じ値で継承しているセンチネルのハンドル値 */
+    uint64_t sentinel_read;         /* 同じく読み取り端。Broker を起動し直すときに渡す */
     volatile DWORD broker_pid;
+    volatile uint64_t broker_start_time;    /* broker_pid の生成時刻。PID の再利用を見分ける */
+    volatile LONG broker_starter;   /* Broker を起動し直している zsh の実 PID (0 = なし) */
+    volatile LONG broker_wanted;    /* 自分では起動できない zsh が、起動し直しを求めている */
+    volatile LONG console_closing;  /* 端末が閉じられた、または閉じられようとしている */
+    volatile LONG termination_forwarded; /* 終了を求める通知を、fork した子へ伝え終えた */
+    volatile LONG64 last_interrupt; /* 最後に端末の Ctrl-C が届いた時刻 (GetTickCount64) */
     volatile int console_tio_ready; /* console_tio を初期化済み */
     struct termios console_tio;     /* コンソールの端末設定。同じ端末を使う全 zsh プロセスが共有する */
     wchar_t broker_pipe[128];
@@ -205,6 +226,7 @@ typedef enum {
     WZSH_BROKER_REQ_KILL    = 2,
     WZSH_BROKER_REQ_SUSPEND = 3,
     WZSH_BROKER_REQ_RESUME  = 4,
+    WZSH_BROKER_REQ_LOGINS  = 5,    /* 応答は shim_logins.c が送る */
     WZSH_BROKER_REQ_SOCKET  = 64    /* 続けて wzsh_socket_req_t を送る (winzsh_socket_rpc.h) */
 } wzsh_broker_op_t;
 
@@ -217,6 +239,7 @@ typedef struct {
     DWORD priority_class;           /* 0 なら既定 */
     uint64_t cpu_limit_100ns;       /* プロセスごとの CPU 時間の上限 (0 = 無制限) */
     uint64_t memory_limit;          /* プロセスごとのコミット量の上限 (0 = 無制限) */
+    uint32_t console_lost;          /* 要求元が、端末が閉じられたことを既に知っている */
     uint64_t h_stdin;
     uint64_t h_stdout;
     uint64_t h_stderr;
@@ -236,10 +259,22 @@ typedef struct {
     uint64_t h_process_in_requester;
 } wzsh_broker_resp_t;
 
+/*
+ * SPAWN の応答の後に続く手順。
+ *   要求元 → Broker: 1 バイト (応答を受け取った)
+ *   Broker → 要求元: wzsh_broker_ready_t (Job の寿命を Broker から切り離した)
+ *   要求元 → Broker: 1 バイト (プロセスを走らせた)
+ * ready を受け取るまでは走らせないため、途中で Broker が落ちても、二重に実行せずに起動をやり直せる。
+ */
+typedef struct {
+    uint64_t h_job_in_requester;
+} wzsh_broker_ready_t;
+
 /* --- グローバルランタイム状態 --- */
 extern wzsh_shm_t *g_shm;
 extern HANDLE g_shm_handle;
 extern HANDLE g_sentinel_write;
+extern HANDLE g_sentinel_read;
 extern HANDLE g_my_sig_event;
 extern DWORD g_my_pid;              /* POSIX としての PID ($$)。exec で起動された zsh ではラッパの PID を引き継ぐ */
 extern DWORD g_real_pid;            /* Win32 としての実 PID */
@@ -255,6 +290,7 @@ extern wchar_t g_sysconf_dir_w[MAX_PATH];
 int wzsh_is_app_exec_link(const wchar_t *wpath);
 time_t wzsh_console_last_input(void);
 void wzsh_console_note_wait(ULONGLONG since);
+void wzsh_console_check_busy_widget(void);
 DWORD wzsh_alarm_limit_wait(DWORD limit);
 
 /* 直接追跡中の子プロセスハンドル配列 (waitpid / SIGCHLD 高速検知用) */
@@ -275,6 +311,18 @@ void wzsh_shm_disown_children(DWORD ppid);
 int wzsh_shm_drop_stale_slot(wzsh_proc_slot_t *slot);
 HANDLE wzsh_open_signal_event(DWORD pid, int create);
 void wzsh_notify_pid_event(DWORD target_pid);
+int wzsh_slot_is_alive(const wzsh_proc_slot_t *s);
+int wzsh_slot_is_shell(const wzsh_proc_slot_t *s);
+void wzsh_forward_console_interrupt(uint64_t pressed_at);
+void wzsh_interrupt_note_program_end(HANDLE child, HANDLE job, const wchar_t *path);
+int wzsh_exits_by_interrupt(const wzsh_proc_slot_t *slot);
+void wzsh_interrupt_before_fork(void);
+void wzsh_interrupt_share_with_child(wzsh_proc_slot_t *child);
+void wzsh_interrupt_init_forked_child(void);
+void wzsh_interrupt_note_action(wzsh_sighandler_t handler);
+void wzsh_interrupt_after_join(void);
+void wzsh_interrupt_after_foreground(void);
+int wzsh_interrupt_reports_signal(void);
 
 int wzsh_utf8_to_wide(const char *utf8, wchar_t *wbuf, int wbuf_cap);
 wchar_t *wzsh_utf8_dup_wide(const char *utf8);
@@ -308,7 +356,19 @@ DWORD wzsh_get_attributes(const wchar_t *wpath);
 
 int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val);
 int wzsh_broker_call_job_op(uint32_t op, DWORD job_key, int sig);
+int wzsh_is_shell_path(const wchar_t *path);
+
+#define EXIT_BY_CONSOLE_EVENT 0xC000013AU   /* STATUS_CONTROL_C_EXIT。Ctrl-C と、端末が閉じられたことによる終了 */
+void wzsh_console_settle_exit_reason(DWORD exit_code);
+
+/* --- Broker の起動と接続 (shim_broker_start.c) --- */
+#define WZSH_BROKER_TRIES 3         /* 途中で Broker が落ちたときに、依頼をやり直す回数 */
+int wzsh_broker_create(void);
 HANDLE wzsh_broker_connect(void);
+void wzsh_broker_answer_request(void);
+void wzsh_broker_wait_child(HANDLE child);
+BOOL wzsh_read_exact(HANDLE hPipe, void *dst, DWORD bytes);
+void wzsh_logins_broker_serve(HANDLE hPipe);
 
 /* --- 端末をまたぐシグナル (shim_relay.c) --- */
 typedef enum {
@@ -356,6 +416,7 @@ void wzsh_fd_rebind_console_after_fork(void);
 void wzsh_close_parent_pending_fifos(void);
 int wzsh_release_pending_fifo_by_path(const char *path);
 int wzsh_is_win32_pid_alive(DWORD pid);
+uint64_t wzsh_process_start_time(DWORD pid);
 void wzsh_release_created_fifos(void);
 void wzsh_release_orphaned_fifos(void);
 int wzsh_unlink_fifo(const char *path);
@@ -431,8 +492,8 @@ HANDLE wzsh_pty_dup_slave_handle(int fd, int for_write);
 void wzsh_pty_release_slaves_after_fork(void);
 void wzsh_pty_init_forked_child(void);
 void wzsh_pty_on_close(int fd);
-void wzsh_pty_adopt_stdio(void);
-void wzsh_pty_hand_over_stdio(void);
+void wzsh_pty_adopt(void);
+void wzsh_pty_hand_over(void);
 ssize_t wzsh_pty_master_read(int fd, void *buf, size_t count);
 ssize_t wzsh_pty_master_write(int fd, const void *buf, size_t count);
 ssize_t wzsh_pty_slave_read(int fd, void *buf, size_t count);
@@ -455,6 +516,7 @@ void wzsh_limits_init_forked_child(void);
 void wzsh_limits_fill_spawn(wzsh_broker_req_hdr_t *hdr, int is_self);
 void wzsh_limits_export(wzsh_proc_slot_t *slot);
 void wzsh_limits_adopt(const wzsh_proc_slot_t *slot);
+int wzsh_limits_are_inescapable(void);
 int wzsh_limits_wait_child(HANDLE child, uint64_t limit);
 void wzsh_priority_init(void);
 void wzsh_priority_boost(int on);
@@ -473,7 +535,7 @@ ssize_t wzsh_console_write(int fd, const void *buf, size_t count);
 int wzsh_console_input_ready(HANDLE hConIn);
 void wzsh_console_discard_input(void);
 void wzsh_console_return_input(void);
-void wzsh_console_prepare_for_program(void);
+void wzsh_console_prepare_for_program(int is_shell);
 void wzsh_console_reassert_modes(void);
 void wzsh_console_reset_after_child(void);
 LONG wzsh_console_wait_ctrl_handler(void);
@@ -496,5 +558,15 @@ void wzsh_lineedit_release(void (*sink)(unsigned char));
 void wzsh_lineedit_return_input(void);
 void wzsh_term_init(void);
 void wzsh_term_restore(void);
+
+/* --- 追跡ログ (shim_trace.c)。無効のときの負担は変数 1 個の確認だけである --- */
+extern int g_trace_enabled;
+#define WZSH_TRACE(...) do { if (__builtin_expect(g_trace_enabled, 0)) wzsh_trace(__VA_ARGS__); } while (0)
+void wzsh_trace_init(void);
+void wzsh_trace(const char *event, const char *fmt, ...);
+void wzsh_trace_open(const char *path, int flags, int fd);
+void wzsh_trace_exec(const char *path, char *const argv[]);
+void wzsh_trace_wait(pid_t pid, int status);
+const char *wzsh_trace_signal_name(int sig);
 
 #endif /* WINZSH_INTERNAL_H */

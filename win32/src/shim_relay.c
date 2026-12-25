@@ -110,6 +110,8 @@ static relay_result_t execute_request(const relay_request_t *req) {
     if (req->scope == RELAY_TO_PROCESS) found = wzsh_signal_session_process(req->target, req->sig);
     else if (req->scope == RELAY_TO_GROUP) found = wzsh_signal_session_group(req->target, req->sig);
     else return RELAY_REJECTED;
+    WZSH_TRACE("relay", "target=%s%lu sig=%s found=%d", req->scope == RELAY_TO_GROUP ? "-" : "", (unsigned long)req->target,
+               wzsh_trace_signal_name(req->sig), found);
     return found ? RELAY_DELIVERED : RELAY_NOT_FOUND;
 }
 

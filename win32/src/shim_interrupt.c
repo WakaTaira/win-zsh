@@ -1,0 +1,364 @@
+/*
+ * shim_interrupt.c - 端末の Ctrl-C を、フォアグラウンドのプロセスグループへもれなく届ける
+ *
+ * conhost が Ctrl-C を伝えるのは、その瞬間にコンソールへ接続しているプロセスだけである。外部プログラムは
+ * 起動してから接続するまでに数ミリ秒かかり、終了の途中でも受け取れない。短いプログラムを繰り返すループでは、
+ * そのどちらかに当たることが多い。Linux のカーネルにはこの隙間が無いため、ここで埋める。
+ */
+#include "winzsh_internal.h"
+
+#define SIGINT_BIT (1ULL << SIGINT)
+
+#define FILETIME_PER_MS 10000ULL
+/*
+ * 起動からこの時間内に Ctrl-C を受け、続くこの時間内に終わったプログラムは、受け取る前に自分で終わったとみなす。
+ * 終了処理に入ったプログラムには Ctrl-C が効かないが、プロセスの終了時刻は、その処理の最後に決まるためである。
+ */
+#define EXITING_MAX_AGE_MS 50
+#define EXITING_LIMIT_MS 1
+/* Ctrl-C を受けた cmd.exe が、続くこの時間内に終わったら、Ctrl-C で終わったとみなす */
+#define CMD_EXIT_LIMIT_MS 200
+
+/* 起動の途中かどうかを調べる外部プログラム */
+typedef struct {
+    DWORD exec_pid;
+    DWORD wrapper_pid;
+    uint64_t job;                   /* ラッパでのハンドル値 */
+} program_t;
+
+/* Ctrl-C を配った後、共有メモリのロックを離してから行う操作 */
+typedef struct {
+    DWORD notify[WZSH_MAX_PROCS + 1]; /* 起こす zsh (ZLE の分を 1 つ足す) */
+    program_t programs[WZSH_MAX_PROCS];
+    DWORD breaks[WZSH_MAX_PROCS];   /* CTRL_BREAK を送るコンソールのグループ */
+    int notify_count, break_count;
+    int ignored;                    /* Ctrl-C を無視するプログラムがいた */
+    uint64_t pressed_at;
+} interrupt_plan_t;
+
+__declspec(dllimport) NTSTATUS NTAPI NtQueryInformationProcess(HANDLE, int, PVOID, ULONG, PULONG);
+
+/* PEB と RTL_USER_PROCESS_PARAMETERS の配置。ヘッダでは非公開 */
+enum {
+    PEB_LDR = 0x18, PEB_PARAMETERS = 0x20, PEB_FLAGS = 0x50, PEB32_LDR = 0x0C, PEB32_FLAGS = 0x28,
+    PEB_FLAG_INITIALIZING = 2, PARAMS_CONSOLE = 0x10, PARAMS_CONSOLE_FLAGS = 0x18, CONSOLE_IGNORES_CTRL_C = 1
+};
+
+static int read_remote(HANDLE process, uint64_t address, void *out, SIZE_T size) {
+    return ReadProcessMemory(process, (LPCVOID)(uintptr_t)address, out, size, NULL);
+}
+
+/*
+ * main() の前 (DLL の読み込みと初期化の途中) であるか。conhost の Ctrl-C を取りこぼすのは、この間だけである。
+ * まだ何も始めていないため、終わらせても失われるものは無い。調べられなければ 0 を返す。
+ */
+static int is_initializing(HANDLE process, uint64_t peb) {
+    enum { WOW64_INFORMATION = 26 };
+    ULONG_PTR peb32 = 0;
+    BOOL is_32bit = FALSE;
+    uint64_t ldr = 0;
+    uint32_t flags = 0;
+    if (!IsWow64Process(process, &is_32bit)) return 0;
+    if (is_32bit) {
+        if (NtQueryInformationProcess(process, WOW64_INFORMATION, &peb32, sizeof(peb32), NULL) < 0 || !peb32) return 0;
+        if (!read_remote(process, peb32 + PEB32_LDR, &ldr, 4) || !read_remote(process, peb32 + PEB32_FLAGS, &flags, 4)) return 0;
+    } else if (!read_remote(process, peb + PEB_LDR, &ldr, 8) || !read_remote(process, peb + PEB_FLAGS, &flags, 4)) {
+        return 0;
+    }
+    return !ldr || (flags & PEB_FLAG_INITIALIZING);
+}
+
+/* 同じ端末の Ctrl-C を受け取る設定で起動されたか。別のコンソールや、別のグループで起動された子は受け取らない */
+static int accepts_interrupt(HANDLE process, uint64_t peb) {
+    uint64_t params = 0;
+    int64_t console = 0;
+    uint32_t flags = 0;
+    return read_remote(process, peb + PEB_PARAMETERS, &params, 8) &&
+           read_remote(process, params + PARAMS_CONSOLE, &console, 8) &&
+           read_remote(process, params + PARAMS_CONSOLE_FLAGS, &flags, 4) &&
+           console >= 0 && !(flags & CONSOLE_IGNORES_CTRL_C);
+}
+
+/* job に属する pid が起動の途中であれば、既定の Ctrl-C と同じ終了コードで終わらせる */
+static void end_if_initializing(HANDLE job, DWORD pid, int is_main) {
+    struct { ULONG_PTR exit_status, peb, affinity, priority, pid, parent; } info;
+    BOOL member = FALSE;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | PROCESS_TERMINATE, FALSE, pid);
+    if (!h) return;
+    /* PID が再利用されていないことを、Job に属することで確かめる */
+    if (IsProcessInJob(h, job, &member) && member &&
+        NtQueryInformationProcess(h, 0, &info, sizeof(info), NULL) >= 0 &&
+        (is_main || accepts_interrupt(h, info.peb)) && is_initializing(h, info.peb)) {
+        TerminateProcess(h, EXIT_BY_CONSOLE_EVENT);
+    }
+    CloseHandle(h);
+}
+
+/* プログラムと、それが起動した子のうち、起動の途中のものを終わらせる */
+static void end_initializing_programs(const program_t *p) {
+    enum { MAX_MEMBERS = 256 };
+    HANDLE job = NULL;
+    HANDLE wrapper = OpenProcess(PROCESS_DUP_HANDLE, FALSE, p->wrapper_pid);
+    if (!wrapper) return;
+    DuplicateHandle(wrapper, (HANDLE)(uintptr_t)p->job, GetCurrentProcess(), &job, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    CloseHandle(wrapper);
+    DWORD bytes = sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + MAX_MEMBERS * sizeof(ULONG_PTR);
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *list = (JOBOBJECT_BASIC_PROCESS_ID_LIST *)calloc(1, bytes);
+    if (job && list && (QueryInformationJobObject(job, JobObjectBasicProcessIdList, list, bytes, NULL) ||
+                        GetLastError() == ERROR_MORE_DATA)) {
+        for (DWORD i = 0; i < list->NumberOfProcessIdsInList; i++) {
+            DWORD pid = (DWORD)list->ProcessIdList[i];
+            end_if_initializing(job, pid, pid == p->exec_pid);
+        }
+    }
+    free(list);
+    if (job) CloseHandle(job);
+}
+
+/* グループにいる外部プログラムのうち、起動の途中のものを終わらせる。生きている者がいなければ 0 を返す */
+static int end_initializing_in_group(DWORD pgid, program_t *programs) {
+    int alive = 0, count = 0;
+    wzsh_shm_lock();
+    for (int i = 0; i < g_shm->procs_used; i++) {
+        const wzsh_proc_slot_t *s = &g_shm->procs[i];
+        if (!wzsh_slot_is_alive(s) || s->pgid != pgid) continue;
+        alive = 1;
+        if ((s->ignored_sigs & SIGINT_BIT) || wzsh_slot_is_shell(s)) continue;
+        programs[count++] = (program_t){ s->win32_exec_pid, s->wrapper_pid, s->exec_job };
+    }
+    wzsh_shm_unlock();
+    for (int i = 0; i < count; i++) end_initializing_programs(&programs[i]);
+    return alive;
+}
+
+/* 起動の途中のものは数ミリ秒で動き出すため、Ctrl-C を受けたら他の処理より先に呼ぶ */
+static void end_initializing_in_foreground(program_t *programs) {
+    DWORD fg = g_shm->fg_pgid ? g_shm->fg_pgid : g_my_pgid;
+    if (!end_initializing_in_group(fg, programs)) end_initializing_in_group(g_shm->shell_pgid, programs);
+}
+
+/* 外部プログラムへの操作を決める（ロック保持前提） */
+static void plan_program(wzsh_proc_slot_t *s, interrupt_plan_t *plan) {
+    s->interrupted_at = plan->pressed_at;
+    if (s->exec_new_group) {
+        plan->breaks[plan->break_count++] = s->win32_exec_pid;
+    } else if (s->exec_ignores_interrupt) {
+        plan->ignored = 1;
+    }
+}
+
+/* グループの全員への配送を決める。生きている者がいなければ 0 を返す（ロック保持前提） */
+static int plan_group(DWORD pgid, interrupt_plan_t *plan) {
+    int alive = 0;
+    for (int i = 0; i < g_shm->procs_used; i++) {
+        wzsh_proc_slot_t *s = &g_shm->procs[i];
+        if (!wzsh_slot_is_alive(s) || s->pgid != pgid) continue;
+        alive = 1;
+        if (s->ignored_sigs & SIGINT_BIT) continue;
+        if (wzsh_slot_is_shell(s)) {
+            s->pending_sigs |= SIGINT_BIT;
+            plan->notify[plan->notify_count++] = s->pid;
+        } else {
+            plan_program(s, plan);
+        }
+    }
+    if (alive) InterlockedExchange((volatile LONG *)&g_shm->interrupted_pgid, (LONG)pgid);
+    return alive;
+}
+
+/* ZLE のウィジェットが動いていれば、その zsh へも配る（ロック保持前提） */
+static void plan_busy_zle(interrupt_plan_t *plan) {
+    wzsh_proc_slot_t *zle = g_shm->zle_interrupt_lent ? wzsh_shm_find_proc(g_shm->zle_pid) : NULL;
+    if (!zle || !wzsh_slot_is_alive(zle)) return;
+    zle->pending_sigs |= SIGINT_BIT;
+    plan->notify[plan->notify_count++] = zle->pid;
+}
+
+/*
+ * 端末の Ctrl-C をフォアグラウンドのプロセスグループへ配り、未読の入力を捨てる。
+ * ジョブが終わってからシェルが端末を取り戻すまでの間は、受け取る者がいないため、シェルのグループへ配る。
+ * ZLE のウィジェットが Ctrl-C を無視するプログラムを待っている場合は、終わった時点で続きをやめるよう ZLE にも配る。
+ * pressed_at は、通知を受け取った時刻 (FILETIME) である。
+ */
+void wzsh_forward_console_interrupt(uint64_t pressed_at) {
+    interrupt_plan_t *plan = (interrupt_plan_t *)calloc(1, sizeof(*plan));
+    if (!plan) return;
+    plan->pressed_at = pressed_at;
+    end_initializing_in_foreground(plan->programs);
+    wzsh_console_discard_input();
+
+    wzsh_shm_lock();
+    /* 前面を取る側は「書いてから回数を見る」ため、こちらは「数えてから前面を見る」(wzsh_interrupt_after_foreground) */
+    InterlockedIncrement(&g_shm->interrupts);
+    DWORD fg = g_shm->fg_pgid ? g_shm->fg_pgid : g_my_pgid;
+    if (!plan_group(fg, plan)) plan_group(g_shm->shell_pgid, plan);
+    if (plan->ignored) plan_busy_zle(plan);
+    wzsh_shm_unlock();
+
+    for (int i = 0; i < plan->notify_count; i++) {
+        wzsh_notify_pid_event(plan->notify[i]);
+        wzsh_interrupt_pipe_write(plan->notify[i]);
+    }
+    /* 上の処理の間に起動されたものを拾う */
+    end_initializing_in_foreground(plan->programs);
+    for (int i = 0; i < plan->break_count; i++) GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, plan->breaks[i]);
+    free(plan);
+}
+
+/* 終わった外部プログラムの記録。ラッパだけが持つ */
+static uint64_t s_program_started_at;   /* 時刻は FILETIME。まだなら 0 */
+static uint64_t s_program_ended_at;
+static int s_program_was_lone_cmd;      /* cmd.exe が、他のプログラムを 1 つも起動せずに終わった */
+
+/* 外部プログラムの終了を記録する。終了を公開する前に呼ぶ */
+void wzsh_interrupt_note_program_end(HANDLE child, HANDLE job, const wchar_t *path) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION usage;
+    FILETIME created, exited, kernel, user;
+    const wchar_t *leaf = wcsrchr(path, L'\\');
+    if (GetProcessTimes(child, &created, &exited, &kernel, &user)) {
+        s_program_started_at = (uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime;
+        s_program_ended_at = (uint64_t)exited.dwHighDateTime << 32 | exited.dwLowDateTime;
+    }
+    s_program_was_lone_cmd = _wcsicmp(leaf ? leaf + 1 : path, L"cmd.exe") == 0 && job &&
+        QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &usage, sizeof(usage), NULL) &&
+        usage.TotalProcesses == 1;
+}
+
+/*
+ * Ctrl-C を受けた外部プログラムを、終了コードによらず SIGINT で終わったものとするか（ロック保持前提）。
+ * 1 つは、既に終了処理に入っていて受け取れなかった場合である。もう 1 つは cmd.exe である。cmd.exe は Ctrl-C を
+ * 受けてもエラーにせずに終わることが多く、利用者が処理を書く手段も無い。これら以外が返した値は、そのまま伝える。
+ */
+static int program_ended_by_interrupt(uint64_t interrupted_at) {
+    if (!s_program_ended_at) return 0;
+    if (s_program_ended_at <= interrupted_at) return 1;
+    uint64_t lasted = s_program_ended_at - interrupted_at;
+    if (s_program_was_lone_cmd && lasted < CMD_EXIT_LIMIT_MS * FILETIME_PER_MS) return 1;
+    return interrupted_at - s_program_started_at < EXITING_MAX_AGE_MS * FILETIME_PER_MS && lasted < EXITING_LIMIT_MS * FILETIME_PER_MS;
+}
+
+/* 終了するプロセスが、受け取った SIGINT で終わったと報告すべきか（ロック保持前提）。配送される前に終わった zsh も当たる */
+int wzsh_exits_by_interrupt(const wzsh_proc_slot_t *slot) {
+    if (slot->interrupted_at) return program_ended_by_interrupt(slot->interrupted_at);
+    return (slot->pending_sigs & SIGINT_BIT) && !((slot->ignored_sigs | slot->caught_sigs) & SIGINT_BIT);
+}
+
+/* fork を始めた時点の Ctrl-C の回数。子にも写し取られる */
+static LONG s_interrupts_at_fork;
+/* fork した時点の、親のグループ */
+static DWORD s_group_at_fork;
+/* 自分を終わらせる SIGINT が、親のグループにも届いたものであるか */
+static int s_parent_interrupted;
+
+/* fork の直前に呼ぶ。届いていてもまだ処理していない Ctrl-C は、fork の最中に届いたものとして扱う */
+void wzsh_interrupt_before_fork(void) {
+    if (!g_shm) return;
+    s_group_at_fork = g_my_pgid;
+    wzsh_shm_lock();
+    int unhandled = g_my_slot && (g_my_slot->pending_sigs & SIGINT_BIT) && g_shm->interrupted_pgid == g_my_slot->pgid;
+    s_interrupts_at_fork = g_shm->interrupts - unhandled;
+    wzsh_shm_unlock();
+}
+
+/*
+ * fork の最中に親のグループへ届いた Ctrl-C を、まだプロセス表に無かった子にも伝える（ロック保持前提）。
+ * 子が生まれた後に届いたのと同じ結果になる。
+ */
+void wzsh_interrupt_share_with_child(wzsh_proc_slot_t *child) {
+    if (g_shm->interrupts == s_interrupts_at_fork || g_shm->interrupted_pgid != child->pgid) return;
+    if (!(child->ignored_sigs & SIGINT_BIT)) child->pending_sigs |= SIGINT_BIT;
+}
+
+/* fork を始めてから今までに Ctrl-C が押されたか。1 度だけ真を返す */
+static int interrupted_since_fork(void) {
+    if (!g_is_forked_child || !g_my_slot || g_shm->interrupts == s_interrupts_at_fork) return 0;
+    s_interrupts_at_fork = g_shm->interrupts;
+    return !(g_my_slot->ignored_sigs & SIGINT_BIT);
+}
+
+/* 組み立ての途中のパイプラインが Ctrl-C を受けてから、残りの段が加わり終えるまでの目安 */
+#define JOIN_AFTER_INTERRUPT_MS 50
+
+/*
+ * 自分と同じパイプラインの前の段が、fork される前に Ctrl-C を受けていたか。
+ * 親は、前の段が Ctrl-C で終わったことをまだ知らずに次の段を fork する。そのまま進むと、残りの段だけが動き続ける。
+ */
+static int earlier_stage_interrupted(void) {
+    if (!g_is_forked_child || !g_my_slot || g_shm->interrupted_pgid == g_my_pid) return 0;
+    wzsh_shm_lock();
+    const wzsh_proc_slot_t *s = wzsh_shm_find_proc(g_shm->interrupted_pgid);
+    /* 親が回収するまでスロットが残る。回収した後の fork は、親が Ctrl-C を知ったうえで続けたものである */
+    int unreported = s && s->ppid == g_my_ppid && s->term_sig == SIGINT;
+    int ignored = (g_my_slot->ignored_sigs & SIGINT_BIT) != 0;
+    wzsh_shm_unlock();
+    int recent = GetTickCount64() - (ULONGLONG)g_shm->last_interrupt < JOIN_AFTER_INTERRUPT_MS;
+    return !ignored && (unreported || (recent && g_shm->interrupted_pgid == g_my_pgid));
+}
+
+/* fork した子が別のグループへ加わった直後に呼ぶ。加わる前にそのグループが受けた Ctrl-C を引き継ぐ */
+void wzsh_interrupt_after_join(void) {
+    int in_fork = g_shm->interrupted_pgid == g_my_pgid && interrupted_since_fork();
+    if (in_fork || earlier_stage_interrupted()) wzsh_post_signal_to_self(SIGINT);
+}
+
+/* fork してから、自分のグループを前面にしたことがあるか */
+static int s_took_foreground;
+
+/*
+ * 自分のグループを端末の前面にした直後に呼ぶ。
+ * fork した子が最初に行うのは、ジョブとして前面を取るときである。親のグループから離れてここへ来るまでの
+ * Ctrl-C は、親にだけ届いている。そのまま進むと、止めたはずのプログラムが走り出す。
+ */
+void wzsh_interrupt_after_foreground(void) {
+    if (g_is_forked_child && !s_took_foreground) {
+        s_took_foreground = 1;
+        if (interrupted_since_fork()) {
+            s_parent_interrupted = g_shm->interrupted_pgid == s_group_at_fork;
+            wzsh_post_signal_to_self(SIGINT);
+        }
+        return;
+    }
+    InterlockedExchange((volatile LONG *)&g_shm->shell_pgid, (LONG)g_my_pgid);
+}
+
+/* fork した子が、まだ親から引き継いだハンドラのままであるか */
+static int s_handler_inherited;
+/* 引き継いだハンドラが SIGINT を受けたか */
+static int s_taken_by_inherited;
+
+void wzsh_interrupt_init_forked_child(void) {
+    s_took_foreground = 0;
+    s_parent_interrupted = 0;
+    s_handler_inherited = 1;
+    s_taken_by_inherited = 0;
+}
+
+/* zsh が処理を後回しにしている間の fork では、写し取られた待ち行列に SIGINT があるときにも呼ばれる (exec.c の zfork) */
+void wzsh_interrupt_note_handler_run(void) {
+    if (!s_handler_inherited) return;
+    s_taken_by_inherited = 1;
+    if (g_my_pgid == s_group_at_fork) s_parent_interrupted = 1;
+}
+
+/*
+ * SIGINT の動作が変わるたびに呼ぶ。zsh は fork した子の SIGINT を既定の動作へ戻すが、それより前に届いた分は
+ * 親と同じハンドラが受け、印を付けるだけでコマンドの実行へ進む。既定の動作になった時点で改めて届ける。
+ * 既定へ戻す前に、同じハンドラを登録し直すことがある (exec.c の entersubsh)。それは引き継いだままとみなす。
+ */
+void wzsh_interrupt_note_action(wzsh_sighandler_t handler) {
+    int is_default = handler == SIG_DFL;
+    if (s_handler_inherited && !is_default && handler != SIG_IGN) return;
+    int resend = s_handler_inherited && s_taken_by_inherited && is_default;
+    s_handler_inherited = 0;
+    if (!is_default) s_parent_interrupted = 0;
+    if (resend) wzsh_post_signal_to_self(SIGINT);
+}
+
+/*
+ * SIGINT の既定の動作で終わるとき、シグナルによる終了と報告するか。
+ * zsh は、ジョブが SIGINT で終わると自分も受けたものとして trap を実行する。fork の最中の Ctrl-C は
+ * 親にも届いているため、そのまま報告すると、1 回の Ctrl-C で trap が 2 回動く。
+ */
+int wzsh_interrupt_reports_signal(void) {
+    return !s_parent_interrupted;
+}
