@@ -71,6 +71,8 @@ static void register_inherited_fd(int fd) {
         DWORD type = GetFileType(h);
         wzsh_fd_register(fd, type == FILE_TYPE_PIPE ? WZSH_FD_PIPE : type == FILE_TYPE_CHAR ? WZSH_FD_DEVNULL : WZSH_FD_FILE,
                          0, access);
+        /* ソケットもパイプと同じ種別で報告される */
+        if (type == FILE_TYPE_PIPE) wzsh_socket_adopt(fd);
     }
     _setmode(fd, _O_BINARY);
 }
@@ -150,6 +152,13 @@ void wzsh_fd_release_console(void) {
         if (is_console_fd(fd)) _close(fd);
     }
     for (int fd = 0; fd <= 2; fd++) SetStdHandle(s_std_ids[fd], NULL);
+}
+
+/* 閉じてあるコンソール系 FD を、開き直さずに登録から外す */
+void wzsh_fd_drop_console(void) {
+    for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
+        if (is_console_fd(fd)) ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
+    }
 }
 
 /* 閉じてあるコンソール系 FD を、付け替え先のコンソールで開き直す */
@@ -270,6 +279,8 @@ int wzsh_dup2(int oldfd, int newfd) {
     }
     wzsh_pty_on_close(newfd);
     wzsh_lock_on_close(newfd);
+    HANDLE clip = wzsh_clipboard_before_close(newfd);
+    wzsh_socket_on_close(newfd);
     if (_dup2(oldfd, newfd) < 0) {
         return -1;
     }
@@ -278,6 +289,7 @@ int wzsh_dup2(int oldfd, int newfd) {
     if (newfd == 0) SetStdHandle(STD_INPUT_HANDLE, wzsh_fd_get_handle(0));
     if (newfd == 1) SetStdHandle(STD_OUTPUT_HANDLE, wzsh_fd_get_handle(1));
     if (newfd == 2) SetStdHandle(STD_ERROR_HANDLE, wzsh_fd_get_handle(2));
+    wzsh_clipboard_after_close(clip);
     return newfd;
 }
 
@@ -292,8 +304,12 @@ int wzsh_close(int fd) {
     }
     wzsh_pty_on_close(fd);
     wzsh_lock_on_close(fd);
+    HANDLE clip = wzsh_clipboard_before_close(fd);
+    wzsh_socket_on_close(fd);
     ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
-    return _close(fd);
+    int rc = _close(fd);
+    wzsh_clipboard_after_close(clip);
+    return rc;
 }
 
 /* 指定名の名前付きパイプを作り、継承可能な読み取り側・書き込み側ハンドルの組を返す */
@@ -302,7 +318,7 @@ int wzsh_create_pipe_pair(const wchar_t *name, HANDLE *out_read, HANDLE *out_wri
     *out_read = *out_write = NULL;
     HANDLE hRead = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND,
                                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                    1, 65536, 65536, 0, &sa);
+                                    1, WZSH_PIPE_UNIT, WZSH_PIPE_UNIT, 0, &sa);
     if (hRead == INVALID_HANDLE_VALUE) {
         wzsh_win32_err_to_errno(GetLastError());
         return -1;
@@ -353,6 +369,7 @@ int wzsh_pipe(int pipefd[2]) {
     }
     wzsh_fd_register(rfd, WZSH_FD_PIPE, 0, O_RDONLY);
     wzsh_fd_register(wfd, WZSH_FD_PIPE, 0, O_WRONLY);
+    g_fd_meta[wfd].pipe_unit = WZSH_PIPE_UNIT;
     pipefd[0] = rfd;
     pipefd[1] = wfd;
     return 0;
@@ -382,6 +399,8 @@ int wzsh_open(const char *pathname, int flags, ...) {
 
     int device_fd = wzsh_device_open(pathname, flags, cloexec);
     if (device_fd != WZSH_DEVICE_NOT_MINE) return device_fd;
+    int clip_fd = wzsh_clipboard_open(pathname, flags, cloexec);
+    if (clip_fd != WZSH_DEVICE_NOT_MINE) return clip_fd;
 
     wchar_t wpath[MAX_PATH * 2];
     int dev_fd = -1;
@@ -559,6 +578,7 @@ ssize_t wzsh_read(int fd, void *buf, size_t count) {
         return 0;
     }
     if (wzsh_is_device_type(t)) return wzsh_device_read(t, buf, count);
+    if (t == WZSH_FD_SOCKET) return wzsh_socket_read(fd, buf, count);
 
     HANDLE h = wzsh_fd_get_handle(fd);
     if (h == INVALID_HANDLE_VALUE) {
@@ -568,7 +588,9 @@ ssize_t wzsh_read(int fd, void *buf, size_t count) {
 
     /* パイプの O_NONBLOCK またはシグナル割り込み可能読み取り */
     if (t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER) {
+        ULONGLONG wait_start = GetTickCount64();
         for (unsigned idle = 0;;) {
+            wzsh_console_note_wait(wait_start);
             if (wzsh_check_signals() > 0) {
                 errno = EINTR;
                 return -1;
@@ -580,6 +602,7 @@ ssize_t wzsh_read(int fd, void *buf, size_t count) {
                 if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_NO_DATA) {
                     return 0;
                 }
+                if (wzsh_socket_adopt(fd)) return wzsh_socket_read(fd, buf, count);
                 /* PeekNamedPipe 非対応のハンドルでは直接 ReadFile へフォールバックする */
                 break;
             }
@@ -633,11 +656,21 @@ ssize_t wzsh_write(int fd, const void *buf, size_t count) {
         return (ssize_t)count;
     }
     if (wzsh_is_device_type(t)) return wzsh_device_write(t, count);
+    if (t == WZSH_FD_SOCKET) return wzsh_socket_write(fd, buf, count);
 
     HANDLE h = wzsh_fd_get_handle(fd);
     if (h == INVALID_HANDLE_VALUE) {
         errno = EBADF;
         return -1;
+    }
+
+    if (t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER) {
+        ssize_t done = wzsh_pipe_write(fd, h, buf, count);
+        if (done < 0 && errno == EPIPE) {
+            wzsh_raise(SIGPIPE);
+            errno = EPIPE;
+        }
+        return done;
     }
 
     if (t == WZSH_FD_FILE && (g_fd_meta[fd].fl_flags & O_APPEND)) {
@@ -663,7 +696,8 @@ ssize_t wzsh_write(int fd, const void *buf, size_t count) {
 off_t wzsh_lseek(int fd, off_t offset, int whence) {
     HANDLE h = wzsh_fd_get_handle(fd);
     if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
-    if (g_fd_meta[fd].type == WZSH_FD_PIPE || g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN ||
+    if (g_fd_meta[fd].type == WZSH_FD_PIPE || g_fd_meta[fd].type == WZSH_FD_SOCKET ||
+        g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN ||
         g_fd_meta[fd].type == WZSH_FD_CONSOLE_OUT) {
         errno = ESPIPE;
         return -1;
@@ -763,6 +797,7 @@ static short probe_fd_events(int fd, short events) {
 
     short rev = 0;
     wzsh_fd_type_t t = g_fd_meta[fd].type;
+    if (t == WZSH_FD_SOCKET) return wzsh_socket_probe(h, events);
 
     if (events & POLLIN) {
         if (t == WZSH_FD_CONSOLE_IN) {
@@ -773,6 +808,7 @@ static short probe_fd_events(int fd, short events) {
         } else if (t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER) {
             DWORD avail = 0;
             if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+                if (wzsh_socket_adopt(fd)) return wzsh_socket_probe(h, events);
                 rev |= POLLHUP | POLLIN;
             } else if (avail > 0) {
                 rev |= POLLIN;
@@ -787,7 +823,16 @@ static short probe_fd_events(int fd, short events) {
     return rev;
 }
 
-int wzsh_poll(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
+/* 端末の入力を待つか */
+static int polls_terminal(const struct wzsh_pollfd *fds, nfds_t nfds) {
+    for (nfds_t i = 0; i < nfds; i++) {
+        int fd = fds[i].fd;
+        if (fd >= 0 && fd < WZSH_MAX_FDS && (fds[i].events & POLLIN) && g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN) return 1;
+    }
+    return 0;
+}
+
+static int poll_until_ready(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
     DWORD start_tick = GetTickCount();
     for (;;) {
         if (wzsh_check_signals() > 0) {
@@ -825,6 +870,14 @@ int wzsh_poll(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
             Sleep(wait_ms);
         }
     }
+}
+
+int wzsh_poll(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
+    if (!polls_terminal(fds, nfds)) return poll_until_ready(fds, nfds, timeout);
+    wzsh_console_begin_read();
+    int n = poll_until_ready(fds, nfds, timeout);
+    wzsh_console_end_read();
+    return n;
 }
 
 int wzsh_select(int nfds, wzsh_fd_set *readfds, wzsh_fd_set *writefds,
@@ -881,6 +934,77 @@ int wzsh_select(int nfds, wzsh_fd_set *readfds, wzsh_fd_set *writefds,
     return total;
 }
 
+/*
+ * 共有の書き込みマップ。Win32 のファイルマップは空のファイルに作れず、作っている間はファイルを縮められない。
+ * zsh/mapfile はマップを保持したまま ftruncate() で長さを決めるため、メモリ上の写しで代用し、
+ * msync() と munmap() でファイルへ書き戻す。
+ */
+#define SHARED_MAPS_MAX 8
+static struct { void *addr; HANDLE file; int64_t offset; } s_shared_maps[SHARED_MAPS_MAX];
+
+/* 写しとファイルの間で length バイトを転送する。FD の現在位置は変えない */
+static int transfer_shared_map(HANDLE file, int64_t offset, void *buf, size_t length, int to_file) {
+    LARGE_INTEGER zero = {0}, saved, pos;
+    if (!SetFilePointerEx(file, zero, &saved, FILE_CURRENT)) return -1;
+    int rc = 0;
+    size_t done = 0;
+    while (done < length) {
+        DWORD chunk = (DWORD)(length - done > 0x40000000 ? 0x40000000 : length - done), n = 0;
+        pos.QuadPart = offset + (int64_t)done;
+        BOOL ok = SetFilePointerEx(file, pos, NULL, FILE_BEGIN) &&
+                  (to_file ? WriteFile(file, (char *)buf + done, chunk, &n, NULL)
+                           : ReadFile(file, (char *)buf + done, chunk, &n, NULL));
+        if (!ok) rc = -1;
+        if (!ok || n == 0) break;
+        done += n;
+    }
+    SetFilePointerEx(file, saved, NULL, FILE_BEGIN);
+    return rc;
+}
+
+static void *map_shared_writable(HANDLE file, size_t length, int64_t offset) {
+    int i = 0;
+    while (i < SHARED_MAPS_MAX && s_shared_maps[i].addr) i++;
+    if (i == SHARED_MAPS_MAX) { errno = ENOMEM; return MAP_FAILED; }
+    HANDLE dup = NULL;
+    void *p = VirtualAlloc(NULL, length, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) { errno = ENOMEM; return MAP_FAILED; }
+    if (!DuplicateHandle(GetCurrentProcess(), file, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+        transfer_shared_map(dup, offset, p, length, 0) != 0) {
+        wzsh_win32_err_to_errno(GetLastError());
+        if (dup) CloseHandle(dup);
+        VirtualFree(p, 0, MEM_RELEASE);
+        return MAP_FAILED;
+    }
+    s_shared_maps[i].addr = p;
+    s_shared_maps[i].file = dup;
+    s_shared_maps[i].offset = offset;
+    return p;
+}
+
+/* 共有マップの添字を返す。該当しなければ -1 */
+static int find_shared_map(const void *addr) {
+    for (int i = 0; i < SHARED_MAPS_MAX; i++) {
+        if (addr && s_shared_maps[i].addr == addr) return i;
+    }
+    return -1;
+}
+
+/* 写しをファイルへ書き戻す。POSIX と同じく、ファイルの終わりより先は書かない */
+static int sync_shared_map(int i, size_t length) {
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(s_shared_maps[i].file, &size)) {
+        wzsh_win32_err_to_errno(GetLastError());
+        return -1;
+    }
+    int64_t room = size.QuadPart - s_shared_maps[i].offset;
+    if (room <= 0) return 0;
+    if ((uint64_t)room < length) length = (size_t)room;
+    if (transfer_shared_map(s_shared_maps[i].file, s_shared_maps[i].offset, s_shared_maps[i].addr, length, 1) == 0) return 0;
+    wzsh_win32_err_to_errno(GetLastError());
+    return -1;
+}
+
 /* mmap / munmap / msync 実装 (VirtualAlloc + ファイルマップ対応) */
 void *wzsh_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
     (void)addr;
@@ -895,19 +1019,16 @@ void *wzsh_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t of
 
     HANDLE hFile = wzsh_fd_get_handle(fd);
     if (hFile == INVALID_HANDLE_VALUE) { errno = EBADF; return MAP_FAILED; }
+    if ((prot & PROT_WRITE) && (flags & MAP_SHARED)) return map_shared_writable(hFile, length, offset);
 
-    DWORD flProtect = (prot & PROT_WRITE)
-        ? ((flags & MAP_SHARED) ? PAGE_READWRITE : PAGE_WRITECOPY)
-        : PAGE_READONLY;
+    DWORD flProtect = (prot & PROT_WRITE) ? PAGE_WRITECOPY : PAGE_READONLY;
     HANDLE hMap = CreateFileMappingW(hFile, NULL, flProtect, 0, 0, NULL);
     if (!hMap) {
         wzsh_win32_err_to_errno(GetLastError());
         return MAP_FAILED;
     }
 
-    DWORD access = (prot & PROT_WRITE)
-        ? ((flags & MAP_SHARED) ? FILE_MAP_WRITE : FILE_MAP_COPY)
-        : FILE_MAP_READ;
+    DWORD access = (prot & PROT_WRITE) ? FILE_MAP_COPY : FILE_MAP_READ;
     DWORD off_hi = (DWORD)((uint64_t)offset >> 32);
     DWORD off_lo = (DWORD)((uint64_t)offset & 0xffffffff);
     void *view = MapViewOfFile(hMap, access, off_hi, off_lo, length);
@@ -920,8 +1041,15 @@ void *wzsh_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t of
 }
 
 int wzsh_munmap(void *addr, size_t length) {
-    (void)length;
     if (!addr || addr == MAP_FAILED) { errno = EINVAL; return -1; }
+    int shared = find_shared_map(addr);
+    if (shared >= 0) {
+        int rc = sync_shared_map(shared, length);
+        CloseHandle(s_shared_maps[shared].file);
+        ZeroMemory(&s_shared_maps[shared], sizeof(s_shared_maps[shared]));
+        VirtualFree(addr, 0, MEM_RELEASE);
+        return rc;
+    }
     if (!UnmapViewOfFile(addr)) {
         if (!VirtualFree(addr, 0, MEM_RELEASE)) {
             errno = EINVAL;
@@ -933,6 +1061,8 @@ int wzsh_munmap(void *addr, size_t length) {
 
 int wzsh_msync(void *addr, size_t length, int flags) {
     (void)flags;
+    int shared = find_shared_map(addr);
+    if (shared >= 0) return sync_shared_map(shared, length);
     FlushViewOfFile(addr, length);
     return 0;
 }
@@ -985,9 +1115,12 @@ int wzsh_fclose(FILE *fp) {
     }
     int fd = _fileno(fp);
     int flush_rc = wzsh_fflush(fp); /* 切断されたパイプなら、ここで SIGPIPE になる */
+    int known = fd >= 0 && fd < WZSH_MAX_FDS;
+    HANDLE clip = known ? wzsh_clipboard_before_close(fd) : NULL;
     int rc = (fclose)(fp);
-    if (fd >= 0 && fd < WZSH_MAX_FDS) {
+    if (known) {
         ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
     }
+    wzsh_clipboard_after_close(clip);
     return flush_rc ? flush_rc : rc;
 }

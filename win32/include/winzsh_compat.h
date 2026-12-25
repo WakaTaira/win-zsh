@@ -46,6 +46,10 @@ char *wzsh_default_path(void);
 #include <process.h>
 #include <direct.h>
 
+/* 主要な Unix と同じ大きさにする。MSVCRT の 512 では、1 行の出力がパイプ上で細切れになる */
+#undef BUFSIZ
+#define BUFSIZ 8192
+
 #undef PATH_MAX
 #define PATH_MAX 4096
 #undef alloca
@@ -166,6 +170,12 @@ void wzsh_qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, cons
 int wzsh_runtime_init(int *argc, char ***argv);
 /* 組み込みコマンドだけのループ中でもシグナルを受け取るための安全点。execlist() から呼ばれる */
 void wzsh_poll_signals_hook(void);
+/* 直前に閉じた /dev/clipboard の反映が失敗していれば 1 を返し、記録を消す */
+int wzsh_clipboard_take_failure(void);
+
+/* 外部コマンドの代わりをする組み込みコマンドか、自分のプロセスを必要とするか (zsh/win/tools。引数は Builtin と LinkList) */
+int wzsh_tool_is_builtin(void *builtin);
+int wzsh_tool_needs_process(void *builtin, void *args);
 char *wzsh_normalize_cd_path(const char *path);
 int wzsh_is_drive_colon(const char *start, const char *colon_pos);
 int wzsh_has_win32_executable(const char *posix_path);
@@ -176,6 +186,9 @@ int wzsh_posix_openpt(int flags);
 int wzsh_grantpt(int fd);
 int wzsh_unlockpt(int fd);
 char *wzsh_ptsname(int fd);
+
+/* ソケット関係を含むエラー文言 (shim_strerror.c) */
+char *wzsh_strerror(int num);
 
 /* ネットワーク補助 */
 uint16_t wzsh_htons(uint16_t hostshort);
@@ -244,6 +257,7 @@ int wzsh_inet_aton(const char *cp, void *inp);
 #define erand48    wzsh_erand48
 #define seed48     wzsh_seed48
 #define getrandom  wzsh_getrandom
+#define strerror   wzsh_strerror
 #define htons      wzsh_htons
 #define ntohs      wzsh_ntohs
 #define inet_ntop  wzsh_inet_ntop

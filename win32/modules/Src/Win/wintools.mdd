@@ -1,0 +1,11 @@
+name=zsh/win/tools
+link=static
+load=yes
+
+objects="wintools.o wintee.o winstty.o winflock.o wintimeout.o winprocs.o"
+headers="winzsh_tools.h wintools.h"
+
+# sh として起動されたときも使えるようにする。Linux の sh の台本は、同名の外部コマンドが
+# あるものとして書かれているためである。
+autofeatures="b:flock b:pgrep b:pidof b:pkill b:stty b:tee b:timeout"
+autofeatures_emu="b:flock b:pgrep b:pidof b:pkill b:stty b:tee b:timeout"

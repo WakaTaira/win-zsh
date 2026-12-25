@@ -91,6 +91,8 @@ typedef unsigned int tcflag_t;
 #define FLUSHO  0x01000
 #define PENDIN  0x04000
 #define IEXTEN  0x08000
+/* 利用者が stty で ICANON を外したことの印 (独自)。read -k が一時的に外した場合と区別する */
+#define WZSH_EXPLICIT_RAW 0x10000
 
 /* ボーレート定数 */
 #define B0       0

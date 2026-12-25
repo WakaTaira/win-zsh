@@ -27,6 +27,8 @@ WZSH_DIR *wzsh_opendir(const char *name);
 struct wzsh_dirent *wzsh_readdir(WZSH_DIR *dirp);
 int wzsh_closedir(WZSH_DIR *dirp);
 void wzsh_rewinddir(WZSH_DIR *dirp);
+/* 直前に readdir が返した項目の種別 (DT_*)。リンクなどの再解析ポイントは DT_LNK */
+int wzsh_dirent_type(const WZSH_DIR *dirp);
 
 #ifndef WINZSH_SHIM_IMPL
 #define dirent    wzsh_dirent

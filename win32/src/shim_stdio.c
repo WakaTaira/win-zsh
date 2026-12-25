@@ -5,6 +5,7 @@
  * zsh の組み込み (print / echo 等) は stdio で出力するため、このままでは
  * `while :; do print x; done | head -1` のような書き手が終了しない。
  * 失敗時だけ OS エラーを調べ、パイプ切断であれば SIGPIPE と EPIPE に、/dev/full への書き込みであれば ENOSPC に変換する。
+ * パイプへの書き出しは、待っている間もシグナルを受け取れるよう、CRT に任せず自前で行う。
  */
 #define WINZSH_SHIM_IMPL 1
 #include "winzsh_internal.h"
@@ -14,6 +15,12 @@ static void report_failure(FILE *fp) {
     int fd = _fileno(fp);
     if (fd >= 0 && fd < WZSH_MAX_FDS && g_fd_meta[fd].type == WZSH_FD_DEV_FULL) {
         errno = ENOSPC;
+        return;
+    }
+    if (fd >= 0 && fd < WZSH_MAX_FDS && g_fd_meta[fd].type == WZSH_FD_SOCKET && _doserrno) {
+        DWORD err = _doserrno;
+        _doserrno = 0;
+        wzsh_socket_report_failure(err, 1);
         return;
     }
     switch (_doserrno) {
@@ -34,29 +41,230 @@ static int checked(int rc, FILE *fp) {
     return rc;
 }
 
-int wzsh_fflush(FILE *fp) { return checked(fflush(fp), fp ? fp : stdout); }
-int wzsh_fputs(const char *s, FILE *fp) { return checked(fputs(s, fp), fp); }
-int wzsh_fputc(int c, FILE *fp) { return checked(fputc(c, fp), fp); }
-int wzsh_puts(const char *s) { return checked(puts(s), stdout); }
+/* --- パイプへの出力 --- */
+
+/*
+ * CRT の stdio は、パイプが詰まると WriteFile から戻らず、シグナルで中断できない。
+ * 書き出しだけを shim_pipe.c で行い、バッファの管理は CRT の FILE のまま使う。
+ * _ptr - _base が未出力の長さ、_cnt がバッファの残りであり、_cnt を 0 にすれば CRT は次の出力で仕切り直す。
+ */
+
+static int is_pipe_stream(FILE *fp) {
+    int fd = _fileno(fp);
+    if (fd < 0 || fd >= WZSH_MAX_FDS || (fp->_flag & _IORW)) return 0;
+    wzsh_fd_type_t type = g_fd_meta[fd].type;
+    return type == WZSH_FD_PIPE || type == WZSH_FD_FIFO_SERVER || type == WZSH_FD_SOCKET;
+}
+
+/* 失敗したパイプへの未出力分を捨てる。残すと、終了時などに同じ失敗を繰り返す */
+static void discard_buffer(FILE *fp) {
+    if (fp->_base) fp->_ptr = fp->_base;
+    fp->_cnt = 0;
+}
+
+/* 詰まった書き込みから抜けてシグナルのハンドラを実行している深さ */
+static int s_interrupt_depth;
+
+static int run_pending_handlers(void) {
+    s_interrupt_depth++;
+    int count = wzsh_check_signals();
+    s_interrupt_depth--;
+    return count;
+}
+
+/* ソケットへの write_step()。待つ前に届いていたシグナルは先に処理し、待っている間に届いたものだけを中断とする */
+static ssize_t socket_write_step(FILE *fp, int fd, const void *buf, size_t n) {
+    run_pending_handlers();
+    s_interrupt_depth++;
+    ssize_t done = wzsh_socket_write(fd, buf, n);
+    s_interrupt_depth--;
+    if (done < 0 && errno != EINTR) {
+        int err = errno;
+        discard_buffer(fp);
+        errno = err;
+    }
+    return done;
+}
+
+/*
+ * 1 回分の書き込みを行い、書けた長さを返す。0 はシグナルの処理後に続けてよいこと、-1 は失敗を表す。
+ * 何も書けないままハンドラを実行した場合は、glibc の stdio と同じく EINTR で失敗させる。
+ */
+static ssize_t write_step(FILE *fp, const void *buf, size_t n) {
+    int fd = _fileno(fp);
+    if (g_fd_meta[fd].type == WZSH_FD_SOCKET) return socket_write_step(fp, fd, buf, n);
+    ssize_t done = wzsh_pipe_write_once(fd, wzsh_fd_get_handle(fd), buf, n);
+    if (done < 0) {
+        int err = errno;
+        discard_buffer(fp);
+        if (err == EPIPE) wzsh_raise(SIGPIPE);
+        errno = err;
+    } else if (done == 0 && run_pending_handlers() > 0) {
+        errno = EINTR;
+        return -1;
+    }
+    return done;
+}
+
+/*
+ * バッファの中身を書き出す。失敗した場合は、glibc の stdio と同じく残りを捨てる。
+ * ハンドラの中の出力が先に書き出すことがあるため、毎回長さを調べ直す。
+ */
+static int drain_pipe(FILE *fp) {
+    size_t left;
+    while (fp->_base && (fp->_flag & _IOWRT) && (left = (size_t)(fp->_ptr - fp->_base)) > 0) {
+        ssize_t done = write_step(fp, fp->_base, left);
+        if (done < 0) {
+            fp->_flag |= _IOERR;
+            discard_buffer(fp);
+            return EOF;
+        }
+        if (done == 0) continue;
+        memmove(fp->_base, fp->_base + done, left - (size_t)done);
+        fp->_ptr -= done;
+        fp->_cnt = 0;
+    }
+    return 0;
+}
+
+/*
+ * バッファを通さずに書き出し、書けた長さを返す。
+ * 一部を書いてから中断された write() は書けた分を返すため、glibc の stdio は続きを書く。
+ * 続きの write() が何も書けずに中断されれば、そこで失敗とする。
+ */
+static size_t write_direct(FILE *fp, const char *buf, size_t total) {
+    size_t done = 0, resumed_at = 0;
+    while (done < total) {
+        ssize_t n = write_step(fp, buf + done, total - done);
+        if (n < 0 && errno == EINTR && done > resumed_at) {
+            resumed_at = done;
+            continue;
+        }
+        if (n < 0) {
+            fp->_flag |= _IOERR;
+            break;
+        }
+        done += (size_t)n;
+    }
+    return done;
+}
+
+/* バッファに収まる長さか。収まらないものを CRT へ渡すと、CRT がパイプへ直接書いてしまう */
+static int fits_in_buffer(const FILE *fp, size_t total) {
+    size_t capacity = fp->_bufsiz > 0 ? (size_t)fp->_bufsiz : 512;
+    return !(fp->_flag & _IONBF) && total < capacity;
+}
+
+static size_t pipe_fwrite(const void *buf, size_t total, FILE *fp) {
+    if (fp->_cnt > 0 && total <= (size_t)fp->_cnt) return fwrite(buf, 1, total, fp);
+    wzsh_poll_signals_hook();
+    if (drain_pipe(fp) != 0) return 0;
+    if (fits_in_buffer(fp, total)) return fwrite(buf, 1, total, fp);
+    return write_direct(fp, (const char *)buf, total);
+}
+
+static int pipe_vfprintf(FILE *fp, const char *fmt, va_list ap) {
+    char small[1024];
+    char *text = small;
+    va_list again;
+    va_copy(again, ap);
+    int len = vsnprintf(small, sizeof(small), fmt, ap);
+    if (len >= (int)sizeof(small)) {
+        text = (char *)malloc((size_t)len + 1);
+        if (text) vsnprintf(text, (size_t)len + 1, fmt, again);
+    }
+    va_end(again);
+    if (len < 0 || !text) return -1;
+    size_t done = pipe_fwrite(text, (size_t)len, fp);
+    if (text != small) free(text);
+    return done == (size_t)len ? len : -1;
+}
+
+/* 標準出力と標準エラー出力のうち、パイプであるものに残った出力を捨てる */
+static void discard_pipe_streams(void) {
+    if (is_pipe_stream(stdout)) discard_buffer(stdout);
+    if (is_pipe_stream(stderr)) discard_buffer(stderr);
+}
+
+/* fork と exec の前に、溜まっている出力を書き出す。詰まったパイプの分は、書き出すと戻れないため手元に残す */
+void wzsh_stdio_flush_before_fork(void) {
+    if (s_interrupt_depth == 0) fflush(NULL);
+}
+
+/* fork した子の初期化。親の手元に残した出力を子が重ねて書かないようにする */
+void wzsh_stdio_init_forked_child(void) {
+    if (s_interrupt_depth) discard_pipe_streams();
+    s_interrupt_depth = 0;
+}
+
+/*
+ * 終了時に残りの出力を書き出す。パイプの分は、詰まってもシグナルで中断できるよう自前で書く。
+ * 書き込みを中断して実行した trap の中でサブシェルが終わる場合は、本家が _exit() を使うのに合わせて捨てる。
+ */
+void wzsh_stdio_flush_at_exit(void) {
+    if (s_interrupt_depth && g_is_forked_child) discard_pipe_streams();
+    FILE *streams[2] = { stdout, stderr };
+    for (int i = 0; i < 2; i++) {
+        if (is_pipe_stream(streams[i]) && drain_pipe(streams[i]) != 0) discard_buffer(streams[i]);
+    }
+    fflush(NULL);
+}
+
+/* --- zsh 本体から呼ばれる stdio 関数 --- */
+
+int wzsh_fflush(FILE *fp) {
+    if (fp && is_pipe_stream(fp)) {
+        wzsh_poll_signals_hook();
+        return drain_pipe(fp);
+    }
+    return checked(fflush(fp), fp ? fp : stdout);
+}
 
 size_t wzsh_fwrite(const void *buf, size_t size, size_t n, FILE *fp) {
+    if (size && n && is_pipe_stream(fp)) return pipe_fwrite(buf, size * n, fp) / size;
     size_t done = fwrite(buf, size, n, fp);
     if (done < n) report_failure(fp);
     return done;
 }
 
+int wzsh_fputs(const char *s, FILE *fp) {
+    if (is_pipe_stream(fp)) {
+        size_t len = strlen(s);
+        return pipe_fwrite(s, len, fp) == len ? 0 : EOF;
+    }
+    return checked(fputs(s, fp), fp);
+}
+
+int wzsh_fputc(int c, FILE *fp) {
+    if (is_pipe_stream(fp)) {
+        unsigned char byte = (unsigned char)c;
+        return pipe_fwrite(&byte, 1, fp) == 1 ? byte : EOF;
+    }
+    return checked(fputc(c, fp), fp);
+}
+
+int wzsh_puts(const char *s) {
+    if (wzsh_fputs(s, stdout) == EOF) return EOF;
+    return wzsh_fputc('\n', stdout) == EOF ? EOF : 0;
+}
+
+static int stream_vfprintf(FILE *fp, const char *fmt, va_list ap) {
+    if (is_pipe_stream(fp)) return pipe_vfprintf(fp, fmt, ap);
+    return checked(vfprintf(fp, fmt, ap), fp);
+}
+
 int wzsh_fprintf(FILE *fp, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int rc = vfprintf(fp, fmt, ap);
+    int rc = stream_vfprintf(fp, fmt, ap);
     va_end(ap);
-    return checked(rc, fp);
+    return rc;
 }
 
 int wzsh_printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int rc = vfprintf(stdout, fmt, ap);
+    int rc = stream_vfprintf(stdout, fmt, ap);
     va_end(ap);
-    return checked(rc, stdout);
+    return rc;
 }

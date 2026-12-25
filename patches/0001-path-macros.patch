@@ -3,13 +3,13 @@
 絶対パスとドライブ名を判定するマクロ IS_ABSPATH / IS_WIN_DRIVE を加える。
 Windows 以外では従来の '/' 判定と同じ式に展開される。
 
-  Src/zsh_system.h  +10 -0
+  Src/zsh_system.h  +13 -0
 
 diff --git a/Src/zsh_system.h b/Src/zsh_system.h
-index 21446a9b1..ec9035c44 100644
+index 21446a9b1..576c41db3 100644
 --- a/Src/zsh_system.h
 +++ b/Src/zsh_system.h
-@@ -814,10 +814,20 @@ extern short ospeed;
+@@ -814,10 +814,23 @@ extern short ospeed;
  #ifdef __CYGWIN__
  # include <sys/cygwin.h>
  # define IS_DIRSEP(c) ((c) == '/' || (c) == '\\')
@@ -22,9 +22,12 @@ index 21446a9b1..ec9035c44 100644
 +#ifdef _WIN32
 +# define IS_WIN_DRIVE(s) (isalpha((unsigned char)(s)[0]) && (s)[1] == ':' && IS_DIRSEP((s)[2]))
 +# define IS_ABSPATH(s)   (IS_DIRSEP((s)[0]) || IS_WIN_DRIVE(s))
++/* A command word such as C:\dir\x.exe or \\server\x.exe: a path without any '/' */
++# define IS_WIN_CMDPATH(s) (IS_WIN_DRIVE(s) || ((s)[0] == '\\' && (s)[1] == '\\'))
 +#else
 +# define IS_WIN_DRIVE(s) (0)
 +# define IS_ABSPATH(s)   ((s)[0] == '/')
++# define IS_WIN_CMDPATH(s) (0)
 +#endif
 +
  #if defined(__GNUC__) && (!defined(__APPLE__) || defined(__clang__))

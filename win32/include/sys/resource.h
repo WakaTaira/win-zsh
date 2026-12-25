@@ -50,6 +50,8 @@ struct rusage {
 
 int wzsh_getrlimit(int resource, struct rlimit *rlim);
 int wzsh_setrlimit(int resource, const struct rlimit *rlim);
+/* setrlimit() が受け付ける要求か、設定せずに調べる。受け付けなければ errno を設定して -1 を返す */
+int wzsh_check_rlimit(int resource, const struct rlimit *rlim);
 int wzsh_getrusage(int who, struct rusage *usage);
 
 #ifndef WINZSH_SHIM_IMPL

@@ -1,0 +1,88 @@
+0013-cheap-stat
+
+結果に影響しないときは、実行ビットの判定 (ファイルを開いて先頭を読む) を省く。
+**/ の探索では、フォルダかどうかを readdir が返す種別で判断する。
+
+  Src/cond.c  +6 -0
+  Src/glob.c  +37 -0
+
+diff --git a/Src/cond.c b/Src/cond.c
+index df3c901ae..d33008267 100644
+--- a/Src/cond.c
++++ b/Src/cond.c
+@@ -463,7 +463,13 @@ getstat(char *s)
+ 
+     if (!(us = unmeta(s)))
+         return NULL;
++#ifdef _WIN32
++    /* Finding the execute bits means reading the file.  The only test that
++     * uses them here is for a privileged shell, which doesn't exist. */
++    if (wzsh_stat_noexec(us, &st))
++#else
+     if (stat(us, &st))
++#endif
+ 	return NULL;
+     return &st;
+ }
+diff --git a/Src/glob.c b/Src/glob.c
+index 89dc6859b..c13fefee4 100644
+--- a/Src/glob.c
++++ b/Src/glob.c
+@@ -273,6 +273,29 @@ addpath(char *s, int l)
+     pathbuf[pathpos] = '\0';
+ }
+ 
++#ifdef _WIN32
++/* Finding the execute bits means reading the file.  Return true if they  *
++ * can affect the result; qualifiers not listed here are assumed to care. */
++
++/**/
++static int
++need_exec_bits(void)
++{
++    struct qual *qo, *qn;
++
++    if (gf_listtypes)
++	return 1;
++    for (qo = quals; qo; qo = qo->or)
++	for (qn = qo; qn && qn->func; qn = qn->next)
++	    if (qn->func != qualisreg && qn->func != qualisdir &&
++		qn->func != qualislnk && qn->func != qualnonemptydir &&
++		qn->func != qualsize && qn->func != qualtime &&
++		qn->func != qualnlink && qn->func != qualsheval)
++		return 1;
++    return 0;
++}
++#endif
++
+ /* stat the filename s appended to pathbuf.  l should be true for lstat,    *
+  * false for stat.  If st is NULL, the file is only checked for existence.  *
+  * s == "" is treated as s == ".".  This is necessary since on most systems *
+@@ -305,6 +328,10 @@ statfullpath(const char *s, struct stat *st, int l)
+     }
+     unmetafy(buf, NULL);
+     if (st) {
++#ifdef _WIN32
++	if (!need_exec_bits())
++	    return l ? wzsh_lstat_noexec(buf, st) : wzsh_stat_noexec(buf, st);
++#endif
+ 	return l ? lstat(buf, st) : stat(buf, st);
+     }
+     else if (check_for_being_a_directory) {
+@@ -644,6 +671,16 @@ scanner(Complist q, int shortcircuit)
+ 			/* if matching multiple directories */
+ 			struct stat buf;
+ 
++#ifdef _WIN32
++			int type = wzsh_dirent_type(lock);
++
++			if (type == DT_REG)
++			    continue;
++			/* a link may need following: only stat() can tell */
++			if (type == DT_DIR)
++			    buf.st_mode = S_IFDIR;
++			else
++#endif
+ 			if (statfullpath(fn, &buf, !q->follow)) {
+ 			    if (errno != ENOENT && errno != EINTR &&
+ 				errno != ENOTDIR && !errflag) {

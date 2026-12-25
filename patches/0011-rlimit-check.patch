@@ -1,0 +1,26 @@
+0011-rlimit-check
+
+Windows で強制できない資源制限を、limit / ulimit の時点でエラーにする。
+そうしないと、fork した子での設定だけが黙って失敗する。
+
+  Src/Builtins/rlimits.c  +8 -0
+
+diff --git a/Src/Builtins/rlimits.c b/Src/Builtins/rlimits.c
+index e76c2118d..07cf183e2 100644
+--- a/Src/Builtins/rlimits.c
++++ b/Src/Builtins/rlimits.c
+@@ -507,6 +507,14 @@ do_limit(char *nam, int lim, rlim_t val, int hard, int soft, int set)
+ 	    if (set && zsetlimit(lim, nam))
+ 		return 1;
+ 	}
++#ifdef _WIN32
++	/* limits applied only after fork would fail without any message */
++	if (wzsh_check_rlimit(lim, limits + lim)) {
++	    zwarnnam(nam, "setrlimit failed: %e", errno);
++	    limits[lim] = current_limits[lim];
++	    return 1;
++	}
++#endif
+     }
+     return 0;
+ }

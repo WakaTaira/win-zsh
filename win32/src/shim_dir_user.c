@@ -15,6 +15,11 @@ struct wzsh_dir {
     struct wzsh_dirent ent;
 };
 
+/* 短い名前 (8.3 形式) を求めずに走査を始める */
+static HANDLE find_first(const wchar_t *pattern, WIN32_FIND_DATAW *out) {
+    return FindFirstFileExW(pattern, FindExInfoBasic, out, FindExSearchNameMatch, NULL, 0);
+}
+
 WZSH_DIR *wzsh_opendir(const char *name) {
     if (!name || !*name) {
         errno = ENOENT;
@@ -24,7 +29,7 @@ WZSH_DIR *wzsh_opendir(const char *name) {
     int dfd = -1;
     wzsh_path_to_win32(name, wdir, MAX_PATH * 2, &dfd);
 
-    DWORD attr = GetFileAttributesW(wdir);
+    DWORD attr = wzsh_get_attributes(wdir);
     if (attr == INVALID_FILE_ATTRIBUTES) {
         wzsh_win32_err_to_errno(GetLastError());
         return NULL;
@@ -44,7 +49,7 @@ WZSH_DIR *wzsh_opendir(const char *name) {
         _snwprintf(d->pattern, MAX_PATH * 2, L"%ls\\*", wdir);
     }
 
-    d->hFind = FindFirstFileW(d->pattern, &d->fdata);
+    d->hFind = find_first(d->pattern, &d->fdata);
     if (d->hFind == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) {
@@ -91,6 +96,10 @@ struct wzsh_dirent *wzsh_readdir(WZSH_DIR *dirp) {
     return &dirp->ent;
 }
 
+int wzsh_dirent_type(const WZSH_DIR *dirp) {
+    return dirp->ent.d_type;
+}
+
 int wzsh_closedir(WZSH_DIR *dirp) {
     if (!dirp) { errno = EBADF; return -1; }
     if (dirp->hFind && dirp->hFind != INVALID_HANDLE_VALUE) {
@@ -105,7 +114,7 @@ void wzsh_rewinddir(WZSH_DIR *dirp) {
     if (dirp->hFind && dirp->hFind != INVALID_HANDLE_VALUE) {
         FindClose(dirp->hFind);
     }
-    dirp->hFind = FindFirstFileW(dirp->pattern, &dirp->fdata);
+    dirp->hFind = find_first(dirp->pattern, &dirp->fdata);
     dirp->finished = (dirp->hFind == INVALID_HANDLE_VALUE);
     dirp->first_pending = !dirp->finished;
 }
@@ -260,26 +269,6 @@ int wzsh_uname(struct utsname *buf) {
     }
     strcpy(buf->version, "Win32-Native-NT");
     strcpy(buf->machine, "x86_64");
-    return 0;
-}
-
-int wzsh_getrlimit(int resource, struct rlimit *rlim) {
-    if (!rlim) { errno = EFAULT; return -1; }
-    if (resource == RLIMIT_NOFILE) {
-        rlim->rlim_cur = WZSH_MAX_FDS;
-        rlim->rlim_max = WZSH_MAX_FDS;
-    } else if (resource == RLIMIT_STACK) {
-        rlim->rlim_cur = 8 * 1024 * 1024ULL;
-        rlim->rlim_max = 64 * 1024 * 1024ULL;
-    } else {
-        rlim->rlim_cur = RLIM_INFINITY;
-        rlim->rlim_max = RLIM_INFINITY;
-    }
-    return 0;
-}
-
-int wzsh_setrlimit(int resource, const struct rlimit *rlim) {
-    (void)resource; (void)rlim;
     return 0;
 }
 
@@ -486,8 +475,6 @@ long wzsh_sysconf(int name) {
     if (name == _SC_NGROUPS_MAX) return 16;
     return -1;
 }
-
-int wzsh_nice(int inc) { (void)inc; return 0; }
 
 /* --- langinfo / dlfcn / network --- */
 char *wzsh_nl_langinfo(nl_item item) {

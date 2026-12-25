@@ -103,6 +103,9 @@ struct wzsh_stat {
 int wzsh_stat_fn(const char *path, struct wzsh_stat *buf);
 int wzsh_lstat_fn(const char *path, struct wzsh_stat *buf);
 int wzsh_fstat_fn(int fd, struct wzsh_stat *buf);
+/* 実行ビットを求めない stat / lstat。実行ビットの判定はファイルを開いて読むため、不要なら省くほうが速い */
+int wzsh_stat_noexec(const char *path, struct wzsh_stat *buf);
+int wzsh_lstat_noexec(const char *path, struct wzsh_stat *buf);
 int wzsh_chmod(const char *path, mode_t mode);
 int wzsh_fchmod(int fd, mode_t mode);
 int wzsh_mkdir(const char *path, mode_t mode);

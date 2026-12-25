@@ -7,7 +7,7 @@
 #include_next <signal.h>
 #include "winzsh_types.h"
 
-/* MSVCRT 既定値 (SIGINT=2, SIGILL=4, SIGFPE=8, SIGSEGV=11, SIGTERM=15, SIGABRT=22) と衝突しない番号割当 */
+/* MSVCRT 既定値 (SIGINT=2, SIGILL=4, SIGFPE=8, SIGSEGV=11, SIGTERM=15, SIGABRT=22) と衝突しない限り Linux に合わせた番号割当 (SIGTTIN と SIGTTOU だけ異なる) */
 #ifndef SIGHUP
 #define SIGHUP    1
 #endif
@@ -48,31 +48,31 @@
 #define SIGTSTP   20
 #endif
 #ifndef SIGTTIN
-#define SIGTTIN   23
+#define SIGTTIN   30
 #endif
 #ifndef SIGTTOU
-#define SIGTTOU   24
+#define SIGTTOU   31
 #endif
 #ifndef SIGURG
-#define SIGURG    25
+#define SIGURG    23
 #endif
 #ifndef SIGXCPU
-#define SIGXCPU   26
+#define SIGXCPU   24
 #endif
 #ifndef SIGXFSZ
-#define SIGXFSZ   27
+#define SIGXFSZ   25
 #endif
 #ifndef SIGVTALRM
-#define SIGVTALRM 28
+#define SIGVTALRM 26
 #endif
 #ifndef SIGPROF
-#define SIGPROF   29
+#define SIGPROF   27
 #endif
 #ifndef SIGWINCH
-#define SIGWINCH  30
+#define SIGWINCH  28
 #endif
 #ifndef SIGIO
-#define SIGIO     31
+#define SIGIO     29
 #endif
 #ifndef SIGPOLL
 #define SIGPOLL   SIGIO

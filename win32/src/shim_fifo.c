@@ -187,7 +187,7 @@ int wzsh_unlink_fifo(const char *path) {
  */
 static int only_waiters_remain(LONG seq) {
     int waiters = 0;
-    for (int i = 0; i < WZSH_MAX_PROCS; i++) {
+    for (int i = 0; i < g_shm->procs_used; i++) {
         const wzsh_proc_slot_t *p = &g_shm->procs[i];
         if (!p->in_use || p->ppid != g_my_pid || p->birth_seq - seq <= 0) continue;
         if (p->state != WZSH_PROC_RUNNING && p->state != WZSH_PROC_STOPPED) continue;
@@ -225,7 +225,7 @@ static int query_pipe(HANDLE h, pipe_local_info_t *info) {
 static int client_is_zsh(HANDLE h) {
     ULONG pid = 0;
     if (!g_shm || !GetNamedPipeClientProcessId(h, &pid)) return 0;
-    for (int i = 0; i < WZSH_MAX_PROCS; i++) {
+    for (int i = 0; i < g_shm->procs_used; i++) {
         const wzsh_proc_slot_t *p = &g_shm->procs[i];
         if (!p->in_use) continue;
         if (p->pid == pid || (p->win32_exec_pid == pid && p->exec_is_shell)) return 1;
@@ -240,6 +240,13 @@ static int client_is_zsh(HANDLE h) {
 static ULONG pending_read_size(const pipe_local_info_t *info) {
     if (info->state != PIPE_STATE_CONNECTED) return 0;
     return info->outbound_quota - info->write_quota_available;
+}
+
+/* 接続済みの相手が、いま待っている読み取りの要求量を返す。相手が居なくなっていれば -1 */
+long wzsh_fifo_wanted_bytes(HANDLE server) {
+    pipe_local_info_t info;
+    if (!query_pipe(server, &info) || info.state != PIPE_STATE_CONNECTED) return -1;
+    return (long)pending_read_size(&info);
 }
 
 /* 相手が本来の読み書きを始めたか */

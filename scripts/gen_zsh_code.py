@@ -27,9 +27,6 @@ EXCLUDED_MODULES = {
     "zsh/curses",  # 外部 libncursesw GUI ウィジェット
     "zsh/db/gdbm",  # 外部 libgdbm
     "zsh/pcre",  # 外部 libpcre2 (POSIX ERE は zsh/regex で内蔵サポート)
-    "zsh/net/socket",  # Unix domain AF_UNIX 専用モジュール
-    "zsh/net/tcp",  # 必要に応じて将来拡張可
-    "zsh/zftp",  # zsh/net/tcp 依存
     "zsh/watch",  # utmpx ログイン監視
     "zsh/example",  # サンプルモジュール
 }
@@ -373,15 +370,15 @@ def generate_signames(out_src_dir: Path) -> None:
         20: ("TSTP", None),
         21: ("BREAK", "SIGBREAK"),
         22: ("ABRT", "abort"),
-        23: ("TTIN", None),
-        24: ("TTOU", None),
-        25: ("URG", "urgent condition"),
-        26: ("XCPU", "cpu limit exceeded"),
-        27: ("XFSZ", "file size limit exceeded"),
-        28: ("VTALRM", "virtual time alarm"),
-        29: ("PROF", "profile signal"),
-        30: ("WINCH", "window size changed"),
-        31: ("IO", "i/o ready"),
+        23: ("URG", "urgent condition"),
+        24: ("XCPU", "cpu limit exceeded"),
+        25: ("XFSZ", "file size limit exceeded"),
+        26: ("VTALRM", "virtual time alarm"),
+        27: ("PROF", "profile signal"),
+        28: ("WINCH", "window size changed"),
+        29: ("IO", "i/o ready"),
+        30: ("TTIN", None),
+        31: ("TTOU", None),
     }
     max_sig = 31
     lines = [
@@ -609,6 +606,14 @@ def generate_bltinmods_and_xmods(mods: list[dict], gen_src: Path) -> None:
         for dep in m["moddeps"]:
             blt.append(f'  add_dep("{m["name"]}", "{dep}");')
 
+    # 依存関係は load=no のモジュールにも登録する。本家は動的モジュールについて登録しており、
+    # 欠けると zsh/zftp だけを読んだときに zsh/net/tcp が起動されず、異常終了する
+    for m in mods:
+        if m["load_yes"]:
+            continue
+        for dep in m["moddeps"]:
+            blt.append(f'  add_dep("{m["name"]}", "{dep}");')
+
     blt.append("")
     for m in mods:
         qn = m["q_name"]
@@ -685,6 +690,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--zsh-root", required=True, type=Path)
     ap.add_argument("--win32-inc", required=True, type=Path)
+    ap.add_argument(
+        "--extra-root",
+        type=Path,
+        help="win-zsh 専用モジュールの場所。中の構成は本家と同じ Src/<分類>/*.mdd",
+    )
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--share-dir", required=True, type=Path)
     ap.add_argument("--cc", default="gcc")
@@ -697,6 +707,7 @@ def main() -> int:
     gen_mod = out_dir / "Src" / "Modules"
     gen_zle = out_dir / "Src" / "Zle"
     gen_blt = out_dir / "Src" / "Builtins"
+    module_roots = [zsh_root] + ([args.extra_root.resolve()] if args.extra_root else [])
     for d in (gen_src, gen_mod, gen_zle, gen_blt):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -737,11 +748,15 @@ def main() -> int:
 
     # 有効モジュールの収集とトポロジカルソート
     # configure と同じ並び (Src/*.mdd、次いで Src/*/*.mdd)
-    all_mdds = sorted(src_root.glob("*.mdd")) + sorted(src_root.glob("*/*.mdd"))
-    all_mods = [
-        info for info in (parse_mdd(mp, src_root) for mp in all_mdds) if info["name"]
-    ]
-    generate_config_modules(all_mods, out_dir / "config.modules")
+    all_mods = []
+    for root in module_roots:
+        src = root / "Src"
+        all_mdds = sorted(src.glob("*.mdd")) + sorted(src.glob("*/*.mdd"))
+        parsed = (parse_mdd(mp, src) for mp in all_mdds)
+        all_mods.extend(info for info in parsed if info["name"])
+    # 公式テストは一覧にある .mdd を本家の Src から読むため、win-zsh 専用のものは載せない
+    upstream_mods = [m for m in all_mods if m["mdd_path"].is_relative_to(src_root)]
+    generate_config_modules(upstream_mods, out_dir / "config.modules")
     ordered_mods = topo_sort_modules(
         [m for m in all_mods if m["name"] not in EXCLUDED_MODULES]
     )
@@ -753,7 +768,7 @@ def main() -> int:
         sub = m["subdir"]
         out_sub = out_dir / sub
         for cf in m["objects"]:
-            src_c = zsh_root / sub / cf
+            src_c = m["mdd_path"].parent / cf
             if not src_c.exists():
                 src_c = out_sub / cf
             c_targets.append((src_c, sub, out_sub))

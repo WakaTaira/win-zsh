@@ -123,6 +123,7 @@ void wzsh_win32_err_to_errno(DWORD err) {
     case ERROR_INVALID_NAME:        errno = ENOENT; break;
     case ERROR_TOO_MANY_OPEN_FILES: errno = EMFILE; break;
     case ERROR_ACCESS_DENIED:
+    case ERROR_ELEVATION_REQUIRED:  /* 管理者権限を要求する exe を、昇格せずに起動した */
     case ERROR_SHARING_VIOLATION:
     case ERROR_LOCK_VIOLATION:      errno = EACCES; break;
     case ERROR_INVALID_HANDLE:      errno = EBADF; break;
@@ -160,6 +161,27 @@ static const char *skip_to_embedded_drive(const char *path) {
     return found;
 }
 
+/*
+ * 全利用者共通の起動ファイル (/etc/zshenv など) を <設置先>/etc/ へ写像する。
+ * そのまま変換すると現在のドライブの直下を指す。C:\ 直下には一般ユーザーもフォルダを作れるため、
+ * 他人が置いたファイルを、管理者の zsh にまで実行させることができてしまう。
+ */
+static int map_global_startup_file(const char *path, wchar_t *wout, int wout_cap) {
+    static const char *const names[] = { "zshenv", "zprofile", "zshrc", "zlogin", "zlogout" };
+    if (strncmp(path, "/etc/", 5) != 0) return 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        size_t n = strlen(names[i]);
+        const char *rest = path + 5 + n;
+        if (strncmp(path + 5, names[i], n) != 0 || (*rest && strcmp(rest, ".zwc") != 0)) continue;
+        wchar_t wname[32];
+        wzsh_utf8_to_wide(path + 5, wname, 32);
+        _snwprintf(wout, wout_cap - 1, L"%ls\\%ls", g_sysconf_dir_w, wname);
+        wout[wout_cap - 1] = L'\0';
+        return 1;
+    }
+    return 0;
+}
+
 wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd) {
     if (out_dev_fd) *out_dev_fd = -1;
     if (!posix_path || !wout || wout_cap <= 0) return WZSH_PATH_NORMAL;
@@ -167,7 +189,7 @@ wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, in
     wout[0] = L'\0';
 
     if (strcmp(posix_path, "/dev/null") == 0 || _stricmp(posix_path, "NUL") == 0 ||
-        wzsh_device_type(posix_path) != WZSH_FD_NONE) {
+        wzsh_device_type(posix_path) != WZSH_FD_NONE || wzsh_is_clipboard_path(posix_path)) {
         wcsncpy(wout, L"NUL", wout_cap - 1);
         return WZSH_PATH_DEV_NULL;
     }
@@ -191,6 +213,8 @@ wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, in
         if (out_dev_fd) *out_dev_fd = atoi(posix_path + 8);
         return WZSH_PATH_DEV_FD;
     }
+
+    if (map_global_startup_file(posix_path, wout, wout_cap)) return WZSH_PATH_NORMAL;
 
     /* Named Pipe パス (//./pipe/... または \\.\pipe\...) */
     if (strncmp(posix_path, "//./pipe/", 9) == 0 || strncmp(posix_path, "\\\\.\\pipe\\", 9) == 0) {
@@ -279,8 +303,7 @@ static struct timespec filetime_to_timespec(FILETIME ft) {
 }
 
 /* ファイル拡張子または先頭バイトから実行権ビット (S_IXUGO) を付与すべきか判定する */
-static int has_windows_exec_permission(const wchar_t *wpath, HANDLE hOpenFile) {
-    size_t len = wcslen(wpath);
+static int has_windows_exec_permission(const wchar_t *wpath, uint64_t size) {
     const wchar_t *dot = wcsrchr(wpath, L'.');
     if (dot) {
         if (_wcsicmp(dot, L".exe") == 0 || _wcsicmp(dot, L".com") == 0 ||
@@ -296,26 +319,17 @@ static int has_windows_exec_permission(const wchar_t *wpath, HANDLE hOpenFile) {
             return 0;
         }
     }
-    (void)len;
+    if (size < 2) return 0;
 
-    /* 開いているハンドルまたは一時オープンで先頭 2 バイト (#! または MZ) を確認 */
-    HANDLE h = hOpenFile;
-    BOOL opened_here = FALSE;
-    if (!h || h == INVALID_HANDLE_VALUE) {
-        h = CreateFileW(wpath, GENERIC_READ,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h == INVALID_HANDLE_VALUE) return 0;
-        opened_here = TRUE;
-    }
-
+    /* 先頭 2 バイト (#! または MZ) を確認 */
+    HANDLE h = CreateFileW(wpath, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
     char magic[2] = {0, 0};
     DWORD got = 0;
-    LARGE_INTEGER saved_pos = {0}, zero = {0};
-    if (!opened_here) SetFilePointerEx(h, zero, &saved_pos, FILE_CURRENT);
     BOOL ok = ReadFile(h, magic, 2, &got, NULL);
-    if (!opened_here) SetFilePointerEx(h, saved_pos, NULL, FILE_BEGIN);
-    if (opened_here) CloseHandle(h);
+    CloseHandle(h);
 
     if (ok && got == 2) {
         if ((magic[0] == '#' && magic[1] == '!') || (magic[0] == 'M' && magic[1] == 'Z')) {
@@ -323,6 +337,41 @@ static int has_windows_exec_permission(const wchar_t *wpath, HANDLE hOpenFile) {
         }
     }
     return 0;
+}
+
+/* ファイル情報から struct wzsh_stat を構築する。wpath_hint が NULL なら実行ビットを求めない */
+static void fill_stat_from_info(const BY_HANDLE_FILE_INFORMATION *info, const wchar_t *wpath_hint, int is_symlink,
+                                struct wzsh_stat *buf) {
+    ZeroMemory(buf, sizeof(*buf));
+    buf->st_dev = (uint64_t)info->dwVolumeSerialNumber;
+    buf->st_ino = ((uint64_t)info->nFileIndexHigh << 32) | (uint64_t)info->nFileIndexLow;
+    buf->st_nlink = (nlink_t)(info->nNumberOfLinks ? info->nNumberOfLinks : 1);
+    buf->st_uid = 1000;
+    buf->st_gid = 1000;
+    buf->st_size = (int64_t)(((uint64_t)info->nFileSizeHigh << 32) | (uint64_t)info->nFileSizeLow);
+    buf->st_blksize = 4096;
+    buf->st_blocks = (blkcnt_t)((buf->st_size + 511) / 512);
+    buf->st_atim = filetime_to_timespec(info->ftLastAccessTime);
+    buf->st_mtim = filetime_to_timespec(info->ftLastWriteTime);
+    buf->st_ctim = filetime_to_timespec(info->ftCreationTime);
+
+    unsigned int perm = 0444;
+    /* ディレクトリの読み取り専用属性は、配下への書き込みを禁止する意味を持たない */
+    if (!(info->dwFileAttributes & FILE_ATTRIBUTE_READONLY) ||
+        (info->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        perm |= S_IWUSR;
+    }
+
+    if (is_symlink) {
+        buf->st_mode = S_IFLNK | 0777;
+    } else if (info->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        buf->st_mode = S_IFDIR | perm | 0111;
+    } else {
+        if (wpath_hint && has_windows_exec_permission(wpath_hint, (uint64_t)buf->st_size)) {
+            perm |= 0111;
+        }
+        buf->st_mode = S_IFREG | perm;
+    }
 }
 
 /* Win32 ハンドル情報から struct wzsh_stat を構築する */
@@ -350,62 +399,93 @@ static int fill_stat_from_handle(HANDLE h, const wchar_t *wpath_hint, int is_sym
         return -1;
     }
 
-    buf->st_dev = (uint64_t)info.dwVolumeSerialNumber;
-    buf->st_ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
-    buf->st_nlink = (nlink_t)(info.nNumberOfLinks ? info.nNumberOfLinks : 1);
-    buf->st_uid = 1000;
-    buf->st_gid = 1000;
-    buf->st_size = (int64_t)(((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow);
-    buf->st_blksize = 4096;
-    buf->st_blocks = (blkcnt_t)((buf->st_size + 511) / 512);
-    buf->st_atim = filetime_to_timespec(info.ftLastAccessTime);
-    buf->st_mtim = filetime_to_timespec(info.ftLastWriteTime);
-    buf->st_ctim = filetime_to_timespec(info.ftCreationTime);
-
-    unsigned int perm = 0444;
-    /* ディレクトリの読み取り専用属性は、配下への書き込みを禁止する意味を持たない */
-    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        perm |= S_IWUSR;
-    }
-
-    if (is_symlink) {
-        buf->st_mode = S_IFLNK | 0777;
-    } else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-        buf->st_mode = S_IFDIR | perm | 0111;
-    } else {
-        if (wpath_hint && has_windows_exec_permission(wpath_hint, NULL)) {
-            perm |= 0111;
-        }
-        buf->st_mode = S_IFREG | perm;
-    }
+    fill_stat_from_info(&info, wpath_hint, is_symlink, buf);
     return 0;
 }
 
 /* stat / lstat 共通コア */
+/* 同名の .exe / .com が実在すれば、パスへ付け足して 1 を返す。無ければパスを変えない */
+static int append_exe_suffix(wchar_t *wpath, size_t cap) {
+    size_t len = wcslen(wpath);
+    if (len == 0 || len + 5 > cap) return 0;
+    for (size_t i = len; i > 0 && wpath[i - 1] != L'\\' && wpath[i - 1] != L'/' && wpath[i - 1] != L':'; i--) {
+        if (wpath[i - 1] == L'.') return 0;
+        if (i == 1) break;
+    }
+    if (wcschr(L"\\/:", wpath[len - 1])) return 0;
+    static const wchar_t *const suffixes[] = { L".exe", L".com" };
+    for (size_t i = 0; i < 2; i++) {
+        wcscpy(wpath + len, suffixes[i]);
+        DWORD attr = wzsh_get_attributes(wpath);
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return 1;
+    }
+    wpath[len] = L'\0';
+    return 0;
+}
+
 /*
  * 拡張子なしの名前が存在せず、同名の .exe / .com があればパスへ付け足す (Cygwin と同じ規則)。
  * zsh は PATH 検索の結果を拡張子なしで扱うため、=cmd や $commands[cmd] を実在のファイルへ結び付ける。
  */
 static void resolve_exe_suffix(wchar_t *wpath, size_t cap) {
-    if (GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND) return;
-    size_t len = wcslen(wpath);
-    if (len == 0 || len + 5 > cap) return;
-    for (size_t i = len; i > 0 && wpath[i - 1] != L'\\' && wpath[i - 1] != L'/' && wpath[i - 1] != L':'; i--) {
-        if (wpath[i - 1] == L'.') return;
-        if (i == 1) break;
-    }
-    if (wcschr(L"\\/:", wpath[len - 1])) return;
-    static const wchar_t *const suffixes[] = { L".exe", L".com" };
-    for (size_t i = 0; i < 2; i++) {
-        wcscpy(wpath + len, suffixes[i]);
-        DWORD attr = GetFileAttributesW(wpath);
-        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return;
-    }
-    wpath[len] = L'\0';
+    if (wzsh_get_attributes(wpath) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND) return;
+    append_exe_suffix(wpath, cap);
 }
 
-static int do_stat_path(const char *path, struct wzsh_stat *buf, int follow_links) {
+/* パス自身がリパースポイントであれば種別 (IO_REPARSE_TAG_*) を返す。そうでなければ 0 を返す */
+static DWORD reparse_tag_of(const wchar_t *wpath) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpath, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FindClose(h);
+    return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? fd.dwReserved0 : 0;
+}
+
+/* UNIX ソケットの種別 (再解析ポイント) を st_mode に反映する */
+static void mark_unix_socket(const wchar_t *wpath, struct wzsh_stat *buf) {
+    enum { TAG_AF_UNIX = (int)0x80000023 };
+    if ((int)reparse_tag_of(wpath) == TAG_AF_UNIX) buf->st_mode = S_IFSOCK | (buf->st_mode & 0777);
+}
+
+/* リンク先が無い、またはたどれないことを表すエラーか */
+static int is_broken_link_error(DWORD err) {
+    return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_CANT_RESOLVE_FILENAME ||
+           err == ERROR_CANT_ACCESS_FILE || err == ERROR_INVALID_NAME || err == ERROR_BAD_NETPATH ||
+           err == ERROR_BAD_NET_NAME || err == ERROR_NOT_READY;
+}
+
+/* ストアアプリの別名 (WindowsApps の winget.exe など) であるか。開けないが起動はできる */
+int wzsh_is_app_exec_link(const wchar_t *wpath) {
+    return reparse_tag_of(wpath) == IO_REPARSE_TAG_APPEXECLINK;
+}
+
+/*
+ * ファイルを開かずに stat を済ませる。結果が確定したら 1 を返し、戻り値を rc に入れる。
+ * リンクなど、開いて調べる必要があるものは 0 を返す。
+ */
+static int stat_without_open(wchar_t *wpath, size_t cap, int want_exec, struct wzsh_stat *buf, int *rc) {
+    BY_HANDLE_FILE_INFORMATION info;
+    wzsh_name_result_t found = wzsh_query_by_name(wpath, &info);
+    if (found == WZSH_NAME_MISSING) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND && append_exe_suffix(wpath, cap)) {
+            found = wzsh_query_by_name(wpath, &info);
+        }
+        errno = ENOENT;
+        *rc = -1;
+    }
+    if (found == WZSH_NAME_FOUND) {
+        fill_stat_from_info(&info, want_exec ? wpath : NULL, 0, buf);
+        *rc = 0;
+    }
+    return found != WZSH_NAME_UNKNOWN;
+}
+
+/* do_stat_path の動作 */
+enum { STAT_FOLLOW = 1, STAT_NO_EXEC = 2 };
+
+static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
+    int follow_links = options & STAT_FOLLOW;
+    int want_exec = !(options & STAT_NO_EXEC);
     if (!path || !buf) {
         errno = EFAULT;
         return -1;
@@ -444,6 +524,8 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int follow_link
         return do_stat_path(g_self_exe_posix, buf, 1);
     }
 
+    int by_name_rc;
+    if (stat_without_open(wpath, MAX_PATH * 2, want_exec, buf, &by_name_rc)) return by_name_rc;
     resolve_exe_suffix(wpath, MAX_PATH * 2);
 
     DWORD open_flags = FILE_FLAG_BACKUP_SEMANTICS;
@@ -466,20 +548,31 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int follow_link
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, open_flags, NULL);
     if (h != INVALID_HANDLE_VALUE) {
-        int rc = fill_stat_from_handle(h, wpath, is_symlink, buf);
+        int rc = fill_stat_from_handle(h, want_exec ? wpath : NULL, is_symlink, buf);
         CloseHandle(h);
         if (rc == 0 && is_symlink) {
             char target[MAX_PATH * 4];
             ssize_t len = wzsh_readlink(path, target, sizeof(target));
             if (len > 0) buf->st_size = len;
+            else mark_unix_socket(wpath, buf);
         }
         return rc;
     }
 
     /* ハンドルオープン不可時の GetFileAttributesExW フォールバック */
+    DWORD open_err = GetLastError();
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
         wzsh_win32_err_to_errno(GetLastError());
+        return -1;
+    }
+    /*
+     * リンクの場合、得られるのはリンク自身の属性である。先をたどれなかったときに「存在する」と答えない。
+     * UNIX ソケットやストアアプリの別名も再解析ポイントだが、別の場所を指すリンクではないため対象外とする。
+     */
+    if (follow_links && (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        is_broken_link_error(open_err) && IsReparseTagNameSurrogate(reparse_tag_of(wpath))) {
+        wzsh_win32_err_to_errno(open_err);
         return -1;
     }
 
@@ -500,9 +593,10 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int follow_link
     } else if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         buf->st_mode = S_IFDIR | perm | 0111;
     } else {
-        if (has_windows_exec_permission(wpath, NULL)) perm |= 0111;
+        if (want_exec && has_windows_exec_permission(wpath, (uint64_t)buf->st_size)) perm |= 0111;
         buf->st_mode = S_IFREG | perm;
     }
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) mark_unix_socket(wpath, buf);
     return 0;
 }
 
@@ -518,6 +612,14 @@ int wzsh_lstat_fn(const char *path, struct wzsh_stat *buf) {
     return do_stat_path(path, buf, 0);
 }
 
+int wzsh_stat_noexec(const char *path, struct wzsh_stat *buf) {
+    return do_stat_path(path, buf, STAT_FOLLOW | STAT_NO_EXEC);
+}
+
+int wzsh_lstat_noexec(const char *path, struct wzsh_stat *buf) {
+    return do_stat_path(path, buf, STAT_NO_EXEC);
+}
+
 int wzsh_fstat_fn(int fd, struct wzsh_stat *buf) {
     if (!buf) { errno = EFAULT; return -1; }
     HANDLE h = wzsh_fd_get_handle(fd);
@@ -525,12 +627,15 @@ int wzsh_fstat_fn(int fd, struct wzsh_stat *buf) {
         errno = EBADF;
         return -1;
     }
-    return fill_stat_from_handle(h, NULL, 0, buf);
+    int rc = fill_stat_from_handle(h, NULL, 0, buf);
+    if (rc == 0 && g_fd_meta[fd].type == WZSH_FD_SOCKET) buf->st_mode = S_IFSOCK | 0777;
+    if (rc == 0 && g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN) buf->st_atim.tv_sec = wzsh_console_last_input();
+    return rc;
 }
 
 int wzsh_access(const char *pathname, int mode) {
     struct wzsh_stat st;
-    if (do_stat_path(pathname, &st, 1) != 0) {
+    if (do_stat_path(pathname, &st, STAT_FOLLOW | (mode & X_OK ? 0 : STAT_NO_EXEC)) != 0) {
         return -1;
     }
     if ((mode & W_OK) && !(st.st_mode & S_IWUSR)) {
@@ -681,7 +786,7 @@ static int path_contains_reparse_point(const wchar_t *path) {
     if (wcslen(path) >= MAX_PATH * 2) return 0;
     wcscpy(part, path);
     for (;;) {
-        DWORD attr = GetFileAttributesW(part);
+        DWORD attr = wzsh_get_attributes(part);
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
         wchar_t *sep = wcsrchr(part, L'\\');
         if (!sep || sep - part < 3) return 0;

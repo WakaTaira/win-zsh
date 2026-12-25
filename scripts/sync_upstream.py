@@ -73,9 +73,23 @@ TOPICS = (
     ),
     Topic(
         "0007-exec-hooks",
-        "プロセス置換に名前付きパイプを使い、組み込みコマンドだけのループでもシグナルを受け取る。",
+        "プロセス置換に名前付きパイプを使い、組み込みコマンドだけのループでもシグナルを受け取る。\n"
+        "変数 STTY の適用には、端末設定を共有する組み込みの stty を使う。\n"
+        "外部コマンドの代わりをする組み込みは、外部コマンドと同じく fork して実行し、前置した変数を渡す。",
         r"Src/exec\.c",
-        r"wzsh_alloc_namedpipe_path|wzsh_poll_signals_hook",
+        r"wzsh_alloc_namedpipe_path|wzsh_poll_signals_hook|wzsh_clipboard_take_failure|builtin stty|wzsh_tool_|is_tool|fork_tool",
+    ),
+    Topic(
+        "0012-bgnice-default",
+        "BG_NICE を既定で無効にする。Windows の優先度クラスは厳密な優先順であり、CPU が埋まっている間、\n"
+        "優先度を下げた '&' のジョブは全く進まなくなる (Linux の nice 5 は割り当てが減るだけで済む)。",
+        r"Src/options\.c",
+    ),
+    Topic(
+        "0011-rlimit-check",
+        "Windows で強制できない資源制限を、limit / ulimit の時点でエラーにする。\n"
+        "そうしないと、fork した子での設定だけが黙って失敗する。",
+        r"Src/Builtins/rlimits\.c",
     ),
     Topic(
         "0010-upstream-read-fix",
@@ -83,6 +97,13 @@ TOPICS = (
         "本家の master と zsh-5.9-patches には入っている。取り込み済みの版では当てず、adopt のときに消える (BACKPORTS)。",
         r"Src/(builtin|utils)\.c",
         r"fd[gs]ettyinfo",
+    ),
+    Topic(
+        "0013-cheap-stat",
+        "結果に影響しないときは、実行ビットの判定 (ファイルを開いて先頭を読む) を省く。\n"
+        "**/ の探索では、フォルダかどうかを readdir が返す種別で判断する。",
+        r"Src/(cond|glob)\.c",
+        r"need_exec_bits|wzsh_l?stat_noexec|wzsh_dirent_type",
     ),
     Topic(
         "0008-absolute-paths",

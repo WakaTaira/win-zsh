@@ -14,6 +14,7 @@
 #define REAPED_HISTORY 32
 static struct { DWORD pid; HANDLE process; } s_reaped[REAPED_HISTORY];
 static unsigned s_reaped_next;
+static DWORD s_last_waited;     /* waitpid() が最後に返した、終了した子 */
 
 static void remember_reaped_child(DWORD pid, HANDLE process) {
     if (!process) return;
@@ -25,20 +26,45 @@ static void remember_reaped_child(DWORD pid, HANDLE process) {
 
 /* fork した子では親のハンドルは無効値であるため、閉じずに記録だけを消す */
 static void forget_reaped_children(void) {
+    s_last_waited = 0;
     ZeroMemory(s_reaped, sizeof(s_reaped));
 }
 
 int wzsh_is_reaped_child(DWORD pid) {
+    if (pid != 0 && pid == s_last_waited) return 1;
     for (int i = 0; i < REAPED_HISTORY; i++) {
         if (s_reaped[i].process && s_reaped[i].pid == pid) return 1;
     }
     return 0;
 }
 
+/* 追跡テーブルの空き位置を返す。必要なら広げ、広げられなければ -1 を返す */
+static int find_free_child_index(void) {
+    static int capacity;
+    for (int i = 0; i < g_children_used; i++) {
+        if (g_children[i].pid == 0) return i;
+    }
+    if (g_children_used == capacity) {
+        int grown = capacity ? capacity * 2 : 64;
+        void *moved = realloc(g_children, (size_t)grown * sizeof(*g_children));
+        if (!moved) return -1;
+        g_children = moved;
+        capacity = grown;
+    }
+    return g_children_used++;
+}
+
+/* 追跡テーブルから 1 件を外す。ハンドルは閉じない */
+static void forget_direct_child(int index) {
+    g_children[index].hProcess = NULL;
+    g_children[index].pid = 0;
+    while (g_children_used > 0 && g_children[g_children_used - 1].pid == 0) g_children_used--;
+}
+
 /* 直接の子プロセスハンドルを追跡テーブルへ登録する */
 static void register_direct_child(DWORD pid, HANDLE hProc) {
     if (!hProc || pid == 0) return;
-    for (int i = 0; i < WZSH_MAX_DIRECT_CHILDREN; i++) {
+    for (int i = 0; i < g_children_used; i++) {
         if (g_children[i].pid == pid) {
             if (g_children[i].hProcess && g_children[i].hProcess != hProc) {
                 CloseHandle(g_children[i].hProcess);
@@ -47,14 +73,13 @@ static void register_direct_child(DWORD pid, HANDLE hProc) {
             return;
         }
     }
-    for (int i = 0; i < WZSH_MAX_DIRECT_CHILDREN; i++) {
-        if (g_children[i].pid == 0) {
-            g_children[i].pid = pid;
-            g_children[i].hProcess = hProc;
-            return;
-        }
+    int index = find_free_child_index();
+    if (index < 0) {
+        CloseHandle(hProc);
+        return;
     }
-    CloseHandle(hProc);
+    g_children[index].pid = pid;
+    g_children[index].hProcess = hProc;
 }
 
 /*
@@ -80,6 +105,7 @@ static int signal_from_exit_code(DWORD ec) {
     case 0xC000013AU: return SIGINT;    /* STATUS_CONTROL_C_EXIT */
     case 0xC0000005U:                   /* STATUS_ACCESS_VIOLATION */
     case 0xC00000FDU: return SIGSEGV;   /* STATUS_STACK_OVERFLOW */
+    case STATUS_QUOTA_EXCEEDED_CODE: return SIGXCPU;
     case 0xC000001DU: return SIGILL;
     case 0xC0000094U: return SIGFPE;
     case 0xC0000374U:                   /* STATUS_HEAP_CORRUPTION */
@@ -88,11 +114,22 @@ static int signal_from_exit_code(DWORD ec) {
     }
 }
 
+/*
+ * Win32 の 32bit 終了コードを、POSIX が伝えられる 8bit へ縮める。
+ * クラッシュや Ctrl-C による終了は 128 + シグナル番号とする。それ以外で 65536 や HRESULT のように
+ * 下位 8bit が 0 の失敗は 1 とし、成功 (0) に化けないようにする。
+ */
+static int posix_exit_byte(DWORD ec) {
+    int sig = signal_from_exit_code(ec);
+    if (sig) return 128 + sig;
+    return (ec != 0 && (ec & 0xff) == 0) ? 1 : (int)(ec & 0xff);
+}
+
 /* スロットを終了状態へ遷移させる。既に終了が記録されていれば何もせず 0 を返す（ロック保持前提） */
 static int mark_slot_exited(wzsh_proc_slot_t *slot, DWORD exit_code) {
     if (slot->state == WZSH_PROC_EXITED || slot->state == WZSH_PROC_SIGNALED) return 0;
     if (slot->term_sig == 0) slot->term_sig = signal_from_exit_code(exit_code);
-    slot->exit_code = (int)(exit_code & 0xff);
+    slot->exit_code = posix_exit_byte(exit_code);
     slot->state = slot->term_sig ? WZSH_PROC_SIGNALED : WZSH_PROC_EXITED;
     return 1;
 }
@@ -100,7 +137,7 @@ static int mark_slot_exited(wzsh_proc_slot_t *slot, DWORD exit_code) {
 /* 終了済み直接子プロセスをノンブロッキングで検査し共有メモリの状態を確定させる */
 void wzsh_reap_direct_children_nonblocking(void) {
     if (!g_shm) return;
-    for (int i = 0; i < WZSH_MAX_DIRECT_CHILDREN; i++) {
+    for (int i = 0; i < g_children_used; i++) {
         if (g_children[i].pid == 0 || !g_children[i].hProcess) continue;
         if (WaitForSingleObject(g_children[i].hProcess, 0) != WAIT_OBJECT_0) continue;
         DWORD ec = 0;
@@ -109,6 +146,7 @@ void wzsh_reap_direct_children_nonblocking(void) {
 
         wzsh_shm_lock();
         wzsh_proc_slot_t *slot = wzsh_shm_find_proc(cpid);
+        int slot_left_terminal = !g_is_forked_child && slot && slot->pgid != g_shm->fg_pgid && g_shm->fg_pgid == g_my_pgid;
         /*
          * SIGCHLD は状態が変わった瞬間に 1 度だけ保留する。未回収の子がいる間ずっと立て直すと、
          * zsh がシグナルを内部キューへ退避している区間の read() が EINTR を返し続けて進まなくなる。
@@ -118,10 +156,10 @@ void wzsh_reap_direct_children_nonblocking(void) {
         }
         wzsh_shm_unlock();
 
-        /* PID の再利用を防ぐため、状態を記録し終えるまでハンドルを閉じない */
-        CloseHandle(g_children[i].hProcess);
-        g_children[i].hProcess = NULL;
-        g_children[i].pid = 0;
+        if (slot_left_terminal) wzsh_console_reassert_modes();
+        /* 回収した後も PID が再利用されないよう、ハンドルはしばらく保つ */
+        remember_reaped_child(cpid, g_children[i].hProcess);
+        forget_direct_child(i);
     }
 }
 
@@ -197,9 +235,11 @@ static void init_forked_child(DWORD parent_pid, DWORD parent_real_pid, LONG birt
      * 親が持つ子プロセスハンドルは非継承であり、この子の中では無効値である。
      * 偶然同じ値の別ハンドルを閉じないよう、CloseHandle は呼ばず記録だけを消す。
      */
-    ZeroMemory(g_children, sizeof(g_children));
+    g_children_used = 0;
     forget_reaped_children();
     wzsh_pty_init_forked_child();
+
+    wzsh_limits_init_forked_child();
 
     if (!g_shm) return;
     wait_for_registration(birth_floor, parent_real_pid);
@@ -210,9 +250,42 @@ static void init_forked_child(DWORD parent_pid, DWORD parent_real_pid, LONG birt
 
     if (g_shm->console_owner_pid != 0 && wzsh_fd_has_console()) {
         wzsh_fd_release_console();
+        if (wzsh_console_forget_ctrl_handler()) {
+            wzsh_fd_drop_console();
+            g_ctty = WZSH_CTTY_NONE;
+            return;
+        }
+        /*
+         * つなぎ直す間はハンドラが呼ばれず、Ctrl-C が届くと既定の動作で終了させられる。その間だけ無視する。
+         * シグナルは代表のシェルが共有メモリを通じて配るため、失われない。
+         */
+        SetConsoleCtrlHandler(NULL, TRUE);
         FreeConsole();
         if (!AttachConsole(parent_real_pid)) AttachConsole(g_shm->console_owner_pid);
         wzsh_fd_rebind_console_after_fork();
+        SetConsoleCtrlHandler(NULL, FALSE);
+    }
+}
+
+/* 登録していない子を捨てる。子は登録を待っているため、まだ何も実行していない */
+static void discard_clone(const WZSH_RTL_USER_PROCESS_INFORMATION *info) {
+    TerminateProcess(info->ProcessHandle, 1);
+    CloseHandle(info->ThreadHandle);
+    CloseHandle(info->ProcessHandle);
+}
+
+/*
+ * コンソールの制御ハンドラが動いていない瞬間にプロセスを写し取る。確かめてから写し取るまでの間に
+ * ハンドラが動いた場合は、子を捨ててやり直す。Ctrl-C が続いても進むよう、回数には上限がある。
+ */
+static NTSTATUS clone_process(WZSH_RTL_USER_PROCESS_INFORMATION *info) {
+    for (int attempt = 0;; attempt++) {
+        LONG events = wzsh_console_wait_ctrl_handler();
+        ZeroMemory(info, sizeof(*info));
+        info->Length = sizeof(*info);
+        NTSTATUS st = g_RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, info);
+        if (st != STATUS_SUCCESS || attempt >= 20 || !wzsh_console_was_interrupted(events)) return st;
+        discard_clone(info);
     }
 }
 
@@ -223,20 +296,19 @@ static void init_forked_child(DWORD parent_pid, DWORD parent_real_pid, LONG birt
  * 停止状態で生成して親が起こす方式は使わない。起こす前に親が強制終了されると、子が永久に残るためである。
  */
 pid_t wzsh_fork(void) {
-    fflush(NULL);
+    wzsh_stdio_flush_before_fork();
+    wzsh_console_return_input();
     WZSH_RTL_USER_PROCESS_INFORMATION info;
-    ZeroMemory(&info, sizeof(info));
-    info.Length = sizeof(info);
-
     DWORD parent_pid = g_my_pid;
     DWORD parent_real_pid = g_real_pid;
     LONG birth_floor = g_shm ? g_shm->fifo_seq : 0;
     share_cwd_handle();
 
-    NTSTATUS st = g_RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, &info);
+    NTSTATUS st = clone_process(&info);
     if (st == STATUS_PROCESS_CLONED) {
         init_forked_child(parent_pid, parent_real_pid, birth_floor);
         wzsh_signal_reset_after_fork();
+        wzsh_stdio_init_forked_child();
         return 0;
     }
     if (st != STATUS_SUCCESS) {
@@ -258,9 +330,7 @@ pid_t wzsh_fork(void) {
     wzsh_shm_unlock();
     if (!slot) {
         /* プロセス表が満杯: 追跡できない子を走らせず、POSIX と同じく EAGAIN で失敗させる */
-        TerminateProcess(info.ProcessHandle, 1);
-        CloseHandle(info.ThreadHandle);
-        CloseHandle(info.ProcessHandle);
+        discard_clone(&info);
         errno = EAGAIN;
         return -1;
     }
@@ -296,19 +366,40 @@ static void publish_exit(DWORD exit_code) {
     if (notify) wzsh_notify_pid_event(notify);
 }
 
+/*
+ * クリップボードへの書き込みを終え、反映を待つ。
+ * 反映に失敗したのに成功として終わらないよう、終了コードを差し替えて返す。
+ */
+static DWORD finish_clipboard(DWORD exit_code) {
+    if (wzsh_clipboard_has_args()) wzsh_clipboard_finish_args();
+    for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
+        if (wzsh_clipboard_is_writer(fd)) wzsh_close(fd);
+    }
+    return wzsh_clipboard_take_failure() && exit_code == 0 ? 1 : exit_code;
+}
+
 /* 終了処理の本体。Win32 の終了コード (32bit) をシグナル相当の判定に使ってから下位 8bit で終了する */
 static void __attribute__((noreturn)) exit_with_code(DWORD exit_code) {
+    wzsh_console_return_input();
+    wzsh_hangup_stopped_children();
+    exit_code = finish_clipboard(exit_code);
     if (!g_is_forked_child) wzsh_term_restore();
     wzsh_release_created_fifos();
+    wzsh_socket_close_all();
     publish_exit(exit_code);
     wzsh_console_release_descendants();
-    g_NtTerminateProcess(GetCurrentProcess(), (NTSTATUS)(exit_code & 0xff));
-    ExitProcess(exit_code & 0xff);
+    g_NtTerminateProcess(GetCurrentProcess(), (NTSTATUS)posix_exit_byte(exit_code));
+    ExitProcess((UINT)posix_exit_byte(exit_code));
 }
 
 /* _exit() / exit() 実装 */
 void wzsh_exit(int status) {
-    fflush(NULL);
+    wzsh_stdio_flush_at_exit();
+    exit_with_code((DWORD)(status & 0xff));
+}
+
+/* シグナルの既定動作による終了。stdio に残った出力は捨てる */
+void wzsh_exit_unflushed(int status) {
     exit_with_code((DWORD)(status & 0xff));
 }
 
@@ -339,9 +430,27 @@ static void wstr_repeat(wstr_t *w, wchar_t c, size_t n) {
     while (n--) wstr_putc(w, c);
 }
 
-/* 引数 1 個を CommandLineToArgvW 規約に従ってクォートして追記する */
-static void wstr_put_arg(wstr_t *w, const wchar_t *arg) {
-    if (*arg && !wcspbrk(arg, L" \t\n\v\"")) {
+#define ARG_BREAKING_CHARS L" \t\n\v\""
+/* MSYS / Cygwin / MinGW 製のプログラムが、引用符の外にあると自分で展開してしまう文字 */
+#define ARG_EXPANDED_CHARS L"'*?[{}()"
+
+/*
+ * 相手のプログラムが展開しないよう、引用符で囲む必要があるか。
+ * ~ と @ (引数を書いたファイルの指定) は先頭にあるときだけ展開される。
+ * "/?" は Windows 付属コマンドの多くが、引用符で囲むとヘルプの指定と認めないため囲まない。
+ */
+static int arg_needs_guard(const wchar_t *arg) {
+    if (wcscmp(arg, L"/?") == 0) return 0;
+    return *arg == L'~' || *arg == L'@' || wcspbrk(arg, ARG_EXPANDED_CHARS) != NULL;
+}
+
+/*
+ * 引数 1 個を CommandLineToArgvW 規約に従って追記する。空白などで区切りが崩れるか、guard が真なら引用符で囲む。
+ * MSYS / Cygwin 製は、引用符の中の "\\" を、直後が引用符でなくても 1 個の "\" と読む。
+ * double_backslash が真なら、引用符の中では常に 2 倍にする。
+ */
+static void wstr_put_arg(wstr_t *w, const wchar_t *arg, int guard, int double_backslash) {
+    if (*arg && !guard && !wcspbrk(arg, ARG_BREAKING_CHARS)) {
         wstr_puts(w, arg);
         return;
     }
@@ -353,7 +462,7 @@ static void wstr_put_arg(wstr_t *w, const wchar_t *arg) {
             wstr_repeat(w, L'\\', bs * 2);
             break;
         }
-        wstr_repeat(w, L'\\', (*p == L'"') ? bs * 2 + 1 : bs);
+        wstr_repeat(w, L'\\', *p == L'"' ? bs * 2 + 1 : double_backslash ? bs * 2 : bs);
         wstr_putc(w, *p);
     }
     wstr_putc(w, L'"');
@@ -525,31 +634,32 @@ static int search_command_in_path(const char *name, const char *path_env, int sk
     return -1;
 }
 
-/* scoop の shim (同じ場所の <名前>.shim) が指す実体のパスを path へ書き戻す。shim でなければ何もしない */
-static void follow_scoop_shim(char *path, size_t cap) {
+/* scoop の shim (同じ場所の <名前>.shim) が指す実体のパスを path へ書き戻して 1 を返す。shim でなければ何もせず 0 を返す */
+int wzsh_follow_scoop_shim(char *path, size_t cap) {
     char file[MAX_PATH * 3], line[MAX_PATH * 3];
     size_t len = strlen(path);
     if (len > 4 && _stricmp(path + len - 4, ".exe") == 0) len -= 4;
     snprintf(file, sizeof(file), "%.*s.shim", (int)len, path);
     int fd = wzsh_open(file, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
+    if (fd < 0) return 0;
     ssize_t n = wzsh_read(fd, line, sizeof(line) - 1);
     wzsh_close(fd);
     line[n > 0 ? n : 0] = '\0';
     char *start = strstr(line, "path = ");
-    if (!start) return;
+    if (!start) return 0;
     start += strlen("path = ");
     if (*start == '"') start++;
     start[strcspn(start, "\"\r\n")] = '\0';
     snprintf(path, cap, "%s", start);
     wzsh_slashes_to_posix(path);
+    return 1;
 }
 
 /* PATH に bash が無い場合に、Git for Windows 付属の bash を git の場所から割り出す */
 static int find_git_bash(const char *path_env, char *out, size_t cap) {
     char git[MAX_PATH * 3];
     if (search_command_in_path("git", path_env, 0, git, sizeof(git)) != 0) return -1;
-    follow_scoop_shim(git, sizeof(git));
+    wzsh_follow_scoop_shim(git, sizeof(git));
     char *leaf = strrchr(git, '/');
     if (!leaf) return -1;
     *leaf = '\0';
@@ -643,7 +753,13 @@ static int resolve_win32_executable_file(const char *pathname, wchar_t *wresolve
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) {
-        wzsh_win32_err_to_errno(GetLastError());
+        DWORD err = GetLastError();
+        /* winget などのストアアプリの別名は、中身を読めないが起動はできる */
+        if (wzsh_is_app_exec_link(wresolved)) {
+            *out_is_pe = 1;
+            return 0;
+        }
+        wzsh_win32_err_to_errno(err);
         return -1;
     }
     char hdr[256] = {0};
@@ -701,79 +817,238 @@ static const char *find_in_envp(char *const envp[], const char *key) {
     return envp ? NULL : getenv(key);
 }
 
+/* env -S の文字列に含まれる ${NAME} を展開して out へ追記し、読み終えた位置を返す。書式の誤りなら NULL */
+static const char *append_env_reference(const char *p, char **out, size_t *cap_left) {
+    const char *end = strchr(p, '}');
+    if (p[1] != '{' || !end || end == p + 2) return NULL;
+    char name[256];
+    size_t nlen = (size_t)(end - p - 2);
+    if (nlen >= sizeof(name)) return NULL;
+    memcpy(name, p + 2, nlen);
+    name[nlen] = '\0';
+    const char *value = getenv(name);
+    size_t vlen = value ? strlen(value) : 0;
+    if (vlen >= *cap_left) return NULL;
+    if (vlen) memcpy(*out, value, vlen);
+    *out += vlen;
+    *cap_left -= vlen;
+    return end + 1;
+}
+
+/* p が、未定義の変数を参照する正しい形の ${NAME} なら、その直後の位置を返す。それ以外は NULL */
+static const char *skip_unset_env_reference(const char *p) {
+    char name[256];
+    const char *end = strchr(p, '}');
+    if (p[0] != '$' || p[1] != '{' || !end || end == p + 2 || (size_t)(end - p - 2) >= sizeof(name)) return NULL;
+    snprintf(name, sizeof(name), "%.*s", (int)(end - p - 2), p + 2);
+    return getenv(name) ? NULL : end + 1;
+}
+
+/* env -S のバックスラッシュ表記が表す文字を返す。定義されていなければ -1 */
+static int env_split_escape(char c) {
+    switch (c) {
+    case 'f': return '\f';
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    case 'v': return '\v';
+    case '#': case '$': case '"': case '\'': case '\\': return c;
+    default:  return -1;
+    }
+}
+
+#define ENV_SPLIT_CAP 32768
+
 /*
- * env の -S (1 つの引数を空白で分割する) を展開した引数列を返す。
- * シバンは解釈系の後ろを 1 つの引数として渡すため、"#!/usr/bin/env -S python -u" はこの形で届く。
- * 呼び出し元は直後に exec するため、確保した領域は解放しない。
+ * env -S の文字列を、GNU env の規則 (引用符、バックスラッシュ、${NAME}) で単語へ分ける。
+ * buf は ENV_SPLIT_CAP バイト、words は単語の先頭を受け取る。戻り値は単語数、書式の誤りなら -1。
  */
-static char *const *expand_env_split(char *const argv[]) {
-    if (!argv[1] || strncmp(argv[1], "-S", 2) != 0) return argv;
-    int argc = 0;
+static int split_env_string(const char *p, char *buf, char **words, int max_words) {
+    char *out = buf;
+    size_t left = ENV_SPLIT_CAP - 1;
+    int n = 0, in_word = 0;
+    char quote = 0;
+    while (*p) {
+        if (left < 2) return -1;
+        int escaped_space = p[0] == '\\' && p[1] == '_';
+        if (!quote && (escaped_space || strchr(" \t\n\v\f\r", *p))) {
+            if (in_word) { *out++ = '\0'; left--; }
+            in_word = 0;
+            p += escaped_space ? 2 : 1;
+            continue;
+        }
+        if (!in_word) {
+            if (*p == '#') break;
+            if (p[0] == '\\' && p[1] == 'c') break;
+            /* 引用符の外にある未定義の変数だけでは、空の引数を作らない */
+            const char *after = skip_unset_env_reference(p);
+            if (after) { p = after; continue; }
+            if (n >= max_words) return -1;
+            words[n++] = out;
+            in_word = 1;
+        }
+        if (*p == quote || (!quote && (*p == '\'' || *p == '"'))) {
+            quote = quote ? 0 : *p;
+            p++;
+        } else if (*p == '\\' && quote == '\'' && p[1] != '\\' && p[1] != '\'') {
+            *out++ = *p++;
+            left--;
+        } else if (*p == '\\') {
+            if (p[1] == 'c' && !quote) break;
+            int c = p[1] == '_' ? ' ' : env_split_escape(p[1]);
+            if (c < 0) return -1;
+            *out++ = (char)c;
+            left--;
+            p += 2;
+        } else if (*p == '$' && quote != '\'') {
+            p = append_env_reference(p, &out, &left);
+            if (!p) return -1;
+        } else {
+            *out++ = *p++;
+            left--;
+        }
+    }
+    *out = '\0';
+    return quote ? -1 : n;
+}
+
+/*
+ * env の -S (1 つの引数を単語へ分割する) を展開した引数列を返す。-S が無ければ argv をそのまま返す。
+ * シバンは解釈系の後ろを 1 つの引数として渡すため、"#!/usr/bin/env -S python -u" はこの形で届く。
+ * 書式の誤りなら NULL を返す。展開した場合の戻り値は 1 つの領域であり、free() で解放する。
+ */
+static char **expand_env_split(char *const argv[]) {
+    if (!argv[1] || strncmp(argv[1], "-S", 2) != 0) return (char **)argv;
+    const char *text = argv[1][2] ? argv[1] + 2 : argv[2];
+    int rest = argv[1][2] ? 2 : 3;
+    if (!text) return NULL;
+    int argc = rest;
     while (argv[argc]) argc++;
-    char *text = _strdup(argv[1] + 2);
-    char **out = text ? (char **)calloc((size_t)argc + strlen(text) + 1, sizeof(char *)) : NULL;
-    if (!out) return argv;
-    int n = 0;
-    out[n++] = argv[0];
-    for (char *word = strtok(text, " \t"); word; word = strtok(NULL, " \t")) out[n++] = word;
-    for (int i = 2; i < argc; i++) out[n++] = argv[i];
+    int max_words = (int)(strlen(text) / 2) + 1;
+    size_t slots = (size_t)(argc + max_words + 2);
+    char **out = (char **)calloc(1, slots * sizeof(char *) + ENV_SPLIT_CAP);
+    if (!out) return NULL;
+    int n = split_env_string(text, (char *)(out + slots), out + 1, max_words);
+    if (n < 0) {
+        free(out);
+        return NULL;
+    }
+    out[0] = argv[0];
+    n++;
+    for (int i = rest; i < argc; i++) out[n++] = argv[i];
     return out;
 }
 
-/* /usr/bin/env 組み込みエミュレーション: 環境変数調整後に実コマンドへ委譲する */
-static int exec_builtin_env(char *const argv_in[], char *const envp[], int from_shebang) {
-    char *const *argv = expand_env_split(argv_in);
-    int idx = 1;
-    int clear_env = 0;
-    while (argv[idx] && argv[idx][0] == '-') {
-        if (strcmp(argv[idx], "-i") == 0 || strcmp(argv[idx], "-") == 0) {
-            clear_env = 1;
-            idx++;
-        } else if (strcmp(argv[idx], "--") == 0) {
-            idx++;
-            break;
-        } else {
+/* env の引数を解釈した結果 */
+typedef struct {
+    int clear_env;      /* -i */
+    int first_assign;   /* NAME=VALUE の並びの先頭 */
+    int first_command;  /* 実行するコマンドの位置 (無ければ終端) */
+} env_args_t;
+
+/* 内蔵の env が扱える引数だけで書かれているか調べ、位置を out へ書き出す。扱えなければ -1 を返す */
+static int parse_env_args(char *const argv[], env_args_t *out) {
+    int i = 1;
+    out->clear_env = 0;
+    for (; argv[i] && argv[i][0] == '-'; i++) {
+        if (strcmp(argv[i], "--") == 0) {
+            i++;
             break;
         }
+        if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "-") == 0) {
+            out->clear_env = 1;
+        } else if (strncmp(argv[i], "-u", 2) != 0 || (!argv[i][2] && !argv[++i])) {
+            return -1;
+        }
     }
+    out->first_assign = i;
+    while (argv[i] && strchr(argv[i], '=')) i++;
+    out->first_command = i;
+    return 0;
+}
 
-    /* 新しい envp を構築 */
-    int orig_cnt = 0;
-    if (!clear_env && envp) {
-        while (envp[orig_cnt]) orig_cnt++;
-    }
-    int extra_cnt = 0;
-    for (int j = idx; argv[j] && strchr(argv[j], '='); j++) extra_cnt++;
-
-    char **new_env = (char **)calloc((size_t)(orig_cnt + extra_cnt + 2), sizeof(char *));
+/* envp 形式の配列から、name (長さ nlen) の変数を取り除く */
+static void remove_env_entry(char **env, const char *name, size_t nlen) {
     int n = 0;
-    for (int i = 0; i < orig_cnt; i++) new_env[n++] = envp[i];
-    while (argv[idx] && strchr(argv[idx], '=')) {
-        new_env[n++] = argv[idx++];
+    for (int i = 0; env[i]; i++) {
+        if (strncmp(env[i], name, nlen) != 0 || env[i][nlen] != '=') env[n++] = env[i];
     }
-    new_env[n] = NULL;
+    env[n] = NULL;
+}
 
-    if (!argv[idx]) {
-        /* 引数なし env: 環境変数を出力して正常終了 */
-        for (int i = 0; i < n; i++) {
-            printf("%s\n", new_env[i]);
-        }
-        free(new_env);
-        wzsh_exit(0);
+/* env の指定 (-i、-u、NAME=VALUE) を envp へ適用した新しい配列を返す。文字列は元の配列と共有する */
+static char **build_env_for_command(char *const argv[], char *const envp[], const env_args_t *args) {
+    int inherited = 0;
+    while (envp && envp[inherited]) inherited++;
+    int assigned = args->first_command - args->first_assign;
+    char **env = (char **)calloc((size_t)(inherited + assigned + 1), sizeof(char *));
+    if (!env) return NULL;
+    if (!args->clear_env && inherited) memcpy(env, envp, (size_t)inherited * sizeof(char *));
+    for (int i = 1; i < args->first_assign; i++) {
+        if (strncmp(argv[i], "-u", 2) != 0) continue;
+        const char *name = argv[i][2] ? argv[i] + 2 : argv[++i];
+        remove_env_entry(env, name, strlen(name));
     }
+    for (int i = args->first_assign; i < args->first_command; i++) {
+        /* 同名の変数を残すと、Windows では先に並んだ古い値が使われる */
+        remove_env_entry(env, argv[i], (size_t)(strchr(argv[i], '=') - argv[i]));
+        int n = 0;
+        while (env[n]) n++;
+        env[n] = argv[i];
+    }
+    return env;
+}
 
-    char target[MAX_PATH * 3];
-    const char *path_val = find_in_envp(new_env, "PATH");
-    int found = from_shebang ? find_script_interpreter(argv[idx], path_val, target, sizeof(target))
-                             : search_command_in_path(argv[idx], path_val, 0, target, sizeof(target));
-    if (found != 0) {
-        free(new_env);
-        errno = ENOENT;
+/* 内蔵の env: 環境変数を調整し、コマンドへ置き換わる。戻るのは失敗したときだけである */
+static int exec_builtin_env(char *const argv_in[], char *const envp[], int from_shebang) {
+    char **argv = expand_env_split(argv_in);
+    env_args_t args;
+    if (!argv || parse_env_args(argv, &args) != 0) {
+        if (argv && argv != (char **)argv_in) free(argv);
+        errno = EINVAL;
         return -1;
     }
-    int rc = wzsh_execve(target, &argv[idx], new_env);
+    char **new_env = build_env_for_command(argv, envp, &args);
+    char *const *command = argv + args.first_command;
+    int rc = -1;
+    if (!new_env) {
+        errno = ENOMEM;
+    } else if (!*command) {
+        for (int i = 0; new_env[i]; i++) printf("%s\n", new_env[i]);
+        wzsh_exit(0);
+    } else {
+        char target[MAX_PATH * 3];
+        const char *path_val = find_in_envp(new_env, "PATH");
+        int found = from_shebang ? find_script_interpreter(*command, path_val, target, sizeof(target))
+                                 : search_command_in_path(*command, path_val, 0, target, sizeof(target));
+        if (found == 0) {
+            rc = wzsh_execve(target, command, new_env);
+        } else {
+            errno = ENOENT;
+        }
+    }
+    int saved_errno = errno;
     free(new_env);
+    if (argv != (char **)argv_in) free(argv);
+    errno = saved_errno;
     return rc;
+}
+
+/*
+ * 外部の env コマンドへの呼び出しを、内蔵の env で代行できるか判定する。
+ * PATH=... を引数で渡すと、MSYS 製は "C:" のコロンで、ネイティブ製は ':' 区切りで解釈を誤る。
+ * 代行すれば、環境ブロックを作る時点で正しい形へ変換される。扱えない指定は本来の env に任せる。
+ */
+static int can_replace_external_env(const char *pathname, char *const argv[]) {
+    const char *leaf = pathname;
+    for (const char *p = pathname; *p; p++) if (*p == '/' || *p == '\\') leaf = p + 1;
+    if (_stricmp(leaf, "env") != 0 && _stricmp(leaf, "env.exe") != 0) return 0;
+    env_args_t args;
+    if (parse_env_args(argv, &args) != 0 || !argv[args.first_command]) return 0;
+    for (int i = args.first_assign; i < args.first_command; i++) {
+        if (strncmp(argv[i], "PATH=", 5) == 0) return 1;
+    }
+    return 0;
 }
 
 /*
@@ -788,13 +1063,22 @@ static void backslash_procsubst_paths(wchar_t *arg) {
 }
 
 /*
- * 外部 Win32 プログラム向けに、win-zsh だけが理解できる仮想パス引数 (/tmp/..., /dev/null) を実パスへ変換する。
+ * 外部 Win32 プログラム向けに、win-zsh だけが理解できる仮想パス引数 (/tmp/..., /dev/null, /dev/fd/N) を実パスへ変換する。
  * 戻り値は free() で解放する。
  */
-static wchar_t *translate_arg(const char *arg, int is_shell, int use_backslash) {
+static wchar_t *translate_arg(const char *arg, int is_shell, wzsh_exe_kind_t kind, int use_backslash) {
     int is_null = strcmp(arg, "/dev/null") == 0;
     int is_tmp = strcmp(arg, "/tmp") == 0 || strncmp(arg, "/tmp/", 5) == 0;
     if (is_shell) return wzsh_utf8_dup_wide(arg);
+    wchar_t *fd_name;
+    if (wzsh_translate_fd_arg(arg, kind, use_backslash, &fd_name) != 0 || fd_name) return fd_name;
+    if (wzsh_is_clipboard_path(arg)) {
+        wchar_t *file = wzsh_clipboard_make_arg(arg);
+        if (file && !use_backslash) {
+            for (wchar_t *p = file; *p; p++) if (*p == L'\\') *p = L'/';
+        }
+        return file;
+    }
     if (!is_null && !is_tmp) {
         wchar_t *plain = wzsh_utf8_dup_wide(arg);
         if (plain) backslash_procsubst_paths(plain);
@@ -823,17 +1107,29 @@ static wchar_t *make_argv0(const wchar_t *wapp, const char *arg0, int is_shell) 
     return w;
 }
 
+/*
+ * コマンドラインを argv へ分解せず、書かれたまま解釈するプログラムか判定する。
+ * cmd.exe の "for %i in (*)" や wsl.exe の "~" は、引用符が付くと意味が変わる。
+ */
+static int reads_raw_cmdline(const wchar_t *wapp) {
+    const wchar_t *leaf = wcsrchr(wapp, L'\\');
+    leaf = leaf ? leaf + 1 : wapp;
+    return _wcsicmp(leaf, L"cmd.exe") == 0 || _wcsicmp(leaf, L"wsl.exe") == 0 || is_wsl_launcher(wapp);
+}
+
 /* PE 実行ファイル用のコマンドラインを組み立てる */
-static int build_pe_cmdline(wstr_t *w, const wchar_t *wapp, char *const argv[], int is_shell) {
+static int build_pe_cmdline(wstr_t *w, const wchar_t *wapp, char *const argv[], int is_shell, wzsh_exe_kind_t kind) {
+    int raw = reads_raw_cmdline(wapp);
+    errno = ENOMEM;
     wchar_t *arg = make_argv0(wapp, argv[0], is_shell);
     for (int i = 1; arg; i++) {
-        wstr_put_arg(w, arg);
+        wstr_put_arg(w, arg, !raw && arg_needs_guard(arg), kind != WZSH_EXE_NATIVE);
         free(arg);
         if (!argv[0] || !argv[i]) return 0;
         wstr_putc(w, L' ');
-        arg = translate_arg(argv[i], is_shell, 0);
+        errno = ENOMEM;
+        arg = translate_arg(argv[i], is_shell, kind, 0);
     }
-    errno = ENOMEM;
     return -1;
 }
 
@@ -845,8 +1141,9 @@ static int build_batch_cmdline(wstr_t *w, const wchar_t *comspec, const wchar_t 
     wstr_puts(w, wapp);
     wstr_putc(w, L'"');
     for (int i = 1; argv[0] && argv[i]; i++) {
-        wchar_t *arg = translate_arg(argv[i], 0, 1);
-        if (!arg) { errno = ENOMEM; return -1; }
+        errno = ENOMEM;
+        wchar_t *arg = translate_arg(argv[i], 0, WZSH_EXE_NATIVE, 1);
+        if (!arg) return -1;
         wstr_putc(w, L' ');
         int rc = wstr_put_batch_arg(w, arg);
         free(arg);
@@ -891,20 +1188,60 @@ static void confirm_spawn(HANDLE hPipe) {
 }
 
 /*
+ * 互換層の補助プロセス (zsh.exe --winzsh-...) を、標準入出力だけを渡して起動する。
+ * 端末の Ctrl-C の対象にも、ジョブ制御の対象にもしない。失敗時は NULL と errno を返す。
+ */
+HANDLE wzsh_spawn_helper(wchar_t *cmdline, HANDLE hIn, HANDLE hOut) {
+    wzsh_broker_req_hdr_t *hdr = (wzsh_broker_req_hdr_t *)calloc(1, sizeof(*hdr));
+    uint32_t env_wchars = 0;
+    wchar_t *env_blk = wzsh_build_env_block(environ, &env_wchars);
+    HANDLE hPipe = NULL, hProcess = NULL;
+    DWORD pid = 0;
+    if (hdr && env_blk) {
+        hdr->op = WZSH_BROKER_REQ_SPAWN;
+        hdr->requester_pid = g_real_pid;
+        /*
+         * exec ラッパの識別子 (実在の PID) とも、先に起動した補助プロセスとも重ならない値にする。
+         * 同じ値だと、登録し直すときに先の Job が閉じる。PID は 4 の倍数であるため、4 で割っても重ならない。
+         */
+        static unsigned s_serial;
+        hdr->job_key = WZSH_HELPER_JOB_KEY | (((g_real_pid / 4) << 8 | (s_serial++ & 0xff)) & ~WZSH_HELPER_JOB_KEY);
+        hdr->new_group = 1;
+        hdr->h_stdin = (uint64_t)(uintptr_t)hIn;
+        hdr->h_stdout = (uint64_t)(uintptr_t)hOut;
+        wcsncpy(hdr->app_path, g_self_exe_w, 1023);
+        GetCurrentDirectoryW(1023, hdr->cwd);
+        hdr->cmdline_len = (uint32_t)wcslen(cmdline);
+        hdr->env_wchars = env_wchars;
+        hProcess = request_spawn(hdr, cmdline, env_blk, &pid, &hPipe);
+        if (hProcess) confirm_spawn(hPipe);
+    }
+    int saved = errno;
+    free(env_blk);
+    free(hdr);
+    errno = saved;
+    return hProcess;
+}
+
+/*
  * 外部プロセスを走らせ、その終了をもって自身も終了する (Win32 には exec が無いため、
  * クローンされた zsh 自身がラッパとして残り、PID と終了状態を代表する)。
  */
-static void __attribute__((noreturn)) run_as_exec_wrapper(HANDLE hChild, DWORD child_pid, int new_group, HANDLE hPipe,
+static void __attribute__((noreturn)) run_as_exec_wrapper(HANDLE hChild, DWORD child_pid,
+                                                          const wzsh_broker_req_hdr_t *hdr, HANDLE hPipe,
                                                           wzsh_fd_type_t feed_type, HANDLE hFeed) {
     /* 停止状態の子が動き出す前に対応関係を公開する。zsh が起動した場合はこの値で自分のスロットを見つける */
     wzsh_shm_lock();
     wzsh_proc_slot_t *slot = wzsh_shm_find_proc(g_my_pid);
     if (slot) {
         slot->win32_exec_pid = child_pid;
-        slot->exec_new_group = new_group;
+        slot->exec_new_group = (int)hdr->new_group;
         slot->exec_is_shell = 0;
         slot->caught_sigs = 0;
+        /* 入力待ちの間に動いたトラップからの exec では、待ち終えた記録が付かない */
+        slot->terminal_reads = 0;
         slot->suspended_pid = 0;
+        wzsh_limits_export(slot);
     }
     uint64_t pending = slot ? slot->pending_sigs & ~slot->ignored_sigs : 0;
     wzsh_shm_unlock();
@@ -913,16 +1250,33 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(HANDLE hChild, DWORD c
         if (((pending >> sig) & 1ULL) && sig != SIGCHLD) wzsh_kill((pid_t)g_my_pid, sig);
     }
 
-    /* パイプの相手に EOF / SIGPIPE が即座に伝わるよう、ラッパ側の FD をすべて閉じる */
+    wzsh_lock_keep_for_exec();
+    /*
+     * パイプの相手に EOF / SIGPIPE が即座に伝わるよう、ラッパ側の FD をすべて閉じる。例外は次の 2 つである。
+     * クリップボードを使う場合は、終了後の反映とその失敗の報告に要る FD を残す。
+     * ソケットは、外部プログラムが最後の持ち主として終了すると接続が RST で切れるため、
+     * プログラムの終了まで持ち続け、自身の終了処理 (wzsh_socket_close_all) で閉じる。
+     */
+    int keep_stderr = wzsh_clipboard_has_writer() || wzsh_clipboard_has_args();
     for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
-        if (g_fd_meta[fd].type != WZSH_FD_NONE) wzsh_close(fd);
+        if (wzsh_clipboard_is_writer(fd) || (fd == 2 && keep_stderr)) continue;
+        int keep = g_fd_meta[fd].type == WZSH_FD_SOCKET && !g_fd_meta[fd].cloexec;
+        if (g_fd_meta[fd].type != WZSH_FD_NONE && !keep) wzsh_close(fd);
     }
 
+    wzsh_stack_release_unused();
     confirm_spawn(hPipe);
     if (hFeed) wzsh_device_feed_run(feed_type, hFeed, hChild);
-    WaitForSingleObject(hChild, INFINITE);
+    int limit_sig = wzsh_limits_wait_child(hChild, hdr->cpu_limit_100ns);
+    wzsh_finish_fd_args();
     DWORD exit_code = 0;
     GetExitCodeProcess(hChild, &exit_code);
+    if (limit_sig) {
+        exit_code = 128 + (DWORD)limit_sig;
+        wzsh_shm_lock();
+        if (slot && slot->pid == g_my_pid) slot->term_sig = limit_sig;
+        wzsh_shm_unlock();
+    }
     add_process_times(hChild, &s_children_utime, &s_children_stime);
     CloseHandle(hChild);
     exit_with_code(exit_code);
@@ -945,7 +1299,10 @@ static void fill_spawn_request(wzsh_broker_req_hdr_t *hdr, const wchar_t *app) {
     hdr->h_stdin  = encode_fd_for_broker(0);
     hdr->h_stdout = encode_fd_for_broker(1);
     hdr->h_stderr = encode_fd_for_broker(2);
-    wcsncpy(hdr->app_path, app, 1023);
+    /* Broker の作業フォルダは要求元と異なるため、相対パス (./tool など) は絶対パスにして渡す */
+    DWORD full_len = GetFullPathNameW(app, 1024, hdr->app_path, NULL);
+    if (full_len == 0 || full_len >= 1024) wcsncpy(hdr->app_path, app, 1023);
+    wzsh_limits_fill_spawn(hdr, _wcsicmp(app, g_self_exe_w) == 0);
     GetCurrentDirectoryW(1023, hdr->cwd);
     for (int fd = 3; fd < WZSH_MAX_FDS && hdr->extra_handle_count < WZSH_BROKER_MAX_HANDLES; fd++) {
         if (g_fd_meta[fd].type == WZSH_FD_NONE || g_fd_meta[fd].cloexec) continue;
@@ -974,6 +1331,8 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     if (strcmp(pathname, "/usr/bin/env") == 0 || strcmp(pathname, "/bin/env") == 0) {
         return exec_builtin_env(argv, envp ? envp : environ, depth > 0);
     }
+    /* コマンドが見つからない場合などは、エラー表示を含めて本来の env に任せる */
+    if (can_replace_external_env(pathname, argv)) exec_builtin_env(argv, envp ? envp : environ, 0);
 
     wchar_t wapp[MAX_PATH * 2];
     int is_batch = 0, is_pe = 0;
@@ -1026,6 +1385,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
 
     wchar_t wexec_app[MAX_PATH * 2];
     wstr_t cmdline = {0};
+    wzsh_exe_kind_t kind = WZSH_EXE_NATIVE;
     int built;
     if (is_batch) {
         if (!GetEnvironmentVariableW(L"COMSPEC", wexec_app, MAX_PATH * 2)) {
@@ -1036,16 +1396,20 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
         wcscpy(wexec_app, wapp);
         const wchar_t *leaf = wcsrchr(wapp, L'\\');
         int is_shell = _wcsicmp(wapp, g_self_exe_w) == 0 || (leaf && _wcsicmp(leaf + 1, L"zsh.exe") == 0);
-        built = build_pe_cmdline(&cmdline, wapp, argv, is_shell);
+        if (!is_shell && !reads_raw_cmdline(wapp)) kind = wzsh_classify_executable(wapp);
+        wzsh_note_script_arg(wapp, argv);
+        built = build_pe_cmdline(&cmdline, wapp, argv, is_shell, kind);
     }
     if (built != 0 || cmdline.len >= WZSH_CMDLINE_MAX) {
         /* 途中で切り詰めて別の意味のコマンドを実行しないよう、上限超過は明示的に失敗させる */
-        if (built == 0) errno = E2BIG;
+        int err = built == 0 ? E2BIG : errno;
         free(cmdline.buf);
+        wzsh_finish_fd_args();
+        errno = err;
         return -1;
     }
 
-    fflush(NULL);
+    wzsh_stdio_flush_before_fork();
     wzsh_broker_req_hdr_t hdr;
     fill_spawn_request(&hdr, wexec_app);
     wzsh_fd_type_t feed_type = g_fd_meta[0].type;
@@ -1058,6 +1422,8 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     hdr.env_wchars = env_wchars;
     DWORD child_pid = 0;
     HANDLE hPipe = NULL;
+    if (_wcsicmp(hdr.app_path, g_self_exe_w) != 0) wzsh_console_prepare_for_program();
+    wzsh_pty_hand_over_stdio();
     HANDLE hChild = request_spawn(&hdr, cmdline.buf, env_blk, &child_pid, &hPipe);
     int saved_errno = errno;
     free(cmdline.buf);
@@ -1065,13 +1431,15 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     if (hFeed) CloseHandle(hFeedRead);
     if (!hChild) {
         if (hFeed) CloseHandle(hFeed);
+        wzsh_finish_fd_args();
         errno = saved_errno;
         return -1;
     }
-    run_as_exec_wrapper(hChild, child_pid, (int)hdr.new_group, hPipe, feed_type, hFeed);
+    run_as_exec_wrapper(hChild, child_pid, &hdr, hPipe, feed_type, hFeed);
 }
 
 int wzsh_execve(const char *pathname, char *const argv[], char *const envp[]) {
+    wzsh_console_return_input();
     return execve_depth(pathname, argv, envp, 0);
 }
 
@@ -1111,7 +1479,7 @@ pid_t wzsh_waitpid(pid_t pid, int *status, int options) {
         int encoded_status = 0;
 
         wzsh_shm_lock();
-        for (int i = 0; i < WZSH_MAX_PROCS; i++) {
+        for (int i = 0; i < g_shm->procs_used; i++) {
             wzsh_proc_slot_t *slot = &g_shm->procs[i];
             if (!match_wait_target(slot, pid)) continue;
             has_matching_child = 1;
@@ -1146,11 +1514,12 @@ pid_t wzsh_waitpid(pid_t pid, int *status, int options) {
         if (found_pid > 0) {
             /* 終了済みなら直接追跡配列からも除去 */
             if (WIFEXITED(encoded_status) || WIFSIGNALED(encoded_status)) {
-                for (int i = 0; i < WZSH_MAX_DIRECT_CHILDREN; i++) {
+                s_last_waited = (DWORD)found_pid;
+                wzsh_console_reset_after_child();
+                for (int i = 0; i < g_children_used; i++) {
                     if (g_children[i].pid == (DWORD)found_pid) {
                         remember_reaped_child((DWORD)found_pid, g_children[i].hProcess);
-                        g_children[i].hProcess = NULL;
-                        g_children[i].pid = 0;
+                        forget_direct_child(i);
                     }
                 }
             }
@@ -1171,7 +1540,7 @@ pid_t wzsh_waitpid(pid_t pid, int *status, int options) {
         HANDLE waits[64];
         DWORD wcnt = 0;
         if (g_my_sig_event) waits[wcnt++] = g_my_sig_event;
-        for (int i = 0; i < WZSH_MAX_DIRECT_CHILDREN && wcnt < 64; i++) {
+        for (int i = 0; i < g_children_used && wcnt < 64; i++) {
             if (g_children[i].pid != 0 && g_children[i].hProcess) {
                 waits[wcnt++] = g_children[i].hProcess;
             }

@@ -1,0 +1,6 @@
+name=zsh/win/watch
+link=static
+load=no
+
+objects="winwatch.o"
+autofeatures="b:zfswatch"

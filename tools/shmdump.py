@@ -39,6 +39,13 @@ class Slot(C.Structure):
         ("fifo_waiting", C.c_int),
         ("utime", C.c_uint64),
         ("stime", C.c_uint64),
+        ("rlimits", C.c_uint64 * 20),
+        ("start_time", C.c_uint64),
+        ("write_status", C.c_uint64),
+        ("write_tid", W.DWORD),
+        ("write_seq", W.LONG),
+        ("terminal_reads", W.LONG),
+        ("stdio_ptys", C.c_int * 3),
     ]
 
 
@@ -72,15 +79,24 @@ class Shm(C.Structure):
         ("root_pid", W.DWORD),
         ("console_owner_pid", W.DWORD),
         ("fg_pgid", W.DWORD),
+        ("input_discards", W.LONG),
         ("sentinel", C.c_uint64),
         ("broker_pid", W.DWORD),
+        ("console_tio_ready", C.c_int),
+        ("console_tio", Termios),
         ("broker_pipe", C.c_wchar * 128),
         ("shm_name", C.c_wchar * 128),
-        ("procs", Slot * 512),
         ("pty_serial", C.c_uint32),
         ("ptys", Pty * 16),
+        ("procs_used", W.LONG),
+        ("procs_committed", W.LONG),
+        ("procs", Slot * 0),
     ]
 
+
+# WZSH_MAX_PROCS と同じ値
+MAX_PROCS = 16384
+MAGIC = 0x575A0000 ^ (C.sizeof(Shm) + MAX_PROCS * C.sizeof(Slot))
 
 k32 = C.WinDLL("kernel32", use_last_error=True)
 k32.OpenFileMappingW.restype = W.HANDLE
@@ -119,13 +135,14 @@ def dump(root):
     if not h:
         return
     shm = C.cast(k32.MapViewOfFile(h, 4, 0, 0, 0), C.POINTER(Shm)).contents
-    if shm.magic != 0x575A0000 ^ C.sizeof(Shm):
+    if shm.magic != MAGIC:
         print(f"== shm root={root}: 構造体の定義が zsh.exe と異なるため表示できない")
         return
     print(
         f"== shm root={root} lock={shm.lock} console={shm.console_owner_pid} fg={shm.fg_pgid}"
     )
-    for s in shm.procs:
+    slots = (Slot * shm.procs_used).from_address(C.addressof(shm) + Shm.procs.offset)
+    for s in slots:
         if s.in_use:
             print(
                 f"  pid={s.pid} ppid={s.ppid} pgid={s.pgid} exec={s.win32_exec_pid} {STATES.get(s.state)}"

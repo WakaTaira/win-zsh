@@ -4,9 +4,8 @@
  * RtlCloneUserProcess で生成された子プロセスに代わり、正規の Win32 プロセスとして
  * CreateProcessW (PROC_THREAD_ATTRIBUTE_HANDLE_LIST) と Job Object 管理を遂行する。
  */
-#include "winzsh_internal.h"
+#include "winzsh_socket_rpc.h"
 
-#define WZSH_MAX_JOBS_MAP 256
 #define WZSH_CONSOLE_IN_SENTINEL  0xFFFFFFFFFFFFFFFEULL
 #define WZSH_CONSOLE_OUT_SENTINEL 0xFFFFFFFFFFFFFFFFULL
 
@@ -15,10 +14,12 @@ typedef struct {
     HANDLE hJob;
 } broker_job_entry_t;
 
-static broker_job_entry_t s_jobs[WZSH_MAX_JOBS_MAP];
+static broker_job_entry_t *s_jobs;
+static int s_jobs_cap;
 static CRITICAL_SECTION s_jobs_lock;
 static HANDLE s_broker_conin = INVALID_HANDLE_VALUE;
 static HANDLE s_broker_conout = INVALID_HANDLE_VALUE;
+static volatile BOOL s_console_lost = FALSE;
 
 /* セッション内の全 zsh プロセス終了を検知して Broker を自動終了する監視スレッド */
 static DWORD WINAPI sentinel_watcher_thread(LPVOID param) {
@@ -29,14 +30,39 @@ static DWORD WINAPI sentinel_watcher_thread(LPVOID param) {
         /* センチネルパイプが開いている間は待機 */
     }
     CloseHandle(hSentRead);
+    wzsh_follow_drain();
     ExitProcess(0);
     return 0;
 }
 
-/* Broker 自身が Ctrl-C で強制終了しないよう無視ハンドラを設定する */
+/*
+ * 端末が閉じた後に起動するプログラムへ渡す標準入出力を用意する。Unix で端末を失ったときと同じく、
+ * 入力は直ちに終端となり、出力は失敗する。古いハンドルは起動処理中のスレッドが使っているため閉じない。
+ */
+static void replace_lost_console(void) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE in_read, in_write, out_read, out_write;
+    if (CreatePipe(&in_read, &in_write, &sa, 0)) {
+        CloseHandle(in_write);
+        s_broker_conin = in_read;
+    }
+    if (CreatePipe(&out_read, &out_write, &sa, 0)) {
+        CloseHandle(out_read);
+        s_broker_conout = out_write;
+    }
+}
+
+/*
+ * Ctrl-C では終了しない。端末が閉じられたときは、ハンドラから戻ると OS に終了させられるため、
+ * 端末から離れてスレッドだけを終える。Broker が残らないと、disown したジョブが以後コマンドを起動できず、
+ * 別の端末からシグナルを送ることもできなくなる。全 zsh が終われば sentinel_watcher_thread が終了させる。
+ */
 static BOOL WINAPI broker_ctrl_handler(DWORD ctrl_type) {
-    (void)ctrl_type;
-    return TRUE;
+    if (ctrl_type != CTRL_CLOSE_EVENT) return TRUE;
+    s_console_lost = TRUE;
+    replace_lost_console();
+    FreeConsole();
+    ExitThread(0);
 }
 
 /* 中にプロセスが残っていない Job であるか判定する */
@@ -49,15 +75,49 @@ static BOOL is_job_empty(HANDLE hJob) {
 }
 
 /*
- * Job の寿命と中のプロセスの寿命を結び付けるか、切り離す。
- * 結び付けている間は、Broker が消えて Job が閉じると中のプロセスも終了する。
+ * 起動するプログラム用の Job を作る。資源制限がある場合は、抜け出して制限を逃れることも禁じる。
+ * Job の寿命は中のプロセスと結び付けておく。Broker が消えて Job が閉じると中のプロセスも終了する。
  */
-static void tie_job_lifetime(HANDLE hJob, BOOL tied) {
+static HANDLE create_job(const wzsh_broker_req_hdr_t *hdr) {
+    HANDLE hJob = CreateJobObjectW(NULL, NULL);
+    if (!hJob) return NULL;
+    DWORD flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!hdr->cpu_limit_100ns && !hdr->memory_limit) flags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    if (wzsh_job_set_limits(hJob, flags, hdr->cpu_limit_100ns, hdr->memory_limit) == 0) return hJob;
+    CloseHandle(hJob);
+    return NULL;
+}
+
+/* Job の寿命を中のプロセスから切り離す。設定済みの資源制限は残す */
+static void untie_job(HANDLE hJob) {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
-    ZeroMemory(&jeli, sizeof(jeli));
-    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-    if (tied) jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!QueryInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli), NULL)) return;
+    jeli.BasicLimitInformation.LimitFlags &= ~(DWORD)JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+}
+
+/* 空になった Job と、key が同じ古い Job を閉じる。閉じた後の空き位置を返し、無ければ -1 を返す */
+static int sweep_jobs(DWORD key, BOOL close_empty) {
+    int free_idx = -1;
+    for (int i = 0; i < s_jobs_cap; i++) {
+        if (s_jobs[i].hJob && (s_jobs[i].key == key || (close_empty && is_job_empty(s_jobs[i].hJob)))) {
+            CloseHandle(s_jobs[i].hJob);
+            s_jobs[i].hJob = NULL;
+        }
+        if (!s_jobs[i].hJob && free_idx < 0) free_idx = i;
+    }
+    return free_idx;
+}
+
+/* 登録表を倍に広げ、最初の空き位置を返す。広げられなければ -1 を返す */
+static int grow_jobs(void) {
+    int old = s_jobs_cap, grown = old ? old * 2 : 64;
+    void *moved = realloc(s_jobs, (size_t)grown * sizeof(*s_jobs));
+    if (!moved) return -1;
+    s_jobs = moved;
+    ZeroMemory(s_jobs + old, (size_t)(grown - old) * sizeof(*s_jobs));
+    s_jobs_cap = grown;
+    return old;
 }
 
 /*
@@ -67,19 +127,15 @@ static void tie_job_lifetime(HANDLE hJob, BOOL tied) {
 static void register_job(DWORD key, HANDLE hJob) {
     if (!hJob) return;
     EnterCriticalSection(&s_jobs_lock);
-    int free_idx = -1;
-    for (int i = 0; i < WZSH_MAX_JOBS_MAP; i++) {
-        if (s_jobs[i].hJob && (s_jobs[i].key == key || is_job_empty(s_jobs[i].hJob))) {
-            CloseHandle(s_jobs[i].hJob);
-            s_jobs[i].hJob = NULL;
-        }
-        if (!s_jobs[i].hJob && free_idx < 0) free_idx = i;
-    }
+    /* 空の Job を探すには Job ごとの問い合わせが要るため、表が埋まったときだけ行う */
+    int free_idx = sweep_jobs(key, FALSE);
+    if (free_idx < 0) free_idx = sweep_jobs(key, TRUE);
+    if (free_idx < 0) free_idx = grow_jobs();
     if (free_idx >= 0) {
         s_jobs[free_idx].key = key;
         s_jobs[free_idx].hJob = hJob;
     } else {
-        tie_job_lifetime(hJob, FALSE);
+        untie_job(hJob);
         CloseHandle(hJob);
     }
     LeaveCriticalSection(&s_jobs_lock);
@@ -87,8 +143,8 @@ static void register_job(DWORD key, HANDLE hJob) {
 
 static void untie_registered_job(DWORD key) {
     EnterCriticalSection(&s_jobs_lock);
-    for (int i = 0; i < WZSH_MAX_JOBS_MAP; i++) {
-        if (s_jobs[i].hJob && s_jobs[i].key == key) tie_job_lifetime(s_jobs[i].hJob, FALSE);
+    for (int i = 0; i < s_jobs_cap; i++) {
+        if (s_jobs[i].hJob && s_jobs[i].key == key) untie_job(s_jobs[i].hJob);
     }
     LeaveCriticalSection(&s_jobs_lock);
 }
@@ -123,7 +179,7 @@ static DWORD suspend_or_resume_job(HANDLE hJob, BOOL suspend) {
 static DWORD apply_job_operation(DWORD key, uint32_t op, int sig) {
     DWORD err = ERROR_NOT_FOUND;
     EnterCriticalSection(&s_jobs_lock);
-    for (int i = 0; i < WZSH_MAX_JOBS_MAP; i++) {
+    for (int i = 0; i < s_jobs_cap; i++) {
         if (!s_jobs[i].hJob || s_jobs[i].key != key) continue;
         if (op == WZSH_BROKER_REQ_KILL) {
             err = TerminateJobObject(s_jobs[i].hJob, 128 + (UINT)sig) ? 0 : GetLastError();
@@ -250,9 +306,8 @@ static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
     LPPROC_THREAD_ATTRIBUTE_LIST attrList =
         (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attrSize);
     InitializeProcThreadAttributeList(attrList, 2, 0, &attrSize);
-    HANDLE hJob = CreateJobObjectW(NULL, NULL);
+    HANDLE hJob = create_job(hdr);
     if (hJob) {
-        tie_job_lifetime(hJob, TRUE);
         UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &hJob, sizeof(hJob), NULL, NULL);
     }
     if (hCount > 0) {
@@ -279,7 +334,12 @@ static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
     if (hdr->new_group) {
         flags |= CREATE_NEW_PROCESS_GROUP;
     }
-    BOOL ok = CreateProcessW(
+    flags |= hdr->priority_class;
+    /* 端末を失った後は、起動するコマンドごとにウィンドウが開かないようにする */
+    if (s_console_lost) flags |= CREATE_NO_WINDOW;
+    /* 指定された制限を課せない場合は、制限の無いまま走らせずに失敗させる */
+    BOOL unlimited = !hdr->cpu_limit_100ns && !hdr->memory_limit;
+    BOOL ok = (hJob || unlimited) && CreateProcessW(
         hdr->app_path[0] ? hdr->app_path : NULL,
         cmdline,
         NULL, NULL,
@@ -335,19 +395,33 @@ static void receive_spawn_request(HANDLE hPipe, const wzsh_broker_req_hdr_t *hdr
     free(env_blk);
 }
 
+/* 起動するプログラムが zsh であるか。execve() が引数の変換を決めるときと同じく、ファイル名で判断する */
+static int is_shell_path(const wchar_t *path) {
+    const wchar_t *leaf = wcsrchr(path, L'\\');
+    return _wcsicmp(leaf ? leaf + 1 : path, L"zsh.exe") == 0;
+}
+
 /*
  * 要求元から開始の合図を受け取り、停止状態のプロセスを走らせる。
  * 合図の前に要求元が消えた場合は、起こす者のいないプロセスを残さず終了させる。
  */
-static void start_when_confirmed(HANDLE hPipe, HANDLE hProcess, DWORD key) {
+static void start_when_confirmed(HANDLE hPipe, HANDLE hProcess, HANDLE hWrapper, const wzsh_broker_req_hdr_t *hdr) {
     char go;
-    if (read_exact(hPipe, &go, sizeof(go))) {
+    if (hWrapper && read_exact(hPipe, &go, sizeof(go))) {
+        untie_registered_job(hdr->job_key);
         g_NtResumeProcess(hProcess);
-        untie_registered_job(key);
-    } else {
-        TerminateProcess(hProcess, 1);
+        if (hdr->job_key & WZSH_HELPER_JOB_KEY) {
+            /* 補助プロセスは、起動した zsh より長く動いてよい。標準入力の EOF で自ら終わる */
+            CloseHandle(hWrapper);
+            CloseHandle(hProcess);
+            return;
+        }
+        wzsh_follow_wrapper(hWrapper, hProcess, hdr->job_key, is_shell_path(hdr->app_path));
+        return;
     }
+    TerminateProcess(hProcess, 1);
     CloseHandle(hProcess);
+    if (hWrapper) CloseHandle(hWrapper);
 }
 
 /*
@@ -357,7 +431,12 @@ static void start_when_confirmed(HANDLE hPipe, HANDLE hProcess, DWORD key) {
 static DWORD WINAPI serve_client_thread(LPVOID param) {
     HANDLE hPipe = (HANDLE)param;
     wzsh_broker_req_hdr_t hdr;
-    if (read_exact(hPipe, &hdr, sizeof(hdr))) {
+    BOOL received = read_exact(hPipe, &hdr, sizeof(hdr));
+    if (received && hdr.op == WZSH_BROKER_REQ_SOCKET) {
+        wzsh_socket_broker_serve(hPipe, hdr.requester_pid);
+        FlushFileBuffers(hPipe);
+        DisconnectNamedPipe(hPipe);
+    } else if (received) {
         wzsh_broker_resp_t resp;
         ZeroMemory(&resp, sizeof(resp));
         HANDLE hProcess = NULL;
@@ -366,10 +445,13 @@ static DWORD WINAPI serve_client_thread(LPVOID param) {
         } else {
             resp.win32_err = apply_job_operation(hdr.job_key, hdr.op, hdr.sig);
         }
+        /* 要求元は応答を待っているため、ここで開けば PID が別のプロセスを指すことはない */
+        HANDLE hWrapper = hProcess ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                                 hdr.requester_pid) : NULL;
         DWORD written = 0;
         WriteFile(hPipe, &resp, sizeof(resp), &written, NULL);
         FlushFileBuffers(hPipe);
-        if (hProcess) start_when_confirmed(hPipe, hProcess, hdr.job_key);
+        if (hProcess) start_when_confirmed(hPipe, hProcess, hWrapper, &hdr);
         DisconnectNamedPipe(hPipe);
     }
     CloseHandle(hPipe);
@@ -384,9 +466,12 @@ static HANDLE create_broker_pipe_instance(const wchar_t *pipe_name) {
 
 /* Spawn Broker メインループ */
 int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
-    /* 「Ctrl-C を無視する」設定は起動したコマンドへ継承されるため、親から受け継いでいても解除する */
-    SetConsoleCtrlHandler(NULL, FALSE);
+    /*
+     * 「Ctrl-C を無視する」設定は起動したコマンドへ継承されるため、親から受け継いでいても解除する。
+     * 解除した瞬間の Ctrl-C で終了しないよう、自分のハンドラを先に登録する。
+     */
     SetConsoleCtrlHandler(broker_ctrl_handler, TRUE);
+    SetConsoleCtrlHandler(NULL, FALSE);
     InitializeCriticalSection(&s_jobs_lock);
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -430,7 +515,7 @@ HANDLE wzsh_broker_connect(void) {
             return INVALID_HANDLE_VALUE;
         }
         if (err == ERROR_FILE_NOT_FOUND && !wzsh_is_win32_pid_alive(g_shm->broker_pid)) return INVALID_HANDLE_VALUE;
-        if (err == ERROR_FILE_NOT_FOUND || !WaitNamedPipeW(g_shm->broker_pipe, 50)) Sleep(1);
+        if (err == ERROR_FILE_NOT_FOUND || !WaitNamedPipeW(g_shm->broker_pipe, 50)) wzsh_wait_poll_tick(0);
     }
 }
 

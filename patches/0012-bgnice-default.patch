@@ -1,0 +1,24 @@
+0012-bgnice-default
+
+BG_NICE を既定で無効にする。Windows の優先度クラスは厳密な優先順であり、CPU が埋まっている間、
+優先度を下げた '&' のジョブは全く進まなくなる (Linux の nice 5 は割り当てが減るだけで済む)。
+
+  Src/options.c  +5 -0
+
+diff --git a/Src/options.c b/Src/options.c
+index a1863174d..8e021b330 100644
+--- a/Src/options.c
++++ b/Src/options.c
+@@ -100,7 +100,12 @@ static struct optname optns[] = {
+ {{NULL, "bashautolist",	      0},                        BASHAUTOLIST},
+ {{NULL, "bashrematch",	      0},			 BASHREMATCH},
+ {{NULL, "beep",		      OPT_ALL},			 BEEP},
++#ifdef _WIN32
++/* off by default: a lower priority class gets no CPU time at all on a busy system */
++{{NULL, "bgnice",	      OPT_EMULATE},BGNICE},
++#else
+ {{NULL, "bgnice",	      OPT_EMULATE|OPT_NONBOURNE},BGNICE},
++#endif
+ {{NULL, "braceccl",	      OPT_EMULATE},		 BRACECCL},
+ {{NULL, "bsdecho",	      OPT_EMULATE|OPT_SH},	 BSDECHO},
+ {{NULL, "caseglob",	      OPT_ALL},			 CASEGLOB},

@@ -9,6 +9,8 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 # 別の版を試すときは -DZSH_UPSTREAM_DIR=... で差し替える (scripts/sync_upstream.py try が使う)
 set(ZSH_UPSTREAM_DIR "${CMAKE_SOURCE_DIR}/upstream/zsh" CACHE PATH "パッチ適用済みの本家 zsh ソース")
 set(WIN32_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/win32/include")
+# win-zsh 専用のモジュール (構成は本家と同じ Src/<分類>/*.mdd)
+set(WIN32_MODULE_DIR "${CMAKE_SOURCE_DIR}/win32/modules")
 set(GEN_DIR "${CMAKE_BINARY_DIR}/generated")
 set(SHARE_FN_DIR "${CMAKE_BINARY_DIR}/share/zsh/functions")
 
@@ -19,6 +21,7 @@ execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/gen_zsh_code.py"
             --zsh-root "${ZSH_UPSTREAM_DIR}"
             --win32-inc "${WIN32_INCLUDE_DIR}"
+            --extra-root "${WIN32_MODULE_DIR}"
             --out-dir "${GEN_DIR}"
             --share-dir "${SHARE_FN_DIR}"
             --cc "${CMAKE_C_COMPILER}"
@@ -50,10 +53,12 @@ target_include_directories(zsh BEFORE PRIVATE
     "${GEN_DIR}/Src/Builtins"
     "${GEN_DIR}/Src/Modules"
     "${GEN_DIR}/Src/Zle"
+    "${GEN_DIR}/Src/Win"
     "${ZSH_UPSTREAM_DIR}/Src"
     "${ZSH_UPSTREAM_DIR}/Src/Builtins"
     "${ZSH_UPSTREAM_DIR}/Src/Modules"
     "${ZSH_UPSTREAM_DIR}/Src/Zle"
+    "${WIN32_MODULE_DIR}/Src/Win"
 )
 
 target_compile_definitions(zsh PRIVATE
@@ -71,7 +76,8 @@ target_compile_options(zsh PRIVATE
 )
 
 target_link_options(zsh PRIVATE
-    -Xlinker --stack=8388608,8388608
+    # 主スタックの全域コミットは起動時に自分で行う (shim_stack.c)
+    -Xlinker --stack=8388608,65536
 )
 
 target_link_libraries(zsh PRIVATE

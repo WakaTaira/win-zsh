@@ -208,24 +208,27 @@ void wzsh_pty_on_close(int fd) {
     if (p && p->owner_pid == g_my_pid) p->id = 0;
 }
 
-/* exec で起動された zsh の標準入出力が擬似端末であるかをパイプ名から判定し、端末として登録し直す */
-void wzsh_pty_adopt_stdio(void) {
-    struct { FILE_NAME_INFO info; WCHAR rest[256]; } name;
+/* exec の前に呼ぶ。標準入出力のうち擬似端末であるものを、exec 先の zsh へ伝える */
+void wzsh_pty_hand_over_stdio(void) {
+    if (!g_my_slot) return;
     for (int fd = 0; fd <= 2; fd++) {
-        if (g_fd_meta[fd].type != WZSH_FD_PIPE) continue;
-        ZeroMemory(&name, sizeof(name));
-        if (!GetFileInformationByHandleEx(wzsh_fd_get_handle(fd), FileNameInfo, &name,
-                                          sizeof(name) - sizeof(WCHAR))) {
-            continue;
-        }
-        unsigned long root = 0;
-        int id = 0;
-        if (swscanf(name.info.FileName, PTY_PIPE_PREFIX L"%lu-%d-", &root, &id) != 2) continue;
-        if (root != g_shm->root_pid || !pty_find(id)) continue;
+        g_my_slot->stdio_ptys[fd] = g_fd_meta[fd].type == WZSH_FD_PTY_SLAVE ? g_fd_meta[fd].pty_id : 0;
+    }
+}
+
+/*
+ * exec で起動された zsh の標準入出力のうち、擬似端末であるものを端末として登録し直す。
+ * パイプの名前からは判定しない。他のプロセスが読み取りを待っている間、名前の照会が戻らないためである。
+ */
+void wzsh_pty_adopt_stdio(void) {
+    for (int fd = 0; fd <= 2; fd++) {
+        int id = g_my_slot ? g_my_slot->stdio_ptys[fd] : 0;
+        if (!id || g_fd_meta[fd].type != WZSH_FD_PIPE || !pty_find(id)) continue;
 
         pty_local_t *l = &s_local[id % WZSH_MAX_PTYS];
         l->id = id;
-        HANDLE *end = wcsstr(name.info.FileName, L"-in") ? &l->slave_read : &l->slave_write;
+        /* 端末の FD は、標準入力なら読み取り側、それ以外なら書き込み側のハンドルになっている */
+        HANDLE *end = fd == 0 ? &l->slave_read : &l->slave_write;
         if (!*end) *end = dup_inheritable(wzsh_fd_get_handle(fd));
         g_fd_meta[fd].type = WZSH_FD_PTY_SLAVE;
         g_fd_meta[fd].pty_id = id;
@@ -454,13 +457,10 @@ ssize_t wzsh_pty_slave_read(int fd, void *buf, size_t count) {
 /* スレーブ側の write()。出力変換はマスターが読むときに行うため、ここではそのまま送る */
 ssize_t wzsh_pty_slave_write(int fd, const void *buf, size_t count) {
     pty_local_t *l = local_find(g_fd_meta[fd].pty_id);
-    DWORD written = 0;
-    if (!l || !l->slave_write ||
-        !WriteFile(l->slave_write, buf, (DWORD)(count > 0x7fffffff ? 0x7fffffff : count), &written, NULL)) {
-        errno = EIO;
-        return -1;
-    }
-    return (ssize_t)written;
+    if (!l || !l->slave_write) { errno = EIO; return -1; }
+    ssize_t written = wzsh_pipe_write(fd, l->slave_write, buf, count);
+    if (written < 0 && errno != EINTR) errno = EIO;
+    return written;
 }
 
 /* poll()/FIONREAD 用: 読み取り可能なバイト数を返す。切断されている場合は -1 を返す */

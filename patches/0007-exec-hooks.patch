@@ -1,14 +1,28 @@
 0007-exec-hooks
 
 プロセス置換に名前付きパイプを使い、組み込みコマンドだけのループでもシグナルを受け取る。
+変数 STTY の適用には、端末設定を共有する組み込みの stty を使う。
+外部コマンドの代わりをする組み込みは、外部コマンドと同じく fork して実行し、前置した変数を渡す。
 
-  Src/exec.c  +8 -0
+  Src/exec.c  +32 -3
 
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..e4726cde3 100644
+index 5b4370441..fc5110f73 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
-@@ -1426,6 +1434,10 @@ execlist(Estate state, int dont_change_job, int exiting)
+@@ -703,7 +704,11 @@ execute(LinkList args, int flags, int defpath)
+     if ((s = STTYval) && *s && ttystrname) {
+ 	Eprog prog;
+ 	char *t, *sttycmd[] = {
++#ifdef _WIN32
++	    "builtin stty",	/* external ones do not know our terminal */
++#else
+ 	    "command stty",
++#endif
+ 	    s,
+ 	    isatty(0) ? NULL : "<",
+ 	    ttystrname,
+@@ -1426,6 +1439,10 @@ execlist(Estate state, int dont_change_job, int exiting)
  	int donedebug;
  	int this_donetrap = 0;
  	this_noerrexit = 0;
@@ -19,7 +33,71 @@ index 5b4370441..e4726cde3 100644
  
  	ltype = WC_LIST_TYPE(code);
  	csp = cmdsp;
-@@ -5008,7 +5030,11 @@ getoutputfile(char *cmd, char **eptr)
+@@ -2935,6 +2952,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+     int fil, dfil, is_cursh = 0, do_exec = 0, redir_err = 0, i;
+     int nullexec = 0, magic_assign = 0, forked = 0, old_lastval;
+     int is_shfunc = 0, is_builtin = 0, is_exec = 0, use_defpath = 0;
++    int is_tool = 0, fork_tool = 0;
+     /* Various flags to the command. */
+     int cflags = 0, orig_cflags = 0, checked = 0, oautocont = -1;
+     FILE *oxtrerr = xtrerr, *newxtrerr = NULL;
+@@ -3638,6 +3656,16 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+ 
+     /* This is nonzero if the command is a current shell procedure? */
+     is_cursh = (is_builtin || is_shfunc || nullexec || type >= WC_CURSH);
++#ifdef _WIN32
++    /*
++     * Our own versions of external tools behave like the external ones:
++     * a process of their own for job control and time, exported variables.
++     */
++    if (is_builtin) {
++	is_tool = wzsh_tool_is_builtin(hn);
++	fork_tool = is_tool && wzsh_tool_needs_process(hn, args);
++    }
++#endif
+ 
+     /**************************************************************************
+      * Do we need to fork?  We need to fork if:                               *
+@@ -3663,7 +3691,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+ 
+     if (!forked) {
+ 	if (!do_exec &&
+-	    (((is_builtin || is_shfunc) && output) ||
++	    (((is_builtin || is_shfunc) && output) || fork_tool ||
+ 	     (!is_cursh && (last1 != 1 || nsigtrapped || havefiles() ||
+ 			    fdtable_flocks)))) {
+ 	    switch (execcmd_fork(state, how, type, varspc, &filelist,
+@@ -4093,7 +4121,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+ 		 * but not if it's a builtin.
+ 		 */
+ 		int flags = 0;
+-		if (is_shfunc)
++		if (is_shfunc || is_tool)
+ 		    flags |= ADDVAR_EXPORT;
+ 		if (restorelist)
+ 		    flags |= ADDVAR_RESTORE;
+@@ -4366,13 +4394,19 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+ 	    if (fdtable[i] != FDT_UNUSED)
+ 		close(i);
+ 	closem(FDT_UNUSED, 1);
+-	if (thisjob != -1)
++	/* external commands do not wait for these, and our own tools follow suit */
++	if (thisjob != -1 && !fork_tool)
+ 	    waitjobs();
+ 	_realexit();
+     }
+     fixfds(save);
+ 
+  done:
++#ifdef _WIN32
++    /* the contents of /dev/clipboard are only accepted or refused on close */
++    if (wzsh_clipboard_take_failure() && !lastval)
++	lastval = 1;
++#endif
+     if (isset(POSIXBUILTINS) &&
+ 	(cflags & (BINF_PSPECIAL|BINF_EXEC)) &&
+ 	!(orig_cflags & BINF_COMMAND)) {
+@@ -5008,7 +5052,11 @@ getoutputfile(char *cmd, char **eptr)
  static char *
  namedpipe(void)
  {

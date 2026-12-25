@@ -8,10 +8,15 @@
  * そこで、ロック専用に非継承のハンドルを開き直し、通常の読み書きが決して触れないファイル末尾の
  * 遥か先の 1 バイトだけをロックする。同一プロセス内の重複は (装置番号, ファイル番号) の表で吸収する。
  *
+ * flock(2) 相当のロックも同じ仕組みで扱い、fcntl() のロックと互いに排他とする。こちらの持ち主は
+ * プロセスではなく「開いたファイル」であり、同じファイルを開き直した別の FD とは競合し、
+ * 開き直した側を閉じても解除されない。
+ *
  * 制約: ロック範囲の指定は無視し、常にファイル全体のロックとして扱う (zsh は全体ロックしか使わない)。
  */
 #define WINZSH_SHIM_IMPL 1
 #include "winzsh_internal.h"
+#include "winzsh_tools.h"
 
 #define MAX_LOCKS 64
 
@@ -19,15 +24,33 @@ typedef struct {
     HANDLE handle; /* NULL なら空き */
     uint64_t dev, ino;
     short type;
+    int owner_fd; /* flock() で得たロックなら、対象の「開いたファイル」を指す FD。fcntl() のロックなら -1 */
 } file_lock_t;
 
 static file_lock_t s_locks[MAX_LOCKS];
 static int s_lock_count;
+static file_lock_t s_inherited[MAX_LOCKS]; /* fork 元が flock() で保持しているロック。handle は使わない */
+static int s_inherited_count;
 static DWORD s_owner_pid;
 
-/* POSIX の規約どおり、fork した子はロックを受け継がない。ハンドルも非継承のため記録だけを消す */
+__declspec(dllimport) NTSTATUS NTAPI NtCompareObjects(HANDLE first, HANDLE second);
+
+/* 2 つの FD が同じ「開いたファイル」(dup や fork で共有したもの) を指すか */
+static int same_description(int fd1, int fd2) {
+    HANDLE h1 = wzsh_fd_get_handle(fd1), h2 = wzsh_fd_get_handle(fd2);
+    if (h1 == INVALID_HANDLE_VALUE || h2 == INVALID_HANDLE_VALUE) return 0;
+    return fd1 == fd2 || NtCompareObjects(h1, h2) == STATUS_SUCCESS;
+}
+
+/*
+ * fork した子はロックを受け継がない。ハンドルも非継承のため記録だけを移す。
+ * flock() のロックは、親が保持していることを子から知るために控えておく。
+ */
 static void forget_locks_of_parent(void) {
     if (s_owner_pid == g_real_pid) return;
+    for (int i = 0; i < MAX_LOCKS && s_inherited_count < MAX_LOCKS; i++) {
+        if (s_locks[i].handle && s_locks[i].owner_fd >= 0) s_inherited[s_inherited_count++] = s_locks[i];
+    }
     ZeroMemory(s_locks, sizeof(s_locks));
     s_lock_count = 0;
     s_owner_pid = g_real_pid;
@@ -36,6 +59,14 @@ static void forget_locks_of_parent(void) {
 static file_lock_t *find_lock(uint64_t dev, uint64_t ino) {
     for (int i = 0; i < MAX_LOCKS; i++) {
         if (s_locks[i].handle && s_locks[i].dev == dev && s_locks[i].ino == ino) return &s_locks[i];
+    }
+    return NULL;
+}
+
+/* fork 元が fd と同じ「開いたファイル」で保持していたロックの記録を返す */
+static file_lock_t *find_inherited(int fd) {
+    for (int i = 0; i < s_inherited_count; i++) {
+        if (same_description(s_inherited[i].owner_fd, fd)) return &s_inherited[i];
     }
     return NULL;
 }
@@ -74,6 +105,21 @@ static HANDLE try_lock(int fd, short type) {
     return NULL;
 }
 
+/* ロックを取得して表へ登録する。wait が 0 なら競合時に EAGAIN で失敗する */
+static int acquire(int fd, const struct wzsh_stat *st, short type, int owner_fd, int wait) {
+    file_lock_t *slot = free_slot();
+    if (!slot) { errno = ENOLCK; return -1; }
+    HANDLE h;
+    for (unsigned idle = 0; !(h = try_lock(fd, type)); idle++) {
+        if (!wait || errno != EAGAIN) return -1;
+        if (wzsh_check_signals() > 0) { errno = EINTR; return -1; }
+        wzsh_wait_poll_tick(idle);
+    }
+    *slot = (file_lock_t){ h, st->st_dev, st->st_ino, type, owner_fd };
+    s_lock_count++;
+    return 0;
+}
+
 int wzsh_fcntl_lock(int fd, int cmd, const struct flock *fl) {
     struct wzsh_stat st;
     forget_locks_of_parent();
@@ -81,28 +127,96 @@ int wzsh_fcntl_lock(int fd, int cmd, const struct flock *fl) {
     if (wzsh_fstat_fn(fd, &st) != 0) return -1;
 
     file_lock_t *held = find_lock(st.st_dev, st.st_ino);
+    if (held && held->owner_fd >= 0) {
+        if (fl->l_type == F_UNLCK) return 0;
+        errno = cmd == F_SETLKW ? EDEADLK : EAGAIN;
+        return -1;
+    }
     if (held && held->type == fl->l_type) return 0;
     if (held) release(held);
     if (fl->l_type == F_UNLCK) return 0;
-
-    file_lock_t *slot = free_slot();
-    if (!slot) { errno = ENOLCK; return -1; }
-    HANDLE h;
-    for (unsigned idle = 0; !(h = try_lock(fd, fl->l_type)); idle++) {
-        if (cmd != F_SETLKW || errno != EAGAIN) return -1;
-        if (wzsh_check_signals() > 0) { errno = EINTR; return -1; }
-        wzsh_wait_poll_tick(idle);
-    }
-    *slot = (file_lock_t){ h, st.st_dev, st.st_ino, fl->l_type };
-    s_lock_count++;
-    return 0;
+    return acquire(fd, &st, fl->l_type, -1, cmd == F_SETLKW);
 }
 
-/* POSIX では、そのファイルを指すどの FD を閉じてもプロセスのロックが解除される */
+static int is_locked_by_other(int fd) {
+    HANDLE h = try_lock(fd, F_WRLCK);
+    if (h) CloseHandle(h);
+    return !h && errno == EAGAIN;
+}
+
+/*
+ * flock(2) 相当。本来はサブシェルと元のシェルが 1 つのロックを共有するが、Windows のロックは
+ * プロセスをまたげない。サブシェルで得たロックは、そのサブシェルが終わると解除される。
+ * 元のシェルが保持しているロックは変えられないため、ENOTSUP で失敗させる。
+ */
+int wzsh_flock(int fd, int operation) {
+    struct wzsh_stat st;
+    forget_locks_of_parent();
+    if (wzsh_fd_get_handle(fd) == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    if (g_fd_meta[fd].type != WZSH_FD_FILE) { errno = EINVAL; return -1; }
+    if (wzsh_fstat_fn(fd, &st) != 0) return -1;
+
+    int wait = !(operation & LOCK_NB);
+    short type = (operation & LOCK_UN) ? F_UNLCK : (operation & LOCK_SH) ? F_RDLCK : F_WRLCK;
+    file_lock_t *held = find_lock(st.st_dev, st.st_ino);
+    if (held && (held->owner_fd < 0 || !same_description(held->owner_fd, fd))) {
+        if (type == F_UNLCK) return 0;
+        errno = wait ? EDEADLK : EAGAIN;
+        return -1;
+    }
+    if (find_inherited(fd) && is_locked_by_other(fd)) { errno = ENOTSUP; return -1; }
+    if (held && held->type == type) return 0;
+    if (held) release(held);
+    return type == F_UNLCK ? 0 : acquire(fd, &st, type, fd, wait);
+}
+
+/* fd と同じ「開いたファイル」を指す、fd 以外の FD を返す。無ければ -1 */
+static int another_fd_of(int fd) {
+    for (int i = 0; i < WZSH_MAX_FDS; i++) {
+        if (i != fd && g_fd_meta[i].type == WZSH_FD_FILE && same_description(i, fd)) return i;
+    }
+    return -1;
+}
+
+/* fork 元のロックの記録から、閉じられる FD への参照を外す */
+static void forget_inherited_fd(int fd) {
+    for (int i = 0; i < s_inherited_count; i++) {
+        if (s_inherited[i].owner_fd != fd) continue;
+        s_inherited[i].owner_fd = another_fd_of(fd);
+        if (s_inherited[i].owner_fd < 0) s_inherited[i--] = s_inherited[--s_inherited_count];
+    }
+}
+
+/*
+ * FD を閉じるときのロックの解除。fcntl() のロックは、そのファイルを指すどの FD を閉じても解除される。
+ * flock() のロックは、ロックした「開いたファイル」を指す最後の FD を閉じたときに解除される。
+ */
 void wzsh_lock_on_close(int fd) {
     struct wzsh_stat st;
-    if (s_lock_count == 0 || s_owner_pid != g_real_pid) return;
-    if (g_fd_meta[fd].type != WZSH_FD_FILE || wzsh_fstat_fn(fd, &st) != 0) return;
+    if (s_lock_count == 0 && s_inherited_count == 0) return;
+    forget_locks_of_parent();
+    if (g_fd_meta[fd].type != WZSH_FD_FILE) return;
+    forget_inherited_fd(fd);
+    if (s_lock_count == 0 || wzsh_fstat_fn(fd, &st) != 0) return;
     file_lock_t *held = find_lock(st.st_dev, st.st_ino);
-    if (held) release(held);
+    if (!held) return;
+    if (held->owner_fd >= 0) {
+        if (held->owner_fd != fd) return;
+        held->owner_fd = another_fd_of(fd);
+        if (held->owner_fd >= 0) return;
+    }
+    release(held);
+}
+
+/*
+ * execve() のラッパになる直前に呼ぶ。POSIX では exec した先のプログラムがロックを持ち続けるため、
+ * この後で FD を閉じても解除されないよう、記録だけを消してハンドルを残す。ハンドルはラッパの終了で閉じる。
+ */
+void wzsh_lock_keep_for_exec(void) {
+    if (s_lock_count == 0) return;
+    for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
+        if (g_fd_meta[fd].type == WZSH_FD_FILE && g_fd_meta[fd].cloexec) wzsh_lock_on_close(fd);
+    }
+    ZeroMemory(s_locks, sizeof(s_locks));
+    s_lock_count = s_inherited_count = 0;
 }

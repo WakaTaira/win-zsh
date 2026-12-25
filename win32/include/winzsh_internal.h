@@ -14,6 +14,11 @@
 #include <windows.h>
 #include <winioctl.h>
 #include "winzsh_compat.h"
+#include <sys/resource.h>
+
+/* 開いていない FD を調べても安全な代用品へ差し替える (shim_crtfd.c) */
+intptr_t wzsh_osfhandle(int fd);
+#define _get_osfhandle(fd) wzsh_osfhandle(fd)
 
 /* --- NT カーネル未公開 API 型定義 --- */
 typedef LONG NTSTATUS;
@@ -98,13 +103,21 @@ typedef struct {
     int cloexec;
     int fl_flags;
     int pty_id;
+    DWORD pipe_unit;    /* 1 回に書く上限。0 なら未調査 (shim_pipe.c) */
     void *extra;
+    int is_watch;                   /* フォルダの監視結果が届くパイプ (shim_watch.c) */
+    HANDLE clip_commit;             /* クリップボードへの書き込みを担う補助プロセス (shim_clipboard.c) */
 } wzsh_fd_meta_t;
 
 extern wzsh_fd_meta_t g_fd_meta[WZSH_MAX_FDS];
 
 /* --- セッション共有メモリプロセステーブル --- */
-#define WZSH_MAX_PROCS 512
+/*
+ * スロット数の上限。領域は予約だけしておき、使う分を WZSH_PROCS_CHUNK 個ずつコミットする。
+ * 走査は procs_used までで足りる。
+ */
+#define WZSH_MAX_PROCS   16384
+#define WZSH_PROCS_CHUNK 256
 
 typedef enum {
     WZSH_PROC_UNUSED = 0,
@@ -136,6 +149,13 @@ typedef struct {
     volatile int fifo_waiting;      /* 自分が中身を担うプロセス置換を、相手が開くのを待っている */
     uint64_t utime_100ns;           /* 自身と待ち終えた子孫の CPU 時間 */
     uint64_t stime_100ns;
+    struct rlimit rlimits[RLIM_NLIMITS];    /* exec 先の win-zsh へ引き継ぐ資源制限 */
+    uint64_t start_time;            /* pid のプロセスの生成時刻。PID の再利用を見分ける (不明なら 0) */
+    volatile uint64_t write_status; /* 実行中のパイプ書き込みの IO_STATUS_BLOCK (0 = 書いていない) */
+    volatile DWORD write_tid;       /* 上記の書き込みを行うスレッド */
+    volatile LONG write_seq;        /* 書き込みのたびに増える */
+    volatile LONG terminal_reads;   /* 端末からの 1 文字ずつの入力を待っている深さ (トラップの中の read で 2 以上になる) */
+    volatile int stdio_ptys[3];     /* exec 先の win-zsh へ引き継ぐ FD 0〜2 のうち、擬似端末であるものの番号 (それ以外は 0) */
 } wzsh_proc_slot_t;
 
 /* zpty 用の擬似端末 (shim_pty.c) */
@@ -158,17 +178,23 @@ typedef struct {
     DWORD root_pid;
     DWORD console_owner_pid;
     volatile DWORD fg_pgid;
+    volatile LONG input_discards;   /* Ctrl-C で未読の入力を捨てた回数。各プロセスは手元の分を捨てる契機にする */
     uint64_t sentinel_write;        /* 全 zsh プロセスが同じ値で継承しているセンチネルのハンドル値 */
     volatile DWORD broker_pid;
+    volatile int console_tio_ready; /* console_tio を初期化済み */
+    struct termios console_tio;     /* コンソールの端末設定。同じ端末を使う全 zsh プロセスが共有する */
     wchar_t broker_pipe[128];
     wchar_t shm_name[128];
-    wzsh_proc_slot_t procs[WZSH_MAX_PROCS];
     uint32_t pty_serial;
     wzsh_pty_t ptys[WZSH_MAX_PTYS];
+    volatile LONG procs_used;       /* 使用中のスロットは全てこの番号より前にある */
+    LONG procs_committed;
+    wzsh_proc_slot_t procs[];
 } wzsh_shm_t;
 
 /* 異なるビルドの zsh.exe が同じセッションへ接続しないよう、構造体サイズを識別子へ含める */
-#define WZSH_SHM_MAGIC (0x575A0000U ^ (uint32_t)sizeof(wzsh_shm_t))
+#define WZSH_SHM_BYTES (sizeof(wzsh_shm_t) + WZSH_MAX_PROCS * sizeof(wzsh_proc_slot_t))
+#define WZSH_SHM_MAGIC (0x575A0000U ^ (uint32_t)WZSH_SHM_BYTES)
 
 /* --- Spawn Broker RPC パケット --- */
 #define WZSH_BROKER_MAX_HANDLES 64
@@ -178,7 +204,8 @@ typedef enum {
     WZSH_BROKER_REQ_SPAWN   = 1,
     WZSH_BROKER_REQ_KILL    = 2,
     WZSH_BROKER_REQ_SUSPEND = 3,
-    WZSH_BROKER_REQ_RESUME  = 4
+    WZSH_BROKER_REQ_RESUME  = 4,
+    WZSH_BROKER_REQ_SOCKET  = 64    /* 続けて wzsh_socket_req_t を送る (winzsh_socket_rpc.h) */
 } wzsh_broker_op_t;
 
 typedef struct {
@@ -187,6 +214,9 @@ typedef struct {
     DWORD job_key;                  /* Job Object の識別子 (exec ラッパのスロット PID) */
     uint32_t new_group;
     int sig;
+    DWORD priority_class;           /* 0 なら既定 */
+    uint64_t cpu_limit_100ns;       /* プロセスごとの CPU 時間の上限 (0 = 無制限) */
+    uint64_t memory_limit;          /* プロセスごとのコミット量の上限 (0 = 無制限) */
     uint64_t h_stdin;
     uint64_t h_stdout;
     uint64_t h_stderr;
@@ -221,15 +251,20 @@ extern int g_is_forked_child;
 extern wchar_t g_self_exe_w[MAX_PATH];
 extern char g_self_exe_posix[MAX_PATH * 3];
 extern char g_share_functions_posix[MAX_PATH * 3];
+extern wchar_t g_sysconf_dir_w[MAX_PATH];
+int wzsh_is_app_exec_link(const wchar_t *wpath);
+time_t wzsh_console_last_input(void);
+void wzsh_console_note_wait(ULONGLONG since);
+DWORD wzsh_alarm_limit_wait(DWORD limit);
 
 /* 直接追跡中の子プロセスハンドル配列 (waitpid / SIGCHLD 高速検知用) */
-#define WZSH_MAX_DIRECT_CHILDREN 256
 typedef struct {
     DWORD pid;
     HANDLE hProcess;
 } wzsh_child_handle_t;
 
-extern wzsh_child_handle_t g_children[WZSH_MAX_DIRECT_CHILDREN];
+extern wzsh_child_handle_t *g_children;
+extern int g_children_used;         /* 使用中の要素は全てこの番号より前にある */
 
 /* --- 内部ヘルパー関数群 --- */
 void wzsh_shm_lock(void);
@@ -237,6 +272,7 @@ void wzsh_shm_unlock(void);
 wzsh_proc_slot_t *wzsh_shm_find_proc(DWORD pid);
 wzsh_proc_slot_t *wzsh_shm_alloc_proc(DWORD pid, DWORD ppid, DWORD pgid);
 void wzsh_shm_disown_children(DWORD ppid);
+int wzsh_shm_drop_stale_slot(wzsh_proc_slot_t *slot);
 HANDLE wzsh_open_signal_event(DWORD pid, int create);
 void wzsh_notify_pid_event(DWORD target_pid);
 
@@ -245,6 +281,7 @@ wchar_t *wzsh_utf8_dup_wide(const char *utf8);
 char *wzsh_wide_dup_utf8(const wchar_t *wide);
 int wzsh_wide_to_utf8(const wchar_t *wide, char *ubuf, int ubuf_cap);
 void wzsh_slashes_to_posix(char *p);
+const wchar_t *wzsh_parse_one_arg(const wchar_t *p, wchar_t *dst);
 void wzsh_time_init(void);
 void wzsh_env_init(void);
 void wzsh_children_cpu_times(struct timeval *utime, struct timeval *stime);
@@ -263,9 +300,49 @@ wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, in
 void wzsh_win32_to_posix(const wchar_t *wpath, char *out, int out_cap);
 void wzsh_win32_err_to_errno(DWORD err);
 
+/* --- 開かずに属性を得る stat の近道 (shim_stat.c) --- */
+typedef enum { WZSH_NAME_UNKNOWN = 0, WZSH_NAME_FOUND, WZSH_NAME_MISSING } wzsh_name_result_t;
+void wzsh_stat_init(void);
+wzsh_name_result_t wzsh_query_by_name(const wchar_t *wpath, BY_HANDLE_FILE_INFORMATION *out);
+DWORD wzsh_get_attributes(const wchar_t *wpath);
+
 int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val);
 int wzsh_broker_call_job_op(uint32_t op, DWORD job_key, int sig);
 HANDLE wzsh_broker_connect(void);
+
+/* --- 端末をまたぐシグナル (shim_relay.c) --- */
+typedef enum {
+    WZSH_PROBE_NOT_ZSH = 0,
+    WZSH_PROBE_ZSH,
+    WZSH_PROBE_DENIED               /* zsh ではあるが、権限が異なり触れられない */
+} wzsh_zsh_probe_t;
+#define WZSH_RELAY_NOT_ZSH (-2)
+wzsh_zsh_probe_t wzsh_probe_zsh_process(DWORD pid);
+int wzsh_relay_start(const wchar_t *shm_name);
+int wzsh_relay_kill(DWORD pid, int sig);
+int wzsh_relay_killpg(DWORD pgid, int sig);
+int wzsh_signal_session_process(DWORD pid, int sig);
+int wzsh_signal_session_group(DWORD pgid, int sig);
+void wzsh_hangup_stopped_children(void);
+
+/* --- 強制終了された exec ラッパの後始末 (shim_follow.c) --- */
+void wzsh_follow_wrapper(HANDLE wrapper, HANDLE child, DWORD job_key, int child_is_shell);
+void wzsh_follow_drain(void);
+
+/* --- 起動先の種類 (shim_msys.c) --- */
+typedef enum {
+    WZSH_EXE_NATIVE = 0,
+    WZSH_EXE_MSYS,                  /* MSYS / Cygwin 製 */
+    WZSH_EXE_MSYS_LAUNCHER          /* 受け取った引数を MSYS 製へそのまま渡すネイティブ製の起動役 (scoop の shim など) */
+} wzsh_exe_kind_t;
+wzsh_exe_kind_t wzsh_classify_executable(const wchar_t *path);
+int wzsh_msys_runtime_of(const wchar_t *path, char *dll, size_t cap);
+int wzsh_follow_scoop_shim(char *path, size_t cap);
+
+/* --- 引数の /dev/fd/N (shim_fd_arg.c) --- */
+int wzsh_translate_fd_arg(const char *arg, wzsh_exe_kind_t kind, int use_backslash, wchar_t **out);
+void wzsh_note_script_arg(const wchar_t *wapp, char *const argv[]);
+void wzsh_finish_fd_args(void);
 
 /* --- 起動時のコンソール (shim_console.c) --- */
 int wzsh_console_attach(int headless);
@@ -285,6 +362,7 @@ int wzsh_unlink_fifo(const char *path);
 #define WZSH_PROCSUBST_PREFIX "//./pipe/winzsh-proc-"
 #define WZSH_FIFO_NOT_MINE (-2)
 int wzsh_fifo_open_server(const char *path, int flags, int cloexec);
+long wzsh_fifo_wanted_bytes(HANDLE server);
 HANDLE wzsh_fd_get_handle(int fd);
 void wzsh_fd_register(int fd, wzsh_fd_type_t type, int cloexec, int fl_flags);
 
@@ -298,10 +376,48 @@ ssize_t wzsh_device_write(wzsh_fd_type_t type, size_t count);
 HANDLE wzsh_device_feed_create(HANDLE *out_read);
 void wzsh_device_feed_run(wzsh_fd_type_t type, HANDLE hWrite, HANDLE hChild);
 
+/* --- クリップボード (shim_clipboard.c) --- */
+int wzsh_is_clipboard_path(const char *path);
+int wzsh_clipboard_open(const char *path, int flags, int cloexec);
+int wzsh_clipboard_is_writer(int fd);
+int wzsh_clipboard_has_writer(void);
+HANDLE wzsh_clipboard_before_close(int fd);
+void wzsh_clipboard_after_close(HANDLE hHelper);
+wchar_t *wzsh_clipboard_make_arg(const char *path);
+int wzsh_clipboard_has_args(void);
+void wzsh_clipboard_finish_args(void);
+HANDLE wzsh_spawn_helper(wchar_t *cmdline, HANDLE hIn, HANDLE hOut);
+
+/* 補助プロセスの Job の識別子に立てるビット。残りの識別子は PID であり、このビットは立たない */
+#define WZSH_HELPER_JOB_KEY 0x80000000UL
+
+/* --- ソケット (shim_socket.c、shim_socket_client.c) --- */
+int wzsh_socket_adopt(int fd);
+short wzsh_socket_probe(HANDLE h, short events);
+int wzsh_socket_wait_readable(int fd);
+ssize_t wzsh_socket_read(int fd, void *buf, size_t count);
+ssize_t wzsh_socket_write(int fd, const void *buf, size_t count);
+ssize_t wzsh_socket_report_failure(DWORD err, int writing);
+void wzsh_socket_on_close(int fd);
+void wzsh_socket_close_all(void);
+
 int wzsh_create_pipe_pair(const wchar_t *name, HANDLE *out_read, HANDLE *out_write);
 void wzsh_wait_poll_tick(unsigned idle);
+
+/* --- 中断できるパイプ書き込み (shim_pipe.c) --- */
+#define WZSH_PIPE_UNIT 65536
+ssize_t wzsh_pipe_write_once(int fd, HANDLE h, const void *buf, size_t count);
+ssize_t wzsh_pipe_write(int fd, HANDLE h, const void *buf, size_t count);
+void wzsh_interrupt_pipe_write(DWORD pid);
+int wzsh_has_ready_signal(void);
+void wzsh_stdio_flush_before_fork(void);
+void wzsh_stdio_init_forked_child(void);
+void wzsh_stdio_flush_at_exit(void);
+void wzsh_exit_unflushed(int status) __attribute__((noreturn));
+
 int wzsh_fcntl_lock(int fd, int cmd, const struct flock *fl);
 void wzsh_lock_on_close(int fd);
+void wzsh_lock_keep_for_exec(void);
 
 /* --- 擬似端末 (shim_pty.c) --- */
 #define WZSH_PTY_NOT_MINE   (-2)
@@ -316,6 +432,7 @@ void wzsh_pty_release_slaves_after_fork(void);
 void wzsh_pty_init_forked_child(void);
 void wzsh_pty_on_close(int fd);
 void wzsh_pty_adopt_stdio(void);
+void wzsh_pty_hand_over_stdio(void);
 ssize_t wzsh_pty_master_read(int fd, void *buf, size_t count);
 ssize_t wzsh_pty_master_write(int fd, const void *buf, size_t count);
 ssize_t wzsh_pty_slave_read(int fd, void *buf, size_t count);
@@ -324,6 +441,25 @@ int wzsh_pty_readable(int fd);
 void wzsh_pty_discard_input(int fd);
 void wzsh_default_termios(struct termios *tio);
 
+/* --- 主スタック (shim_stack.c) --- */
+int wzsh_stack_commit_all(void);
+void wzsh_stack_release_unused(void);
+
+/* --- 資源制限と優先度 (shim_limit.c) --- */
+#define STATUS_QUOTA_EXCEEDED_CODE 0xC0000044U  /* Job の CPU 時間の上限による終了コード */
+int wzsh_job_set_limits(HANDLE job, DWORD keep_flags, uint64_t cpu_ticks, uint64_t memory);
+int wzsh_limits_watching_cpu(void);
+void wzsh_limits_poll_cpu(void);
+void wzsh_limits_on_xcpu_action(void);
+void wzsh_limits_init_forked_child(void);
+void wzsh_limits_fill_spawn(wzsh_broker_req_hdr_t *hdr, int is_self);
+void wzsh_limits_export(wzsh_proc_slot_t *slot);
+void wzsh_limits_adopt(const wzsh_proc_slot_t *slot);
+int wzsh_limits_wait_child(HANDLE child, uint64_t limit);
+void wzsh_priority_init(void);
+void wzsh_priority_boost(int on);
+
+int wzsh_signal_is_overridden(int sig);
 void wzsh_signal_init_process(void);
 void wzsh_signal_reset_after_fork(void);
 int wzsh_check_signals(void);
@@ -336,6 +472,28 @@ ssize_t wzsh_console_read(int fd, void *buf, size_t count);
 ssize_t wzsh_console_write(int fd, const void *buf, size_t count);
 int wzsh_console_input_ready(HANDLE hConIn);
 void wzsh_console_discard_input(void);
+void wzsh_console_return_input(void);
+void wzsh_console_prepare_for_program(void);
+void wzsh_console_reassert_modes(void);
+void wzsh_console_reset_after_child(void);
+LONG wzsh_console_wait_ctrl_handler(void);
+int wzsh_console_was_interrupted(LONG since);
+void wzsh_console_begin_read(void);
+void wzsh_console_end_read(void);
+int wzsh_console_forget_ctrl_handler(void);
+void wzsh_fd_drop_console(void);
+BOOL wzsh_read_console_nowait(HANDLE h, INPUT_RECORD *buf, DWORD len, DWORD *got);
+int wzsh_is_character_event(const INPUT_RECORD *ir);
+
+/* --- カノニカルモードの行規律 (shim_lineedit.c) --- */
+int wzsh_lineedit_ready(void);
+void wzsh_lineedit_pump(HANDLE hIn, const struct termios *tio);
+void wzsh_lineedit_feed(HANDLE hIn, const struct termios *tio, uint32_t cp, int shown);
+ssize_t wzsh_lineedit_take(void *buf, size_t count);
+size_t wzsh_lineedit_readable(void);
+void wzsh_lineedit_discard(void);
+void wzsh_lineedit_release(void (*sink)(unsigned char));
+void wzsh_lineedit_return_input(void);
 void wzsh_term_init(void);
 void wzsh_term_restore(void);
 

@@ -5,7 +5,7 @@
   Src/Modules/files.c  +1 -1
   Src/Zle/compctl.c  +1 -1
   Src/builtin.c  +31 -11
-  Src/exec.c  +16 -12
+  Src/exec.c  +20 -15
   Src/glob.c  +8 -0
   Src/hashtable.c  +1 -1
   Src/hist.c  +34 -13
@@ -169,7 +169,7 @@ index 8329f59e3..8385f315e 100644
  
  	    pushheap();
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..e4726cde3 100644
+index 5b4370441..fc5110f73 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -474,7 +474,7 @@ zexecve(char *pth, char **argv, char **newenvp)
@@ -181,7 +181,26 @@ index 5b4370441..e4726cde3 100644
  	strcpy(buf + 2, pth);
      else
  	sprintf(buf + 2, "%s/%s", unmeta(pwd), pth);
-@@ -844,7 +844,7 @@ execute(LinkList args, int flags, int defpath)
+@@ -690,7 +690,8 @@ execute(LinkList args, int flags, int defpath)
+     int eno = 0, ee;
+ 
+     arg0 = (char *) peekfirst(args);
+-    if (isset(RESTRICTED) && (strchr(arg0, '/') || defpath)) {
++    if (isset(RESTRICTED) &&
++	(strchr(arg0, '/') || IS_WIN_CMDPATH(arg0) || defpath)) {
+ 	zerr("%s: restricted", arg0);
+ 	_exit(1);
+     }
+@@ -796,7 +801,7 @@ execute(LinkList args, int flags, int defpath)
+ 	_exit(127);
+     }
+     for (s = arg0; *s; s++)
+-	if (*s == '/') {
++	if (*s == '/' || IS_WIN_CMDPATH(arg0)) {
+ 	    int lerrno = zexecve(arg0, argv, newenvp);
+ 	    if (arg0 == s || unset(PATHDIRS) ||
+ 		(arg0[0] == '.' && (arg0 + 1 == s ||
+@@ -844,7 +849,7 @@ execute(LinkList args, int flags, int defpath)
  			ee = zexecve(arg0, argv, newenvp);
  			if (isgooderr(ee, *pp))
  			    eno = ee;
@@ -190,7 +209,16 @@ index 5b4370441..e4726cde3 100644
  			z = buf;
  			struncpy(&z, *pp, sizeof(buf) - 1);
  			*z++ = '/';
-@@ -950,7 +950,7 @@ findcmd(char *arg0, int docopy, int default_path)
+@@ -934,7 +939,7 @@ findcmd(char *arg0, int docopy, int default_path)
+ 	cn = hashcmd(arg0, path);
+     if ((int) ztrlen(arg0) >= PATH_MAX)
+ 	return NULL;
+-    if ((s = strchr(arg0, '/'))) {
++    if ((s = IS_WIN_CMDPATH(arg0) ? arg0 : strchr(arg0, '/'))) {
+ 	RET_IF_COM(arg0);
+ 	if (arg0 == s || unset(PATHDIRS) || !strncmp(arg0, "./", 2) ||
+ 	    !strncmp(arg0, "../", 3)) {
+@@ -950,7 +955,7 @@ findcmd(char *arg0, int docopy, int default_path)
  	    }
  	} else {
  	    for (pp = path; pp < cn->u.name; pp++) {
@@ -199,7 +227,7 @@ index 5b4370441..e4726cde3 100644
  		    z = buf;
  		    if (**pp) {
  			struncpy(&z, *pp, sizeof(buf) - 1);
-@@ -1030,12 +1034,16 @@ isreallycom(Cmdnam cn)
+@@ -1030,12 +1039,16 @@ isreallycom(Cmdnam cn)
  int
  isrelative(char *s)
  {
@@ -220,7 +248,7 @@ index 5b4370441..e4726cde3 100644
  	    return 1;
      return 0;
  }
-@@ -1048,10 +1056,10 @@ hashcmd(char *arg0, char **pp)
+@@ -1048,10 +1061,10 @@ hashcmd(char *arg0, char **pp)
      char *s, buf[MAXCMDLEN];
      char **pq;
  
@@ -233,7 +261,7 @@ index 5b4370441..e4726cde3 100644
  	    s = buf;
  	    struncpy(&s, *pp, sizeof(buf) - 1);
  	    *s++ = '/';
-@@ -5696,7 +5722,7 @@ loadautofn(Shfunc shf, int fksh, int autol, int current_fpath)
+@@ -5696,7 +5744,7 @@ loadautofn(Shfunc shf, int fksh, int autol, int current_fpath)
      pushheap();
  
      noaliases = (shf->node.flags & PM_UNALIASED);
@@ -242,7 +270,7 @@ index 5b4370441..e4726cde3 100644
  	(shf->node.flags & PM_LOADDIR))
      {
  	char *spec_path[2];
-@@ -6388,7 +6425,7 @@ cancd(char *s)
+@@ -6388,7 +6447,7 @@ cancd(char *s)
      (s[1] == '/' || !s[1] || (s[1] == '.' && (s[2] == '/' || !s[1])));
      char *t;
  
@@ -251,7 +279,7 @@ index 5b4370441..e4726cde3 100644
  	char sbuf[MAXCMDLEN], **cp;
  
  	if (cancd2(s))
-@@ -6435,7 +6472,7 @@ cancd2(char *s)
+@@ -6435,7 +6494,7 @@ cancd2(char *s)
       * the physical path.  If either is set, we test the physical path.
       */
      if (!isset(CHASEDOTS) && !isset(CHASELINKS)) {
@@ -261,10 +289,10 @@ index 5b4370441..e4726cde3 100644
  	else
  	    us = ztrdup(s);
 diff --git a/Src/glob.c b/Src/glob.c
-index 89dc6859b..3219899e2 100644
+index 89dc6859b..c13fefee4 100644
 --- a/Src/glob.c
 +++ b/Src/glob.c
-@@ -814,6 +814,14 @@ parsepat(char *str)
+@@ -814,6 +851,14 @@ parsepat(char *str)
  	str++;
  	pathbuf[0] = '/';
  	pathbuf[pathpos = 1] = '\0';
