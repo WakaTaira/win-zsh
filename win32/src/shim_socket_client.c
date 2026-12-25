@@ -49,6 +49,7 @@ static HANDLE send_request(const wzsh_socket_req_t *req) {
         if (pipe == INVALID_HANDLE_VALUE) return NULL;
         if (WriteFile(pipe, &hdr, sizeof(hdr), &n, NULL) && WriteFile(pipe, req, sizeof(*req), &n, NULL)) return pipe;
         CloseHandle(pipe);
+        wzsh_broker_wait_lost();
     }
     return NULL;
 }
@@ -75,6 +76,7 @@ static int call_broker(const wzsh_socket_req_t *req, wzsh_socket_resp_t *resp) {
         CloseHandle(pipe);
         if (rc == 0) return resp->err;
         if (!is_repeatable(req)) break;
+        wzsh_broker_wait_lost();
     }
     return WSASYSNOTREADY;
 }
@@ -109,6 +111,7 @@ static int call_broker_slowly(const wzsh_socket_req_t *req, HANDLE sock, wzsh_so
         s_pending.owner = g_real_pid;
         int err = wait_pending(resp, stop_on_signal);
         if (err != WSASYSNOTREADY || !is_repeatable(req)) return err;
+        wzsh_broker_wait_lost();
     }
     return WSASYSNOTREADY;
 }

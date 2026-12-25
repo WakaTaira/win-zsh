@@ -8,6 +8,7 @@
 #include "winzsh_internal.h"
 
 #define CONNECT_LIMIT_MS 10000
+#define EXIT_LIMIT_MS    1000     /* 接続が切れた Broker が消えるのを待つ時間の上限 */
 #define MAX_STARTERS     16
 
 /* 全 zsh の終了を Broker へ伝えるパイプを作る。両端とも fork で継承させ、外部コマンドへは渡さない */
@@ -84,6 +85,21 @@ int wzsh_broker_create(void) {
 static int is_broker_alive(void) {
     uint64_t start = g_shm->broker_start_time;
     return start != 0 && wzsh_process_start_time(g_shm->broker_pid) == start;
+}
+
+static uint64_t s_connected_broker;     /* 最後に接続した Broker の生成時刻 */
+
+/*
+ * 依頼の途中で接続が切れた後に、頼み直す前に呼び、その Broker が消えるのを待つ。落ちかけの Broker は、消えるまでの
+ * 僅かな間も接続を受け付ける。待たずに頼み直すと、同じ Broker に続けて断られ、やり直しの回数を使い切る。
+ */
+void wzsh_broker_wait_lost(void) {
+    ULONGLONG deadline = GetTickCount64() + EXIT_LIMIT_MS;
+    WZSH_TRACE("broker-lost", "pid=%lu", (unsigned long)g_shm->broker_pid);
+    for (unsigned idle = 0; g_shm->broker_start_time == s_connected_broker && is_broker_alive(); idle++) {
+        if (GetTickCount64() > deadline) return;
+        wzsh_wait_poll_tick(idle);
+    }
 }
 
 /* 自分が Broker を起動できる正規のプロセスであるか */
@@ -172,13 +188,20 @@ HANDLE wzsh_broker_connect(void) {
     for (unsigned idle = 0;; idle++) {
         HANDLE hPipe = CreateFileW(g_shm->broker_pipe, GENERIC_READ | GENERIC_WRITE,
                                    0, NULL, OPEN_EXISTING, 0, NULL);
-        if (hPipe != INVALID_HANDLE_VALUE) return hPipe;
+        if (hPipe != INVALID_HANDLE_VALUE) {
+            s_connected_broker = g_shm->broker_start_time;
+            return hPipe;
+        }
         DWORD err = GetLastError();
         if ((err != ERROR_PIPE_BUSY && err != ERROR_FILE_NOT_FOUND) || GetTickCount64() > deadline) {
+            WZSH_TRACE("broker-connect", "error=%lu", (unsigned long)err);
             return INVALID_HANDLE_VALUE;
         }
         if (err == ERROR_FILE_NOT_FOUND && !is_broker_alive()) {
-            if (replace_dead_broker(&tries) != 0) return INVALID_HANDLE_VALUE;
+            if (replace_dead_broker(&tries) != 0) {
+                WZSH_TRACE("broker-connect", "no one can restart the broker, tries=%d", tries);
+                return INVALID_HANDLE_VALUE;
+            }
             wzsh_check_signals();
             deadline = GetTickCount64() + CONNECT_LIMIT_MS;
         }

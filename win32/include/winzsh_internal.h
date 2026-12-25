@@ -375,6 +375,7 @@ void wzsh_console_settle_exit_reason(DWORD exit_code);
 #define WZSH_BROKER_TRIES 3         /* 途中で Broker が落ちたときに、依頼をやり直す回数 */
 int wzsh_broker_create(void);
 HANDLE wzsh_broker_connect(void);
+void wzsh_broker_wait_lost(void);
 void wzsh_broker_answer_request(void);
 void wzsh_broker_wait_child(HANDLE child);
 BOOL wzsh_read_exact(HANDLE hPipe, void *dst, DWORD bytes);

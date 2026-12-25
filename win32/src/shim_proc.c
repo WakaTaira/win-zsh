@@ -1214,6 +1214,7 @@ static int request_spawn(const wzsh_broker_req_hdr_t *hdr, const wchar_t *cmdlin
         if (result == SPAWN_OK) return 0;
         CloseHandle(hPipe);
         if (result == SPAWN_FAILED) return -1;
+        wzsh_broker_wait_lost();
     }
     errno = EAGAIN;
     return -1;
