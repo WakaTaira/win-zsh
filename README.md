@@ -28,7 +28,7 @@ scoop install win-zsh
 
 ## ビルドに必要なもの
 
-- Windows 10 / 11（64bit / x86_64。動作確認は Windows 11 Build 26300）
+- Windows 10 / 11（64bit / x86_64。手元での動作確認は Windows 11 Build 26300。Windows Server 2025 と 2022 では自動検査を行う。Windows 10 の実機では未確認）
 - MinGW-w64 GCC（`x86_64-w64-mingw32-gcc`。動作確認は GCC 15.2.0）
 - CMake 3.20 以降
 - Ninja

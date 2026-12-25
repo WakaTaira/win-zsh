@@ -43,7 +43,14 @@
    - **現象**：`CreatePseudoConsole`（ConPTY）配下で `CONIN$` / `CONOUT$` ハンドルをそのまま `RtlCloneUserProcess` 子プロセスから `WriteFile` すると、`ConDrv.sys` のプロセス単位コンソール接続検証により失敗する。
    - **解決策**：Windows 10/11 の `ConDrv` アーキテクチャでは `AttachConsole(pid)` が `csrss.exe` ではなく `\Device\ConDrv` への NT デバイス接続で完結する。クローン直後の子プロセスで `FreeConsole()` の後に `AttachConsole(parent_real_pid)`（失敗時は `console_owner_pid`）を実行し、コンソール属性の FD（`WZSH_FD_CONSOLE_IN` / `WZSH_FD_CONSOLE_OUT`）のみ `CONIN$` / `CONOUT$` を再オープンして `_dup2` で差し替えることで、`WriteFile` / `GetConsoleMode` / `GetConsoleScreenBufferInfo` がすべて正常動作する。
 
-4. **プロセス置換 `<(...)` / `>(...)` 用 Named Pipe FIFO（`poc/poc_fork.c`、`poc/poc_fork2.c`）**
+   - **古い conhost での例外**：Windows 11 24H2（Build 26100）より前では、つなぎ直す間だけ、自分をどのプロセスからも開けないようにする。理由は 3.2 の「端末のクローズと古い Windows」にある。
+   - **`RtlGetVersion()` は子の中で呼べない**：クローンに写されない共有領域を読み、アクセス違反になる。Windows の版は起動時に調べておく。
+
+4. **古い ntdll が子に残すロック（`shim_clone.c`）**
+   - **現象**：Windows Server 2022（Build 20348）の `RtlCloneUserProcess` は、`LdrpMrdataLock` と `RtlpProtectedPoliciesSRWLock` を確保したままの状態で子へ写す。子がもう一度 fork すると、解放されないロックを待ち続けて止まる。Build 26100 以降では解放されている。
+   - **解決策**：起動時に、ntdll の関数の命令から 2 つのロックの場所を特定する。命令の並びが想定と少しでも違えば何もしない。fork した直後の子で、確保済みのまま残っていれば解放する。
+
+5. **プロセス置換 `<(...)` / `>(...)` 用 Named Pipe FIFO（`poc/poc_fork.c`、`poc/poc_fork2.c`）**
    - Windows の名前付きパイプはスラッシュ区切りパス `//./pipe/winzsh-proc-<pid>-<seq>-<tick>` としても通常の Win32 ファイル API（`CreateFileW`、C `fopen`、Python `open()` 等）から直接オープン可能であることを `poc_fork2.c` Test C で実証した。
    - スラッシュ表記により zsh 構文上のバックスラッシュエスケープ干渉が起きず、`mkfifo()` のタイミングで親が `CreateNamedPipeW` を作成 → `fork()` で子がサーバハンドルを継承 → 親が自プロセス側サーバハンドルをクローズ、という手順で競合状態（race condition）なしにストリーミング EOF まで動作する。
 
@@ -83,7 +90,7 @@
 - **資源制限（`shim_limit.c`）**：上限はプロセスごとに持ち、fork ではメモリの複製で、ネストした zsh へはスロットで引き継ぐ。CPU 時間は、zsh 自身は実行ループの安全点で、外部プログラムは exec ラッパ（ユーザー + カーネル時間）と Job Object（孫まで、ユーザー時間のみ）で監視する。`-v` と `-d` は Job Object でコミット量を制限する。fork した子は自分の Job を作り直し、上限のある外部プログラムは Job から抜け出せない。
 - **`nice`**：1〜9 は `BELOW_NORMAL`、10 以上は `IDLE` の優先度クラスに対応する。優先度を下げたプロセスが共有ロックを持ったまま後回しにされないよう、保持中だけスレッドの優先度を上げる。
 - **シグナル用イベント**：`NtCreateEvent` / `NtOpenEvent` に `\Sessions\<n>\BaseNamedObjects\winzsh-sig-<pid>`（セッション 0 の場合は `\BaseNamedObjects\...`）の絶対パスを渡して開く。`kernelbase.dll` が名前空間のディレクトリハンドルを非継承でキャッシュしているため、クローン子プロセス内で Win32 の `CreateEventW` / `OpenEventW` を呼ぶと失敗するためである。
-- **`SIGCHLD` と回収済み PID**：`SIGCHLD` は子の状態が変化した瞬間に 1 回だけ保留にする。回収し終えた子は直近 32 件のプロセスハンドルを手元に保持して OS による PID の即時再利用を防ぎ、カーネル上のプロセス消滅が完了する前でも `kill(pid, 0)` に `ESRCH` を返す。zsh は子を回収するたびに `killpg(pid, 0)` で確かめるため、直前に回収した子については、他の端末の zsh へ問い合わせずに答える。
+- **`SIGCHLD` と回収済み PID**：`SIGCHLD` は子の状態が変化した瞬間に 1 回だけ保留にする。回収し終えた子は直近 256 件のプロセスハンドルを手元に保持して OS による PID の即時再利用を防ぎ、カーネル上のプロセス消滅が完了する前でも `kill(pid, 0)` に `ESRCH` を返す。zsh は子を回収するたびに `killpg(pid, 0)` で確かめるため、直前に回収した子については、他の端末の zsh へ問い合わせずに答える。
 - **終了時に停止中のジョブ**：停止した子を残して zsh が終わるときは、POSIX のカーネルが孤立したプロセスグループにするのと同じく `SIGHUP` と `SIGCONT` を送る。送らないと、再開させる者のいないプロセスがコンソールを使い続け、端末が閉じない。
 - **制御ハンドラと fork**：コンソールの制御ハンドラが動いている間、OS は内部のロックを握っている。その間に fork した子では `FreeConsole()` が戻らないため、`Ctrl-C` の配送が終わるのを待ってから fork する。待ち終えてから写し取るまでの間にハンドラが動いた場合は、その子を捨ててやり直す（子は登録を待っており、まだ何も実行していない）。端末が閉じられようとしている間（ハンドラは終了まで戻らない）に fork した子は、コンソールを使わずに動く。
 - **`Ctrl-C` を落とさない工夫（`shim_interrupt.c`）**：`cmd /c exit` のような短いプログラムのループでは、時間の大半が起動と終了に費やされる。この間のプログラムは `Ctrl-C` に反応しないため、素朴に任せると約半数が落ちる。一方で、動き出したプログラムは `Ctrl-C` を自分で処理して後始末をすることがある。そのため、強制終了するのは、まだ何も実行していないと確かめられたものに限る。実測した隙間と対処は次のとおりである。
@@ -94,6 +101,10 @@
   - **ジョブが終わり、シェルが端末を取り戻す前**：前面のグループに誰もいなければ、シェルのグループ（`shell_pgid`）へ配る。
   - **fork の最中**：親のグループへ届いた回数（`interrupts`）を fork の前後で比べ、子にも伝える。子が親と同じハンドラのうちに受けた分は、既定の動作へ戻した時点で改めて届ける。zsh が既定へ戻す前に同じハンドラを登録し直しても、引き継いだままとみなす。このとき子は `SIGINT` による終了と報告しない。zsh はジョブが `SIGINT` で終わると自分の `trap` も実行するため、親が受けた分と合わせて 2 回動いてしまうからである。
   - **Enter を押してから端末の設定が戻るまで**：ZLE の設定では `Ctrl-C` も普通のキーとして入力に並ぶ。設定を戻すときに入力を調べ、残っていればシグナルにする。
+- **端末のクローズと古い Windows（`shim_attach.c`、`shim_hangup.c`）**：Windows 11 24H2（Build 26100）より前の conhost は、`Ctrl-C` やクローズの通知を、接続中のプロセスへ新しい順に送り、1 つでも送れないと残りへの通知をやめる。
+  - **fork した子**：OS に登録されていないため、必ず送れない。ただし conhost は、接続の時点でプロセスを開けなかった相手なら、送れなくても続ける。そこで、子がコンソールへつなぐ間だけ、自分を開けなくする。この子は `WriteConsoleInput` も断られるため、打ちかけの行を端末へ返すときだけ、普通につなぎ直して書く。
+  - **終わりかけのプログラム**：これも送れない相手になり、zsh の側からは防げない。`Ctrl-C` は、まれに押し直しが要る。クローズでは、Broker が conhost の終了を見張り、通知を受け損ねた zsh へ `SIGHUP` を届ける。届けないと、端末を失った zsh が裏に残り続ける。
+  - **`SeDebugPrivilege` が有効な環境**：conhost がどのプロセスも開けるため、fork した子への対策が効かない。GitHub Actions がこれに当たり、検査では無効にしてから動かす。管理者の PowerShell のように、この特権を有効にするプログラムから開いた端末でも同じことが起こりうる。
 - **`Ctrl-C` と `Ctrl-Z`**：`Ctrl-C` は `SetConsoleCtrlHandler` で捕捉し、Unix 端末の既定動作（`NOFLSH` なし）と同様に未読のコンソール入力を破棄してからフォアグラウンドグループへ配送する（破棄しないと中断前の先行入力が次のプロンプトに漏れる）。`Ctrl-Z` に相当するコンソールイベントは Windows に無いため、フォアグラウンドジョブ待機中かつコンソールが加工入力モード（`ENABLE_PROCESSED_INPUT`、非 raw モード）のときだけ `CONIN$` を覗いて `SIGTSTP` を送出する。
 
 ### 3.3 待機の方式（`shim_fd.c`、`shim_proc.c`、`shim_signal.c`）
@@ -242,6 +253,7 @@ win-zsh/
 | できないこと | 理由 | 代替 |
 |---|---|---|
 | 外部の `tee`（MSYS 製・Rust 製）への `>(cmd)` と、パイプを指す `/dev/stdout` | 名前付きパイプは「切り詰めて開く」操作（`TRUNCATE_EXISTING` 等）を拒否する | 内蔵の `tee` を使う（`command tee` としない）。`fopen("w")` 等で切り詰めずに開くプログラムはそのまま動く |
+| Windows 11 24H2 より前で、短いプログラムを繰り返すループを必ず 1 回の `Ctrl-C` で止める | 終わりかけのプログラムがあると、OS が zsh に通知しないことがある（3.2） | もう一度 `Ctrl-C` を押す |
 | `mkfifo` コマンドで作る永続 FIFO | NTFS に FIFO ファイル種別が無い | `<(...)` `>(...)`、`coproc` |
 | `chmod +x` だけで実行可能にする | NTFS に POSIX 実行ビットが無い | 拡張子を付けるか先頭に `#!` 行を書く |
 | `chmod` による読み取り禁止、setuid / setgid / sticky | Windows の権限は ACL で管理される（`chmod` は読み取り専用属性のみ反映） | `icacls` |
