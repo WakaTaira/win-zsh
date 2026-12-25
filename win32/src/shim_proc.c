@@ -11,7 +11,7 @@
  * その間の kill(pid, 0) が「まだ居る」と答えると、zsh は二度と来ない SIGCHLD を待ち続ける。
  * ハンドルを保持している間は PID が再利用されないので、記録にある PID は必ず回収済みの子を指す。
  */
-#define REAPED_HISTORY 32
+#define REAPED_HISTORY 256
 static struct { DWORD pid; HANDLE process; } s_reaped[REAPED_HISTORY];
 static unsigned s_reaped_next;
 static DWORD s_last_waited;     /* waitpid() が最後に返した、終了した子 */
