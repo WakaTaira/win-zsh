@@ -79,6 +79,10 @@ extern PFN_NtResumeProcess      g_NtResumeProcess;
 extern PFN_NtQueryInformationFile g_NtQueryInformationFile;
 extern PFN_NtQueryPerformanceCounter g_NtQueryPerformanceCounter;
 
+/* 写し取ったプロセスに残る ntdll のロックの後始末 (shim_clone.c) */
+void wzsh_clone_find_stale_lock(HMODULE ntdll);
+void wzsh_clone_release_stale_lock(void);
+
 /* --- ファイルディスクリプタ・メタデータ --- */
 #define WZSH_MAX_FDS 2048
 

@@ -311,6 +311,7 @@ pid_t wzsh_fork(void) {
 
     NTSTATUS st = clone_process(&info);
     if (st == STATUS_PROCESS_CLONED) {
+        wzsh_clone_release_stale_lock();
         init_forked_child(parent_pid, parent_real_pid, birth_floor);
         wzsh_signal_reset_after_fork();
         wzsh_stdio_init_forked_child();
