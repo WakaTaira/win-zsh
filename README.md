@@ -9,6 +9,8 @@ Windows 対応の本体は `win32/` の互換層（shim）にあり、本家ソ�
 - **シェル構文とプロセス制御**: `ntdll.dll!RtlCloneUserProcess` による Copy-on-Write `fork()` と外部プロセス起動用の Spawn Broker により、サブシェル `(...)`、コマンド置換 `$(...)`、プロセス置換 `<(...)` `>(...)`、シェル関数を含む多段パイプラインを本家 C コードのまま実行できます。
 - **ジョブ制御とシグナル**: `&`、`fg`、`bg`、`jobs`、`kill`、`trap`、`Ctrl-C`、`Ctrl-Z`（ネイティブプログラムおよび zsh サブシェル）、ウィンドウリサイズ時の `SIGWINCH` が動作します。
 - **対話機能とプラグイン**: ZLE 行編集（UTF-8 / 絵文字などの補助面文字対応）、`RPROMPT`、`compinit` による補完、`zsh/zpty`、`zsh/regex`、`zsh/datetime`、`zsh/system`（`zsystem flock` を含む）などの内蔵モジュールが利用できます。`oh-my-zsh`、`zsh-autosuggestions`、`zsh-syntax-highlighting`、`zsh-async`、`pure` の動作を確認しています。
+- **Perl 互換の正規表現**: `zsh/pcre`（`pcre_compile`・`pcre_match`、`setopt rematch_pcre` での `=~`）が、PCRE2 の静的な組み込みにより UTF-8 で使えます。
+- **ログオンの監視と拡張属性**: `zsh/watch`（`WATCH`、`log`）は Windows にログオン中の利用者を、`zsh/attr`（`zgetattr` など）は NTFS の代替データストリームを扱います。
 - **ネットワーク**: `zsh/net/tcp`（`ztcp`）、`zsh/net/socket`（`zsocket`）、`zsh/zftp` が、サブシェルやパイプの中も含めて動作します。
 - **クリップボード・ファイル監視・小道具**: `/dev/clipboard`、`zfswatch`、`tee`・`timeout`・`flock` などを内蔵しています（[Windows 向けの追加機能](#windows-向けの追加機能)）。
 - **Windows パスとスクリプト実行**: `C:/...`、`/c/...`、`C:\...`、`//server/share`、`/tmp`、`/dev/null`、`/dev/zero`、`/dev/urandom` 等を扱えます。`.exe` / `.com` / `.cmd` / `.bat` の拡張子解決に加え、`#!/bin/bash` や `#!/usr/bin/env -S ...` などのシバン付きスクリプト、シバンのない `.ps1` の実行に対応しています。
@@ -56,11 +58,13 @@ pwsh scripts/build.ps1
 - `build/bin/zsh.exe`: シェル本体（有効なモジュールを静的リンク済み）
 - `build/share/zsh/functions/`: `compinit` 等の付属シェル関数一式
 
+最初のビルドでは、PCRE2 の公式リリースの書庫を `upstream/` へ取得し、SHA256 を確かめて組み込みます。60 秒以内に取得できないときは警告を出し、`zsh/pcre` だけを外してビルドを続けます。ネットワークに接続できない環境で組み込むには、警告に表示された書庫を `upstream/` に置いてください。最初から組み込まない場合は、CMake に `-DWINZSH_PCRE=OFF` を指定します。
+
 クリーンビルドを行う場合は `pwsh scripts/build.ps1 -Clean` を実行します（`build/` 全体が削除されます）。
 
 ## 検査
 
-公式テストスイート（`Test/*.ztst`）、Linux の `zsh` で記録した出力との突き合わせ（`tests/compat/`）、Windows 固有の振る舞いのテスト、ConPTY 経由の対話テスト、`--headless` のテストをまとめて実行します。テストは画面に表示されない別のウィンドウステーションの中で動くため、ウィンドウは開かず、クリップボードにも触れません。ウィンドウを実際に開くテストは、`python tests/test_headless.py --visible` としたときだけ実行します。
+公式テストスイート（`Test/*.ztst`）、Linux の `zsh` で記録した出力との突き合わせ（`tests/compat/`）、Windows 固有の振る舞いのテスト、`docs/recipes.md` の例、1 分間の高負荷の検査、ConPTY 経由の対話テスト、`--headless` のテスト、文書の番号などの確認をまとめて実行します。テストは画面に表示されない別のウィンドウステーションの中で動くため、ウィンドウは開かず、クリップボードにも触れません。ウィンドウを実際に開くテストは、`python tests/test_headless.py --visible` としたときだけ実行します。
 
 ```powershell
 pwsh scripts/test.ps1
@@ -85,6 +89,15 @@ python tests/test_headless.py build/bin/zsh.exe
 
 # ソケットの検査だけを実行する（127.0.0.1 と ::1 だけを使う）
 python tests/test_network.py build/bin/zsh.exe
+
+# docs/recipes.md の例だけを実行する
+python tests/test_recipes.py build/bin/zsh.exe
+
+# 文書の番号や本数と、スクリプトが古い Python でも読めることを確かめる
+python tests/test_repository.py
+
+# fork・パイプ・シグナル・ソケットなどを繰り返し、ハンドルやメモリの漏れを調べる（24h なども指定できる）
+python tests/soak.py build/bin/zsh.exe --time 10m
 
 # 起動・glob・条件式などの所要時間を測る（複数の exe を渡すと交互に実行して比べる）
 python tests/bench.py build/bin/zsh.exe
@@ -180,11 +193,29 @@ done
 
 - `tee >(cmd)` のようなプロセス置換への書き込みや、サブシェルからの `stty` も動作します。
 - 外部のコマンドを使うには、`command tee` や `tee.exe` と書くか、`disable tee` を実行します。対応していない指定は、同名の外部コマンドへ渡します。
-- `timeout 5 cmd` は GNU と同じ動作です。`timeout /t 5` のような Windows の書き方は、Windows 付属の `timeout.exe` へ渡します。
+- `timeout 5 cmd` は GNU と同じ動作です。`cmd` が zsh のスクリプトなら、その中で動いている外部プログラムも一緒に止めます（[例外](DESIGN.md#5-制約と代替)があります）。`timeout /t 5` のような Windows の書き方は、Windows 付属の `timeout.exe` へ渡します。
 
 ### 待ち受けるアドレスの指定
 
 `ztcp -l` は、Linux と同じくすべてのアドレスで待ち受けます。環境変数 `WINZSH_LISTEN_ADDRESS` に `127.0.0.1` などを設定すると、そのアドレスだけで待ち受け、ファイアウォールの確認画面が出ません。
+
+### 追跡ログ（`WINZSH_TRACE`）
+
+環境変数 `WINZSH_TRACE` にファイル名を設定して起動すると、fork・exec・wait・kill・シグナルの配送・パイプ・ファイルを開く操作・端末の設定変更などを、1 件 1 行で追記します。動かない原因を調べるときや、不具合の報告に使えます。
+
+```zsh
+WINZSH_TRACE=trace.log zsh ./job.zsh
+```
+
+```
+2026-12-25T01:23:45.678901Z 12345 exec path="C:/Windows/System32/cmd.exe" argc=3
+2026-12-25T01:23:45.679512Z 12345 exec-start win32_pid=23456
+```
+
+- 時刻は UTC、次の数字は zsh から見た PID です。fork した子や入れ子の zsh も同じファイルへ書き、行は混ざりません。
+- **開いたファイルや実行したプログラムのパスは記録されます。** 他人に渡す前に中身を確かめてください。
+- コマンドの引数には秘密が含まれることがあるため、既定では個数だけを記録します。`WINZSH_TRACE_ARGS=1` も設定すると中身を記録します。環境変数の値と、読み書きした内容は記録しません。
+- ソケットの操作は記録しません。ファイルは自動では消えず、大きくなり続けます。
 
 ## 全利用者向けの設定ファイル
 
@@ -194,6 +225,7 @@ Linux の `/etc/zshenv`・`/etc/zshrc` などに当たるファイルは、`zsh.
 
 Windows および NTFS の仕組みに起因する主な制約は以下のとおりです。理由と代替手段の全一覧は [DESIGN.md](DESIGN.md) の 5 章を参照してください。
 
+- **ログオフとシャットダウン**: 端末を閉じると `HUP`、ログオフでは `HUP`、シャットダウンでは `TERM`（対話シェルでは `HUP`）の `trap` が動き、後始末に使えるのは約 4 秒です。ログオフとシャットダウンは模擬した通知だけで検査しており、実際の動作は未確認です。
 - **ファイルシステム上の FIFO と権限**: `mkfifo` コマンドによる永続的な FIFO 作成、`chmod +x` だけでの実行権付与、`chmod` による読み取り禁止や setuid / setgid / sticky ビットには対応していません（プロセス置換 `<(...)` `>(...)` は名前付きパイプで動作します）。
 - **MSYS 製プログラムへの FD 3 以降の引き継ぎ**: Git for Windows の `sh` などには、FD 0〜2 だけが渡ります（ネイティブ製プログラムには 3 以降も渡ります）。
 - **資源制限**: `ulimit` は `-t`（CPU 時間）と `-v`・`-d`（メモリ）が有効です。それ以外に有限の値を設定するとエラーになります。
@@ -202,7 +234,7 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
 - **使用中ディレクトリの操作**: カレントディレクトリとして使用中のフォルダは Windows がハンドルで保護するため、改名・削除できません。
 - **MSYS 製プログラムへの `Ctrl-Z`**: MSYS ランタイムとの端末制御の競合を避けるため、MSYS 製プログラムを `Ctrl-Z` で一時停止することはできません（`Ctrl-C` による中断や、最初から `&` を付けたバックグラウンド実行は可能です）。
 - **`zsh/zpty` 内の外部プログラム**: `zpty` 用の擬似端末はパイプと自前の行規律で実装しているため、zsh 同士では端末として振る舞いますが、外部プログラムからはパイプに見えます。
-- **パスの長さ制限と未対応モジュール**: 互換層のパス処理は従来の `MAX_PATH`（約 260 文字）を基準としたバッファ長に従っています。また、外部 C ライブラリに依存する一部のモジュール（`zsh/curses`、`zsh/pcre`、`zsh/db/gdbm` 等）は除外しています（POSIX 拡張正規表現は `zsh/regex` で利用できます）。
+- **パスの長さ制限と未対応モジュール**: 互換層のパス処理は従来の `MAX_PATH`（約 260 文字）を基準としたバッファ長に従っています。また、外部 C ライブラリに依存する一部のモジュール（`zsh/curses`、`zsh/db/gdbm`）は除外しています。
 
 ## 配布物の作成
 
@@ -212,13 +244,18 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
 pwsh scripts/package.ps1 -Version 5.9.3-windows.2
 ```
 
+zip には、本家 `zsh` と PCRE2 のライセンス（`LICENSE-zsh`、`LICENSE-pcre2`）も入ります。作る前に `zsh.exe` で `zsh/pcre` を読み込めることを確かめ、読み込めなければ中止します。
+
 ## 詳しい文書
 
+- [docs/recipes.md](docs/recipes.md): 常駐・並列実行・coproc・TCP サーバー・フォルダの監視・クリップボードなどの実用例
 - [DESIGN.md](DESIGN.md): アーキテクチャ設計（`RtlCloneUserProcess` と Spawn Broker の仕組み、プロセス表、コンソール・擬似端末・FIFO の設計）、制約と代替手段、Linux との対応一覧
 - [UPSTREAM.md](UPSTREAM.md): 本家 `zsh` の新しい版への追従手順、パッチ一覧、動作確認とテスト結果の記録、取得物の出所
 
 ## ライセンス
 
 このリポジトリのコードは [MIT License](LICENSE) です。ただし、本家 `zsh` に由来する部分（`patches/` の内容と、ビルドした `zsh.exe`・付属関数）には、本家のライセンス（[LICENCE](https://github.com/zsh-users/zsh/blob/master/LICENCE)）が適用されます。
+
+`zsh.exe` に組み込む [PCRE2](https://github.com/PCRE2Project/pcre2) には、[BSD ライセンス](https://github.com/PCRE2Project/pcre2/blob/main/LICENCE.md)が適用されます。
 
 本家の付属関数のうち、GPL の補完関数（`_darcs`、`_osc`、`_qdbus`、`_zypper`）は配布版の zip に含めていません。自分でビルドした場合は含まれます。

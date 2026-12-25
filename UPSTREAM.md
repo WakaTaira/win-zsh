@@ -3,7 +3,7 @@
 本家 zsh への変更は `patches/` のパッチ列だけで管理する。`upstream/zsh/` は「公式リポジトリの clone にパッチを当てた作業ツリー」であり、ローカルコミットは作成しない。
 
 - **基準版**：`zsh-5.9.3`（`b028730f2476139d657ff4e329ff5c9a6f9781f7`）。`patches/BASE` に記録している
-- **変更量**：24 ファイル、+347 行 / -107 行（基準版に対するパッチ 13 本の合計）
+- **変更量**：25 ファイル、+370 行 / -109 行（基準版に対するパッチ 15 本の合計）
 - **構成方針**：Windows 固有の処理は `win32/`（互換層）に置く。本家の `Test/` は変更していない
 
 ## 1. 新しい版へ追従する
@@ -30,7 +30,7 @@ pwsh scripts/build.ps1; pwsh scripts/test.ps1          # 3. 本体を作り直�
 |---|---|
 | 未宣言の関数でコンパイルが止まる | 本家が新しい POSIX 関数を使い始めた。`win32/include/` に宣言、`win32/src/` に実装を追加する |
 | `config.h` の定義が足りない | `win32/include/config.h`（`configure` の生成物に相当する手書きの構成定義） |
-| モジュールの追加・削除 | `scripts/gen_zsh_code.py` の `EXCLUDED_MODULES`。除外一覧に無いモジュールは自動で静的リンクされる |
+| モジュールの追加・削除 | `scripts/gen_zsh_code.py` の `EXCLUDED_MODULES`。除外一覧に無いモジュールは自動で静的リンクされる（`zsh/pcre` は `cmake/pcre2.cmake`） |
 | `C:/...` を相対パスと誤認する | 新しく追加された `== '/'` 判定。`IS_ABSPATH` に置き換える（`0008-absolute-paths`） |
 | 検査が途中で止まる（ハング） | `python tools/stackdump.py <PID>` で停止位置のスタックを関数名付きで確認する（共有メモリ状態は `python tools/shmdump.py`） |
 
@@ -56,13 +56,15 @@ python scripts/sync_upstream.py verify   # 基準版 + patches/ が upstream/zsh
 | `0004-runtime-init` | 1 | +3 -0 | `main()` の先頭で互換層（`wzsh_runtime_init`）を初期化する |
 | `0005-crlf-input` | 2 | +25 -0 | CRLF 改行のスクリプト・関数ファイルと、CRLF を出力する外部プログラムの出力を受け入れる |
 | `0006-executable-lookup` | 2 | +21 -6 | 実行ビットの代わりに拡張子（`.exe` `.com` `.cmd` `.bat`）でコマンドを探索・ハッシュ登録する |
-| `0007-exec-hooks` | 1 | +32 -3 | プロセス置換の名前付きパイプパス生成と、組み込みコマンドだけのループでのシグナル配送フック。クリップボードへの反映の失敗を終了状態へ移す処理と、変数 `STTY` の適用に組み込みの `stty` を使う変更、`tee`・`timeout`・コマンド形の `flock` を外部コマンドと同じく fork して動かす変更を含む |
+| `0007-exec-hooks` | 1 | +45 -3 | プロセス置換の名前付きパイプパス生成と、組み込みコマンドだけのループでのシグナル配送フック。処理待ちの `Ctrl-C` を fork した子にも伝える。クリップボードへの反映の失敗を終了状態へ移す処理と、変数 `STTY` の適用に組み込みの `stty` を使う変更、`tee`・`timeout`・コマンド形の `flock` を外部コマンドと同じく fork して動かす変更を含む |
 | `0008-absolute-paths` | 9 | +143 -62 | 先頭 `'/'` の絶対パス判定を `IS_ABSPATH` に置き換え、ドライブ文字をルートとして扱う |
 | `0009-shell-functions` | 5 | +5 -5 | 付属シェル関数（補完・ユーティリティ）での絶対パス判定に `C:/` 形式を認める |
 | `0010-upstream-read-fix` | 2 | +29 -15 | 本家 `workers/52468` の先取り。5.9.3 の `read -s` で入力が画面にエコーされる本家の不具合を修正する。取り込み済みの版には適用せず、`adopt` 時に自動除外される |
 | `0011-rlimit-check` | 1 | +8 -0 | Windows で強制できない資源制限を `limit` / `ulimit` の時点でエラーにする |
 | `0012-bgnice-default` | 1 | +5 -0 | `BG_NICE` を既定で無効にする |
 | `0013-cheap-stat` | 2 | +43 -0 | 結果に影響しないときは実行ビットの判定を省き、`**/` の探索では `readdir` の種別を使う |
+| `0014-pipeline-interrupt` | 1 | +6 -2 | パイプラインの先頭が先に終わっていても、`Ctrl-C` でループを止める。5.9.1 では止まり、5.9.3 で止まらなくなった動作を補う |
+| `0015-reused-pid-status` | 1 | +4 -0 | 終わった背景ジョブと同じ PID が新しい子に使われたとき、`wait` が前の子の終了状態を返さないようにする。Windows は PID を短い間隔で使い回す |
 | `pending/9001-master-getmypath` | 1 | +1 -1 | 5.9.3 より後に追加された `getmypath()`（`$ZSH_EXEPATH` 算出）の絶対パス判定を `IS_ABSPATH` にする |
 
 上流の更新時に最も衝突しやすいのは `0008-absolute-paths` だが、機械的な条件式の置き換えであるため、衝突解消はほぼ「同様の `IS_ABSPATH` 判定に揃える」だけで済む。
@@ -103,7 +105,7 @@ pwsh scripts/build.ps1
 - **X03zlebindkey**（散発）：検査冒頭の `stty ... susp undef` が `zpty` 内の外部コマンドからは効かず、`^Z` が停止シグナル（`SIGTSTP`）として扱われることがある。`susp` を最初から無効化した一時ビルドでは 75 回中 0 回の停止だった。同じ原因により、同じ仕組みを使う **X02zlevi** と **X05zleincarg** も停止することがある（X05 は 16 回中 2 回）。
 - **X01zleemacs**（散発）：30 回中 2 回ほど、貼り付けの取り消し（undo）検査で停止する。原因は未特定。`^Z` を使わない検査であるため、上記とは別原因の可能性がある。
 
-なお、スキップ 3 スイートは、特権ユーザー前提の検査および除外モジュール（`zsh/pcre`、`zsh/db/gdbm`）の検査である。
+なお、スキップされるスイートは、特権ユーザー前提の検査および除外モジュール `zsh/db/gdbm`の検査である。
 
 ### その他の動作確認
 
@@ -119,6 +121,13 @@ pwsh scripts/build.ps1
 
 常駐、FD 操作、引数渡しなどの台本と、Linux の zsh で記録した出力（`.out`）を置いている。`python tests/test_compat.py --record` は、WSL の zsh で出力を記録し直す。未対応の台本は `tests/compat/known_failures.json` に理由と issue 番号を記す。
 
+### 自動検査（GitHub Actions）
+
+`.github/workflows/test.yml` が、push と pull request のたびに `windows-latest`（Windows Server 2025）と `windows-2022` でビルドと `scripts/test.ps1` を実行する。x64 の Windows 11 のイメージは提供されていない。
+
+- GCC と基本コマンドは `scripts/ci_tools.ps1` が版とハッシュを固定して取得する。CMake・Ninja・Python と action も版を固定している。
+- この環境で動かない検査は、`tests/ci_skip.json` に理由を添えて登録すると外れる（書き方は `tests/skips.py`）。
+
 ### 既知の失敗管理
 
 Windows の仕様上避けられない公式テストの失敗は、`tests/expected_failures.json` にスイート名・テストケース名・理由を 1 件ずつ記録している。`scripts/test.ps1`（`run_tests.py --check`）は、この一覧に無い新規の失敗またはタイムアウトが発生した場合に終了コード `1` を返す。Windows 上の制約と代替手段は [DESIGN.md](DESIGN.md) の 5 章を参照。
@@ -128,10 +137,17 @@ Windows の仕様上避けられない公式テストの失敗は、`tests/expec
 | 取得物 | 出所 | 確認した版・コミット |
 |---|---|---|
 | zsh | https://github.com/zsh-users/zsh | `zsh-5.9.3`（基準版）/ 追従確認は `master` `9f2a94f1a`（2026-12-21） |
+| PCRE2 | https://github.com/PCRE2Project/pcre2 | `pcre2-10.50`（公式リリースの `pcre2-10.50.tar.bz2`） |
 | oh-my-zsh | https://github.com/ohmyzsh/ohmyzsh | `0893db3e715c` |
 | zsh-autosuggestions | https://github.com/zsh-users/zsh-autosuggestions | `85919cd1ffa7` |
 | zsh-syntax-highlighting | https://github.com/zsh-users/zsh-syntax-highlighting | `0c549153c86f` |
 | zsh-async | https://github.com/mafredri/zsh-async | `ee1d11b68c38` |
 | pure | https://github.com/sindresorhus/pure | `d88d3653f578` |
 
-`zsh` 以外の取得物は動作確認のみに使用した（`build/compat/`）。ビルド成果物には含まれない。
+`zsh` と PCRE2 以外の取得物は動作確認のみに使用した（`build/compat/`）。ビルド成果物には含まれない。
+
+PCRE2 の版と SHA256 は `cmake/pcre2.cmake` で固定している。版を上げるときは、次の順に行う。
+
+1. `PCRE2_VERSION` と `PCRE2_SHA256` を書き換える。ハッシュは GitHub のリリースに表示される値と照合する。
+2. 書庫の `NON-AUTOTOOLS-BUILD.md` にあるソースの一覧を `PCRE2_SOURCES` と見比べる。
+3. `python scripts/run_tests.py V07` と `python tests/test_compat.py -k pcre` を通す。
