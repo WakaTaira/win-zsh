@@ -9,6 +9,8 @@ Windows 対応の本体は `win32/` の互換層（shim）にあり、本家ソ�
 - **シェル構文とプロセス制御**: `ntdll.dll!RtlCloneUserProcess` による Copy-on-Write `fork()` と外部プロセス起動用の Spawn Broker により、サブシェル `(...)`、コマンド置換 `$(...)`、プロセス置換 `<(...)` `>(...)`、シェル関数を含む多段パイプラインを本家 C コードのまま実行できます。
 - **ジョブ制御とシグナル**: `&`、`fg`、`bg`、`jobs`、`kill`、`trap`、`Ctrl-C`、`Ctrl-Z`（ネイティブプログラムおよび zsh サブシェル）、ウィンドウリサイズ時の `SIGWINCH` が動作します。
 - **対話機能とプラグイン**: ZLE 行編集（UTF-8 / 絵文字などの補助面文字対応）、`RPROMPT`、`compinit` による補完、`zsh/zpty`、`zsh/regex`、`zsh/datetime`、`zsh/system`（`zsystem flock` を含む）などの内蔵モジュールが利用できます。`oh-my-zsh`、`zsh-autosuggestions`、`zsh-syntax-highlighting`、`zsh-async`、`pure` の動作を確認しています。
+- **ネットワーク**: `zsh/net/tcp`（`ztcp`）、`zsh/net/socket`（`zsocket`）、`zsh/zftp` が、サブシェルやパイプの中も含めて動作します。
+- **クリップボード・ファイル監視・小道具**: `/dev/clipboard`、`zfswatch`、`tee`・`timeout`・`flock` などを内蔵しています（[Windows 向けの追加機能](#windows-向けの追加機能)）。
 - **Windows パスとスクリプト実行**: `C:/...`、`/c/...`、`C:\...`、`//server/share`、`/tmp`、`/dev/null`、`/dev/zero`、`/dev/urandom` 等を扱えます。`.exe` / `.com` / `.cmd` / `.bat` の拡張子解決に加え、`#!/bin/bash` や `#!/usr/bin/env -S ...` などのシバン付きスクリプト、シバンのない `.ps1` の実行に対応しています。
 
 ## インストール（scoop）
@@ -58,13 +60,13 @@ pwsh scripts/build.ps1
 
 ## 検査
 
-公式テストスイート（`Test/*.ztst`）、ConPTY 経由の対話テスト、`--headless` のテストをまとめて実行します。最後のテストでは、最小化されたウィンドウが数秒開きます。
+公式テストスイート（`Test/*.ztst`）、Linux の `zsh` で記録した出力との突き合わせ（`tests/compat/`）、Windows 固有の振る舞いのテスト、ConPTY 経由の対話テスト、`--headless` のテストをまとめて実行します。テストは画面に表示されない別のウィンドウステーションの中で動くため、ウィンドウは開かず、クリップボードにも触れません。ウィンドウを実際に開くテストは、`python tests/test_headless.py --visible` としたときだけ実行します。
 
 ```powershell
 pwsh scripts/test.ps1
 ```
 
-`tests/expected_failures.json` に登録された既知の失敗以外が発生した場合、終了コード `1` を返します。
+`tests/expected_failures.json` と `tests/compat/known_failures.json` に登録された既知の失敗以外が発生した場合、終了コード `1` を返します。
 
 個別に実行する場合は以下のコマンドを使用します。
 
@@ -72,14 +74,23 @@ pwsh scripts/test.ps1
 # 公式テストで特定のスイートだけを実行する（前方一致）
 python scripts/run_tests.py A04 D03
 
+# Linux との突き合わせだけを実行する（-k で台本名絞り込み可）
+python tests/test_compat.py build/bin/zsh.exe
+
 # 対話テストだけを実行する（-k でテスト名絞り込み可）
 python tests/test_interactive.py build/bin/zsh.exe
 
 # --headless と、端末なしでの起動だけを実行する
 python tests/test_headless.py build/bin/zsh.exe
+
+# ソケットの検査だけを実行する（127.0.0.1 と ::1 だけを使う）
+python tests/test_network.py build/bin/zsh.exe
+
+# 起動・glob・条件式などの所要時間を測る（複数の exe を渡すと交互に実行して比べる）
+python tests/bench.py build/bin/zsh.exe
 ```
 
-公式テストの実行には、ビルド時に生成される補助コマンド（`build/bin/ztst_helpers/`）のほか、`cat`・`sort`・`wc` 等の基本的な外部コマンドが `PATH`（または `~/scoop/apps/uutils-coreutils/current`）にあることを前提としています。
+公式テストの実行には、ビルド時に生成される補助コマンド（`build/bin/ztst_helpers/`）のほか、`cat`・`sort`・`wc` 等の基本的な外部コマンドが `PATH`（または `~/scoop/apps/uutils-coreutils/current`）にあることを前提としています。突き合わせの台本では、Git for Windows 付属の `sed`・`awk` などを使います。
 
 ## 設置と起動
 
@@ -124,16 +135,74 @@ zsh.exe --headless C:\path\to\script.zsh
 
 24H2 より前の Windows では、`--headless` を付けてもウィンドウが表示されます。
 
+## Windows 向けの追加機能
+
+### クリップボード（`/dev/clipboard`）
+
+ファイルと同じように読み書きできます。外部プログラムの標準入出力や引数にも使えます。
+
+```zsh
+print hello > /dev/clipboard              # 書く（追記は >>）
+text=$(</dev/clipboard)                   # 読む
+cp shot.png /dev/clipboard/png            # 画像をコピーする
+cat </dev/clipboard/png > shot.png        # 画像を保存する
+print -l $PWD/*.pdf > /dev/clipboard/files   # ファイルをコピーした状態にする（1 行 1 パス）
+cat </dev/clipboard/formats               # 今ある形式の一覧
+```
+
+- 形式は `/text`（既定）、`/png`、`/html`、`/files` です。スクリーンショットなど、他のアプリが置いた画像も PNG として読めます。
+- テキストは UTF-8 で扱い、改行は読むときに LF、書くときに CRLF へ変換します。
+- 指定した形式が無いときに読むと `no such file or directory` になります。UTF-8 でないテキストや PNG でないデータを書くと、元の内容を変えずにエラーになります。
+
+### ファイル監視（`zfswatch`）
+
+```zsh
+zmodload zsh/win/watch
+
+# 変更のたびに make を実行する（-r は下位のフォルダも含む、-p は対象、-i は除外）
+zfswatch -r -p '*.(c|h)' -i '(.git|build)' -x 'make' src
+
+# FD で受け取り、変更の内容を調べる
+zfswatch -r -v fd src
+while zfswatch -u $fd; do
+  for kind file old in "${reply[@]}"; do print "$kind $file"; done
+done
+```
+
+- 種別は `create`・`delete`・`modify`・`rename` のほか、変更が多すぎて個別に伝えられないときの `overflow`（フォルダを調べ直してください）と、監視を続けられなくなったときの `gone` です。
+- 変更は 0.1 秒静かになるまでまとめて届きます（`-w 秒` で変更）。`-u` の終了状態は、変更ありが 0、`-t` の時間切れが 1、監視の終了とエラーが 2 です。
+- FD は `zselect` や `zle -F` でも待てます。監視をやめるときは `zfswatch -c $fd` を実行します。
+- 実行するコマンドが監視対象へ書き込むと、繰り返し実行されます。出力先は `-i` で除いてください。
+
+### 内蔵の小道具
+
+`tee`・`stty`・`flock`・`pgrep`・`pkill`・`pidof`・`timeout` は、外部コマンドが無くても使えます。最初に使ったときに自動で読み込まれます。
+
+- `tee >(cmd)` のようなプロセス置換への書き込みや、サブシェルからの `stty` も動作します。
+- 外部のコマンドを使うには、`command tee` や `tee.exe` と書くか、`disable tee` を実行します。対応していない指定は、同名の外部コマンドへ渡します。
+- `timeout 5 cmd` は GNU と同じ動作です。`timeout /t 5` のような Windows の書き方は、Windows 付属の `timeout.exe` へ渡します。
+
+### 待ち受けるアドレスの指定
+
+`ztcp -l` は、Linux と同じくすべてのアドレスで待ち受けます。環境変数 `WINZSH_LISTEN_ADDRESS` に `127.0.0.1` などを設定すると、そのアドレスだけで待ち受け、ファイアウォールの確認画面が出ません。
+
+## 全利用者向けの設定ファイル
+
+Linux の `/etc/zshenv`・`/etc/zshrc` などに当たるファイルは、`zsh.exe` の一つ上のフォルダにある `etc` から読み込みます。たとえば `bin\zsh.exe` に対しては `etc\zshenv` です。scoop で更新すると新しい版のフォルダに切り替わり、このフォルダは引き継がれません。個人の設定には `~/.zshenv` や `~/.zshrc` を使ってください。
+
 ## 主な制約
 
 Windows および NTFS の仕組みに起因する主な制約は以下のとおりです。理由と代替手段の全一覧は [DESIGN.md](DESIGN.md) の 5 章を参照してください。
 
 - **ファイルシステム上の FIFO と権限**: `mkfifo` コマンドによる永続的な FIFO 作成、`chmod +x` だけでの実行権付与、`chmod` による読み取り禁止や setuid / setgid / sticky ビットには対応していません（プロセス置換 `<(...)` `>(...)` は名前付きパイプで動作します）。
-- **`tee >(...)` の制限**: Windows の名前付きパイプは切り詰めオープン（`TRUNCATE_EXISTING` 等）を拒否するため、MSYS 製や Rust 製の `tee` に `>(...)` を渡すと失敗します。zsh の複数リダイレクト（`cmd1 > >(cmd2) > file`）で代替できます。
+- **MSYS 製プログラムへの FD 3 以降の引き継ぎ**: Git for Windows の `sh` などには、FD 0〜2 だけが渡ります（ネイティブ製プログラムには 3 以降も渡ります）。
+- **資源制限**: `ulimit` は `-t`（CPU 時間）と `-v`・`-d`（メモリ）が有効です。それ以外に有限の値を設定するとエラーになります。
+- **`BG_NICE`**: 既定で無効です。Windows では、優先度を下げたジョブは CPU が埋まっている間まったく進まないためです。`setopt bgnice` で有効にできます。
+- **`read` の行編集**: 上矢印や `F7` による、コンソール標準の履歴呼び出しは使えません。
 - **使用中ディレクトリの操作**: カレントディレクトリとして使用中のフォルダは Windows がハンドルで保護するため、改名・削除できません。
 - **MSYS 製プログラムへの `Ctrl-Z`**: MSYS ランタイムとの端末制御の競合を避けるため、MSYS 製プログラムを `Ctrl-Z` で一時停止することはできません（`Ctrl-C` による中断や、最初から `&` を付けたバックグラウンド実行は可能です）。
 - **`zsh/zpty` 内の外部プログラム**: `zpty` 用の擬似端末はパイプと自前の行規律で実装しているため、zsh 同士では端末として振る舞いますが、外部プログラムからはパイプに見えます。
-- **パスの長さ制限と未対応モジュール**: 互換層のパス処理は従来の `MAX_PATH`（約 260 文字）を基準としたバッファ長に従っています。また、UNIX ドメインソケット（`zsh/net/socket`）や外部 C ライブラリに依存する一部のモジュール（`zsh/curses`、`zsh/pcre`、`zsh/db/gdbm` 等）は除外しています（POSIX 拡張正規表現は `zsh/regex` で利用できます）。
+- **パスの長さ制限と未対応モジュール**: 互換層のパス処理は従来の `MAX_PATH`（約 260 文字）を基準としたバッファ長に従っています。また、外部 C ライブラリに依存する一部のモジュール（`zsh/curses`、`zsh/pcre`、`zsh/db/gdbm` 等）は除外しています（POSIX 拡張正規表現は `zsh/regex` で利用できます）。
 
 ## 配布物の作成
 
