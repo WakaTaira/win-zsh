@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import ModuleType
 
 import soak
 import test_compat
@@ -630,20 +631,10 @@ def test_clipboard(exe: Path) -> None:
     check(code, 0)
 
 
-def test_folder_watch(exe: Path) -> None:
-    """zsh/win/watch (tests/windows_watch.py)。"""
-    script = Path(windows_watch.__file__)
+def run_script(module: ModuleType, exe: Path) -> None:
+    """別ファイルの検査をまとめて動かし、失敗したときはその出力を添えて報告する。"""
     done = subprocess.run(
-        [sys.executable, str(script), str(exe)], timeout=180, creationflags=NO_WINDOW
-    )
-    check(done.returncode, 0)
-
-
-def test_trace_log(exe: Path) -> None:
-    """WINZSH_TRACE (tests/windows_trace.py)。"""
-    script = Path(windows_trace.__file__)
-    done = subprocess.run(
-        [sys.executable, str(script), str(exe)],
+        [sys.executable, str(Path(module.__file__)), str(exe)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -652,6 +643,16 @@ def test_trace_log(exe: Path) -> None:
         creationflags=NO_WINDOW,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_folder_watch(exe: Path) -> None:
+    """zsh/win/watch (tests/windows_watch.py)。"""
+    run_script(windows_watch, exe)
+
+
+def test_trace_log(exe: Path) -> None:
+    """WINZSH_TRACE (tests/windows_trace.py)。"""
+    run_script(windows_trace, exe)
 
 
 def test_output_ends_with_shell(exe: Path) -> None:

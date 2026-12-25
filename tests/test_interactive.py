@@ -27,7 +27,8 @@ from skips import skipped
 
 ROOT = Path(__file__).resolve().parent.parent
 AREA = ROOT / "build" / "interactive"
-PROMPT = r"PROMPT> "
+# 古い conhost は、描き直すときに行末の空白を省く
+PROMPT = r"PROMPT>\s"
 PYTHON = f"'{Path(sys.executable).as_posix()}'"
 RC = """\
 PROMPT='PROMPT> '; RPROMPT='<RP>'
