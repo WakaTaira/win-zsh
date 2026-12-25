@@ -159,7 +159,7 @@ def check_daemon_survives_terminal(r: Recipe) -> None:
     r.write(log, "")
     terminal = Session(str(r.exe), ["-f", "-i"], env=r.environment({}), cwd=str(r.work))
     try:
-        terminal.wait("[%#] ", 20)
+        terminal.wait(r"[%#]\s", 20)
         terminal.send("zsh -f daemon.zsh start\r")
         until(lambda: "external" in r.read(log), "端末からの起動")
         K32.ClosePseudoConsole(terminal._pc)

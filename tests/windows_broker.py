@@ -296,10 +296,10 @@ def check_interactive(exe: Path) -> None:
 
     env = os.environ | {"CMD": "/c/Windows/System32/cmd.exe"}
     with Session(str(exe), ["-f", "-i"], env=env) as s:
-        s.wait("[%#] ", 20)
-        s.command("$CMD /c echo first", "[%#] ")
+        s.wait(r"[%#]\s", 20)
+        s.command("$CMD /c echo first", r"[%#]\s")
         kill_broker(identify(s.pid))
-        equal("\nsecond" in s.command("$CMD /c echo second", "[%#] "), True)
+        equal("\nsecond" in s.command("$CMD /c echo second", r"[%#]\s"), True)
         s.mark()
         s.send("$CMD /c ping -n 30 127.0.0.1\r")
         equal(s.wait("Reply|127.0.0.1.*127.0.0.1", 10), True)

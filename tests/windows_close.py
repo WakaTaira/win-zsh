@@ -143,7 +143,7 @@ class Terminal:
         self._processes = [self.process]
 
     def type(self, line: str) -> None:
-        self.session.wait("[%#] ", 20)
+        self.session.wait(r"[%#]\s", 20)
         self.session.send(line + "\r")
 
     def lines(self) -> list[str]:

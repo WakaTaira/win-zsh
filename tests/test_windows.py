@@ -556,7 +556,7 @@ def test_disowned_jobs_survive_terminal_close(exe: Path) -> None:
         }
         loop = "( trap 'print bye >> $LOG; exit' TERM; while :; do $PY -c 'print(1)' > $LOG.n; print tick >> $LOG; done ) &!"
         s = Session(str(exe), ["-f", "-i"], env=env, cwd=work)
-        s.wait("[%#] ", 20)
+        s.wait(r"[%#]\s", 20)
         shell = identify(s.pid)
         s.send(f"{loop}; print loop=$!; $PY -c $FREE &!\r")
         s.wait(r"loop=\d+", 20)
