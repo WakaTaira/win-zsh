@@ -31,6 +31,6 @@ cat out7
 # 大きなデータを、相手がゆっくり読む
 ztcp 127.0.0.1 $port; fd=$REPLY
 ( print -r -u $fd ${(l:300000::x:)} ) & sleep 0.2
-n=0; while (( n < 300002 )) && sysread -i $fd d; do (( n += $#d )); done; print total $n
+n=0; while (( n < 300003 )) && sysread -i $fd d; do (( n += $#d )); done; print total $n
 wait $!; ztcp -c $fd
 kill $server; wait $server; print server $?
