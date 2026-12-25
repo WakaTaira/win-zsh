@@ -249,7 +249,7 @@ def test_lost_watcher(exe: Path) -> None:
         "( exit 3 ); zfswatch -v fd w; print ready; read x; zfswatch -u $fd; print $?\n"
     )
     find = (
-        "(Get-CimInstance Win32_Process -Filter 'ParentProcessId=%d' | "
+        "(Get-CimInstance Win32_Process -Filter \"Name='zsh.exe' and ParentProcessId=%d\" | "
         "Where-Object CommandLine -notlike '*--winzsh-broker*').ProcessId"
     )
     with work_dir() as work:
