@@ -3,7 +3,7 @@
   "io_mkfifo": "ファイルとしての FIFO を作れない (#5)",
   "io_mkfifo_tokens": "ファイルとしての FIFO を作れない (#5)",
   "path_long": "260 文字を超えるパスを扱えない (#8)",
-  "path_special_names": "Windows で使えない文字を含む名前を作れない (#8)",
+  "path_trailing_names": "末尾のピリオドと空白は Windows が取り除く (#8)",
   "limits_filesize": "外部プログラムの書き込む大きさは制限できないため、ulimit -f はエラーにする (#4)",
   "io_fd_to_msys": "FD 3 以降が MSYS 製プログラムへ渡らない (#5)",
   "io_fd_to_msys_kinds": "FD 3 以降が MSYS 製プログラムへ渡らない (#5)"

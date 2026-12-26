@@ -77,6 +77,8 @@ struct wzsh_dirent *wzsh_readdir(WZSH_DIR *dirp) {
         }
     }
 
+    /* 書かれたまま渡すパスでは、元へ戻した名前が別のもの (代替データストリームなど) を指す */
+    if (!wzsh_is_verbatim_path(dirp->pattern)) wzsh_restore_names(dirp->fdata.cFileName);
     wzsh_wide_to_utf8(dirp->fdata.cFileName, dirp->ent.d_name, sizeof(dirp->ent.d_name));
     /* FNV-1a ハッシュによる簡易非ゼロ d_ino (厳密比較は stat の NTFS FileIndex が担う) */
     uint64_t h = 14695981039346656037ULL;

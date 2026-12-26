@@ -283,10 +283,11 @@ static int get_files(void) {
     CloseClipboard();
     const dropfiles_t *head = (const dropfiles_t *)raw.data;
     if (!raw.data || raw.len < sizeof(*head) || head->offset > raw.len || !head->wide) return fail(WZSH_CLIP_FAILED);
-    const wchar_t *p = (const wchar_t *)(raw.data + head->offset);
+    wchar_t *p = (wchar_t *)(raw.data + head->offset);
     const wchar_t *limit = (const wchar_t *)(raw.data + raw.len);
     int status = WZSH_CLIP_OK;
     while (status == WZSH_CLIP_OK && p < limit && *p) {
+        wzsh_restore_names(p);
         char *path = wzsh_wide_dup_utf8(p);
         if (!path) return fail(WZSH_CLIP_FAILED);
         wzsh_slashes_to_posix(path);

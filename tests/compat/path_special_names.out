@@ -4,7 +4,12 @@
 0 pipe\|x
 0 lt\<gt\>
 0 dq\"x
-0 trail.
-0 trail\ 
 0 tab$'\t'x
-dq\"x log-12:30.txt lt\<gt\> pipe\|x q\?x star\* tab x trail trail.
+0 あ:memo
+dq\"x log-12:30.txt lt\<gt\> pipe\|x q\?x star\* tab x あ:memo
+dir:1/f?
+dir:1 f?
+log-12:30.txt
+log-12:30.txt
+moved
+dq\"x lt\<gt\> pipe\|x star\* tab x

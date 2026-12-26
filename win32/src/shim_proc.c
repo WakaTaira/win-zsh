@@ -529,7 +529,7 @@ static void wstr_put_path_list(wstr_t *w, const char *src) {
 
         wchar_t welem[MAX_PATH * 2];
         int dev_fd = -1;
-        wzsh_path_to_win32(elem, welem, MAX_PATH * 2, &dev_fd);
+        wzsh_path_to_win32_as_is(elem, welem, MAX_PATH * 2, &dev_fd);
         if (!first) wstr_putc(w, L';');
         wstr_puts(w, welem);
         first = 0;
@@ -1093,7 +1093,7 @@ static wchar_t *translate_arg(const char *arg, int is_shell, wzsh_exe_kind_t kin
     wchar_t *out = (wchar_t *)malloc(MAX_PATH * 2 * sizeof(wchar_t));
     if (!out) return NULL;
     int dfd = -1;
-    wzsh_path_to_win32(arg, out, MAX_PATH * 2, &dfd);
+    wzsh_path_to_win32_as_is(arg, out, MAX_PATH * 2, &dfd);
     if (is_tmp && !use_backslash) {
         for (wchar_t *p = out; *p; p++) if (*p == L'\\') *p = L'/';
     }
@@ -1413,7 +1413,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
         }
 
         char real_script_posix[MAX_PATH * 4];
-        wzsh_win32_to_posix(wapp, real_script_posix, sizeof(real_script_posix));
+        wzsh_win32_to_posix_as_is(wapp, real_script_posix, sizeof(real_script_posix));
 
         int old_argc = 0;
         while (argv[old_argc]) old_argc++;

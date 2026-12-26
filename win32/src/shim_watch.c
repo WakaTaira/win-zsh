@@ -188,6 +188,8 @@ static void take_notification(watcher_t *w, watched_dir_t *d, const FILE_NOTIFY_
     wchar_t *wide = (wchar_t *)calloc(len + 1, sizeof(wchar_t));
     if (!wide) wzsh_exit(1);
     memcpy(wide, info->FileName, len * sizeof(wchar_t));
+    int is_dir = info->Action == FILE_ACTION_MODIFIED && is_directory(d, wide);
+    wzsh_restore_names(wide);
     char *name = wzsh_wide_dup_utf8(wide);
     if (!name) wzsh_exit(1);
     wzsh_slashes_to_posix(name);
@@ -201,7 +203,7 @@ static void take_notification(watcher_t *w, watched_dir_t *d, const FILE_NOTIFY_
         add_event(w, d, WZSH_WATCH_DELETE, KIND_DELETE, name, NULL);
         break;
     case FILE_ACTION_MODIFIED:
-        if (!is_directory(d, wide)) add_event(w, d, WZSH_WATCH_MODIFY, KIND_MODIFY, name, NULL);
+        if (!is_dir) add_event(w, d, WZSH_WATCH_MODIFY, KIND_MODIFY, name, NULL);
         break;
     case FILE_ACTION_RENAMED_OLD_NAME:
         d->renamed_from = name;

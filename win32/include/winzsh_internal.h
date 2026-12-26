@@ -362,7 +362,13 @@ typedef enum {
 } wzsh_special_path_t;
 
 wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd);
+wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd);
 void wzsh_win32_to_posix(const wchar_t *wpath, char *out, int out_cap);
+void wzsh_win32_to_posix_as_is(const wchar_t *wpath, char *out, int out_cap);
+int wzsh_is_drive_letter(wchar_t c);
+int wzsh_is_verbatim_path(const wchar_t *path);
+void wzsh_store_names(wchar_t *path);
+void wzsh_restore_names(wchar_t *path);
 void wzsh_win32_err_to_errno(DWORD err);
 
 /* --- 開かずに属性を得る stat の近道 (shim_stat.c) --- */

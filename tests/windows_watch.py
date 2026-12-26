@@ -114,6 +114,15 @@ while zfswatch -u $fd -t 1; do print -r -- "$reply"; done
     check(out[1].split()[-2:], ["delete", "w/e/f"])
 
 
+def test_special_names(exe: Path) -> None:
+    """Windows で使えない文字を含む名前を、元の名前で受け取れること。"""
+    script = """
+mkdir w/dir:1; zfswatch -w 1 -r -v fd w w/dir:1; print x > 'w/a?b:c'; print y > 'w/dir:1/e*'; zfswatch -u $fd
+print -rl -- ${(ou)${(M)reply:#w/*}}
+"""
+    check(run(exe, script), ["w/a?b:c", "w/dir:1/e*"])
+
+
 def test_filters(exe: Path) -> None:
     """再帰しない指定・名前・種別の絞り込みが効くこと。"""
     script = """

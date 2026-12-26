@@ -96,7 +96,8 @@ void wzsh_slashes_to_posix(char *p) {
     }
 }
 
-void wzsh_win32_to_posix(const wchar_t *wpath, char *out, int out_cap) {
+/* 区切りだけを直し、保存用の文字 (shim_names.c) は残す。他のプログラムにも開ける名前になる */
+void wzsh_win32_to_posix_as_is(const wchar_t *wpath, char *out, int out_cap) {
     if (!wpath || !out || out_cap <= 0) return;
     const wchar_t *src = wpath;
     if (wcsncmp(src, L"\\\\?\\", 4) == 0 && iswalpha(src[4]) && src[5] == L':') {
@@ -111,6 +112,19 @@ void wzsh_win32_to_posix(const wchar_t *wpath, char *out, int out_cap) {
     }
     wzsh_wide_to_utf8(src, out, out_cap);
     wzsh_slashes_to_posix(out);
+}
+
+/* Windows のパスを、zsh に見せる形へ直す */
+void wzsh_win32_to_posix(const wchar_t *wpath, char *out, int out_cap) {
+    if (!wpath || !out || out_cap <= 0) return;
+    wchar_t *shown = _wcsdup(wpath);
+    if (!shown) {
+        out[0] = '\0';
+        return;
+    }
+    wzsh_restore_names(shown);
+    wzsh_win32_to_posix_as_is(shown, out, out_cap);
+    free(shown);
 }
 
 /* Win32 エラーコードを POSIX errno へ正確に変換する */
@@ -147,12 +161,11 @@ void wzsh_win32_err_to_errno(DWORD err) {
     }
 }
 
-/* POSIX / Windows 混在パスを正規の Win32 UTF-16 パスまたは特殊デバイス種別へ変換する */
 /*
  * "C:/work/C:/plugin/x" のように絶対パスの途中へ別の絶対パスが連結されていれば、後ろ側を返す。
  * zsh プラグインの標準的な書き方 0=${${(M)0:#/<アスタリスク>}:-$PWD/$0} は、先頭が '/' でないパスを相対とみなして
- * $PWD を前置するため、ドライブ付きの絶対パスではこの形になる。':' を含む要素名は Windows に存在しないので、
- * 正しいパスを誤って切り詰めることはない。
+ * $PWD を前置するため、ドライブ付きの絶対パスではこの形になる。「英字 1 文字とコロン」だけの名前の
+ * フォルダは、この形と区別できない。"./c:/x" も C ドライブの直下を指す。
  */
 static const char *skip_to_embedded_drive(const char *path) {
     const char *found = path;
@@ -183,7 +196,11 @@ static int map_global_startup_file(const char *path, wchar_t *wout, int wout_cap
     return 0;
 }
 
-wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd) {
+/*
+ * POSIX / Windows 混在パスを Win32 の UTF-16 パスまたは特殊デバイス種別へ変換する。使えない文字は置き換えない。
+ * ワイルドカードや区切りとしての記号を含みうる文字列 (外部プログラムへの引数、PATH の要素) に使う。
+ */
+wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd) {
     if (out_dev_fd) *out_dev_fd = -1;
     if (!posix_path || !wout || wout_cap <= 0) return WZSH_PATH_NORMAL;
     posix_path = skip_to_embedded_drive(posix_path);
@@ -284,11 +301,18 @@ wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, in
         if (wout[i] == L'/') wout[i] = L'\\';
     }
     /* "C:" 単体はカレント相対になるのを避けるため "C:\" に補完 (明示 C:/ の場合のみは既に変換済) */
-    if (iswalpha(wout[0]) && wout[1] == L':' && wout[2] == L'\0') {
+    if (wzsh_is_drive_letter(wout[0]) && wout[1] == L':' && wout[2] == L'\0') {
         wout[2] = L'\\';
         wout[3] = L'\0';
     }
     return WZSH_PATH_NORMAL;
+}
+
+/* ファイルを指すパスを、Windows の API へ渡せる形に変換する */
+wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd) {
+    wzsh_special_path_t kind = wzsh_path_to_win32_as_is(posix_path, wout, wout_cap, out_dev_fd);
+    if (kind == WZSH_PATH_NORMAL && posix_path && wout && wout_cap > 0) wzsh_store_names(wout);
+    return kind;
 }
 
 /* Win32 FILETIME (1601年起点 100ns 単位) を POSIX struct timespec へ変換する */

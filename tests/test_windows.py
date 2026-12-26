@@ -1108,6 +1108,71 @@ zsetattr f Tag one; zsetattr f tag two; zgetattr f Tag; zlistattr f"""
     check("illegal byte sequence" in done.stderr, True)
 
 
+def test_names_are_shared_with_msys(exe: Path) -> None:
+    """使えない文字を含む名前が、Git Bash と同じ形で保存され、互いに元の名前で読めること。"""
+    env = os.environ | {"PATH": f"{test_compat.find_msys_bin()};{os.environ['PATH']}"}
+    marks = '":*?<>|\t\n\x01'
+    with work_dir() as work:
+        script = f'cd -- {shlex.quote(Path(work).as_posix())}; print -r z > $Z; bash -c \'cat "$Z"; echo m > "$M"\'; print -r -- $(<$M)'
+        done = zsh(exe, "-fc", script, **env, Z=f"z{marks}", M=f"m{marks}")
+        stored = "".join(chr(0xF000 + ord(c)) for c in marks)
+        check(done.stdout.split(), ["z", "m"])
+        check(sorted(os.listdir(work)), [f"m{stored}", f"z{stored}"])
+
+
+def test_drive_like_names(exe: Path) -> None:
+    """ "c:memo" のような名前は一覧で元へ戻さず、一覧の結果を渡しても別のファイルを消さないこと。"""
+    script = """print keep > memo; print x > ./c:memo; [[ -e ./c:memo ]] && print made
+for f in c*; do rm -- $f; done; print -r -- *"""
+    path = f"{test_compat.find_msys_bin()};{os.environ['PATH']}"
+    with work_dir() as work:
+        done = zsh(
+            exe,
+            "-fc",
+            f"cd -- {shlex.quote(Path(work).as_posix())}; {script}",
+            PATH=path,
+        )
+    check(done.stdout.split(), ["made", "memo"])
+
+
+def test_streams_need_verbatim_path(exe: Path) -> None:
+    r"""「ファイル名:ストリーム名」は 1 つの名前とみなし、\\?\ で始まるパスではストリームを指すこと。"""
+    with work_dir() as work:
+        file = Path(work, "file")
+        file.write_text("body")
+        script = f"cd -- {shlex.quote(Path(work).as_posix())}; print -r name > file:tag; print -r stream > $S; print -r -- $(<file:tag) $(<$S)"
+        done = zsh(exe, "-fc", script, S=f"\\\\?\\{file}:tag")
+        check(done.stdout.split(), ["name", "stream"])
+        check(Path(f"{file}:tag").read_text().strip(), "stream")
+        check(sorted(os.listdir(work)), ["file", "file\uf03atag"])
+
+
+def test_verbatim_listing_keeps_stored_names(exe: Path) -> None:
+    r"""\\\\?\\ で始まるフォルダの一覧から消しても、別のファイルのストリームを消さないこと。"""
+    with work_dir() as work:
+        Path(work, "file").write_text("body")
+        Path(f"{work}\\file:tag").write_text("stream")
+        Path(work, "file\uf03atag").write_text("junk")
+        script = "zmodload zsh/files; for f in $V/file?*; do zf_rm -- $f; done"
+        zsh(exe, "-fc", script, V=f"\\\\?\\{Path(work).resolve()}")
+        check(os.listdir(work), ["file"])
+        check(Path(f"{work}\\file:tag").read_text(), "stream")
+
+
+def test_device_names_with_colon(exe: Path) -> None:
+    """コロンを付けたデバイス名 (NUL: など) へ書いても、ファイルができないこと。"""
+    with work_dir() as work:
+        script = f"cd -- {shlex.quote(Path(work).as_posix())}; print x > NUL:; print $?; print x > nul:; print x > com9:"
+        check(zsh(exe, "-fc", script).stdout.split(), ["0"])
+        check(os.listdir(work), [])
+
+
+def test_symbols_in_tmp_arguments(exe: Path) -> None:
+    """/tmp/ で始まる引数は実際のパスへ直すが、中の記号は置き換えずに渡すこと。"""
+    done = zsh(exe, "-fc", "$PY -X utf8 -c $SHOW '/tmp/*.a:b?'", SHOW=SHOW_ARGS)
+    check(json.loads(done.stdout)[0].rpartition("/")[2], "*.a:b?")
+
+
 def test_build_scripts(exe: Path) -> None:
     """PCRE2 の取得と、配布用の zip の作成 (tests/windows_build.py)。"""
     for part in windows_build.CHECKS:
