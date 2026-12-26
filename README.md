@@ -242,7 +242,7 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
 検査に合格したビルドから、リリースに添付する zip を作ります。版名は `<本家の版>-windows.<番号>`、タグはその先頭に `v` を付けたものです。
 
 ```powershell
-pwsh scripts/package.ps1 -Version 5.9.3-windows.2
+pwsh scripts/package.ps1 -Version 5.9.3-windows.3
 ```
 
 zip には、本家 `zsh` と PCRE2 のライセンス（`LICENSE-zsh`、`LICENSE-pcre2`）も入ります。作る前に `zsh.exe` で `zsh/pcre` を読み込めることを確かめ、読み込めなければ中止します。
