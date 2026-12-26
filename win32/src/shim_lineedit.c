@@ -358,7 +358,7 @@ static void input_key(const KEY_EVENT_RECORD *key, const struct termios *tio) {
 
 /* --- 入力の取り込み --- */
 
-/* 端末の設定とコンソールの実際の設定 (外部の stty が変える) の両方が許すときだけエコーする */
+/* 端末の設定とコンソールの実際の設定 (外部プログラムが変えることがある) の両方が許すときだけエコーする */
 static int echo_enabled(HANDLE hIn, const struct termios *tio) {
     DWORD mode = 0;
     if (!(tio->c_lflag & ECHO)) return 0;

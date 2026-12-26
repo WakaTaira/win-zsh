@@ -15,16 +15,9 @@ Windows 対応の本体は `win32/` の互換層（shim）にあり、本家ソ�
 - **クリップボード・ファイル監視・小道具**: `/dev/clipboard`、`zfswatch`、`tee`・`timeout`・`flock` などを内蔵しています（[Windows 向けの追加機能](#windows-向けの追加機能)）。
 - **Windows パスとスクリプト実行**: `C:/...`、`/c/...`、`C:\...`、`//server/share`、`/tmp`、`/dev/null`、`/dev/zero`、`/dev/urandom` 等を扱えます。`.exe` / `.com` / `.cmd` / `.bat` の拡張子解決に加え、`#!/bin/bash` や `#!/usr/bin/env -S ...` などのシバン付きスクリプト、シバンのない `.ps1` の実行に対応しています。
 
-## インストール（scoop）
+## インストール
 
-ビルドせずに使う場合は、[scoop](https://scoop.sh/) で配布版を入れます。
-
-```powershell
-scoop bucket add wakataira https://github.com/WakaTaira/scoop-bucket
-scoop install win-zsh
-```
-
-`zsh` で起動します。端末に登録するときは、`$HOME\scoop\apps\win-zsh\current\bin\zsh.exe` を直接指定してください。[Releases](https://github.com/WakaTaira/win-zsh/releases) の zip を任意のフォルダに展開しても動作します。
+ビルドせずに使う場合は、[Releases](https://github.com/WakaTaira/win-zsh/releases) の zip を任意のフォルダに展開し、`bin\zsh.exe` を起動します。端末に登録するときも、この `zsh.exe` を直接指定してください。
 
 ## ビルドに必要なもの
 
@@ -64,7 +57,7 @@ pwsh scripts/build.ps1
 
 ## 検査
 
-公式テストスイート（`Test/*.ztst`）、Linux の `zsh` で記録した出力との突き合わせ（`tests/compat/`）、Windows 固有の振る舞いのテスト、`docs/recipes.md` の例、1 分間の高負荷の検査、ConPTY 経由の対話テスト、`--headless` のテスト、文書の番号などの確認をまとめて実行します。テストは画面に表示されない別のウィンドウステーションの中で動くため、ウィンドウは開かず、クリップボードにも触れません。ウィンドウを実際に開くテストは、`python tests/test_headless.py --visible` としたときだけ実行します。
+公式テストスイート（`Test/*.ztst`）、Linux の `zsh` で記録した出力との突き合わせ（`tests/compat/`）、Windows 固有の振る舞いのテスト、ソケットのテスト、`docs/recipes.md` の例、1 分間の高負荷の検査、ConPTY 経由の対話テスト、`--headless` のテスト、文書の番号などの確認をまとめて実行します。テストの多くは、画面に表示されない別のウィンドウステーションの中で動きます。`--headless` とソケットのテストは通常のウィンドウステーションで動きますが、ウィンドウを作らない方法で起動します。そのため、ウィンドウは開かず、利用者のクリップボードにも触れません。ウィンドウを実際に開くテストは、`python tests/test_headless.py --visible` としたときだけ実行します。
 
 ```powershell
 pwsh scripts/test.ps1
@@ -229,7 +222,7 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
 - **ログオフとシャットダウン**: 端末を閉じると `HUP`、ログオフでは `HUP`、シャットダウンでは `TERM`（対話シェルでは `HUP`）の `trap` が動き、後始末に使えるのは約 4 秒です。ログオフとシャットダウンは模擬した通知だけで検査しており、実際の動作は未確認です。
 - **ファイルシステム上の FIFO と権限**: `mkfifo` コマンドによる永続的な FIFO 作成、`chmod +x` だけでの実行権付与、`chmod` による読み取り禁止や setuid / setgid / sticky ビットには対応していません（プロセス置換 `<(...)` `>(...)` は名前付きパイプで動作します）。
 - **MSYS 製プログラムへの FD 3 以降の引き継ぎ**: Git for Windows の `sh` などには、FD 0〜2 だけが渡ります（ネイティブ製プログラムには 3 以降も渡ります）。
-- **資源制限**: `ulimit` は `-t`（CPU 時間）と `-v`・`-d`（メモリ）が有効です。それ以外に有限の値を設定するとエラーになります。
+- **資源制限**: `ulimit` は `-t`（CPU 時間）と `-v`・`-d`（メモリ）が有効です。`-c` も受け付けますが、Windows では core ファイルを作らないため効果はありません。`-f`・`-n`・`-u`・`-m`・`-l`・`-s` を有限の値に変えようとするとエラーになります。
 - **`BG_NICE`**: 既定で無効です。Windows では、優先度を下げたジョブは CPU が埋まっている間まったく進まないためです。`setopt bgnice` で有効にできます。
 - **`read` の行編集**: 上矢印や `F7` による、コンソール標準の履歴呼び出しは使えません。
 - **使用中ディレクトリの操作**: カレントディレクトリとして使用中のフォルダは Windows がハンドルで保護するため、改名・削除できません。

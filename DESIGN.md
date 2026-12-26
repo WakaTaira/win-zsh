@@ -32,7 +32,7 @@
 2. **制約①：クローン子プロセス内での `CreateProcessW` クラッシュと「Out-of-Process Win32 Spawn Broker」による解決（`poc/poc_fork.c`、`poc/poc_fork2.c`）**
    - **現象**：`RtlCloneUserProcess` で生成された子プロセスは Win32 サブシステム（`csrss.exe`）へ未登録であり、`CsrPortHeap` 共有セクションがマップされないため、子の中で直接 `CreateProcessW` を呼ぶと `0xC0000005 (STATUS_ACCESS_VIOLATION)` で異常終了する。
    - **解決策（Win32 Spawn Broker）**：
-     - ルート `zsh.exe`（正規の Win32 プロセス）起動時に、軽量なヘルパープロセス `zsh.exe --winzsh-broker <pipe> <sentinel_handle>` を 1 つ起動する。
+     - ルート `zsh.exe`（正規の Win32 プロセス）起動時に、軽量なヘルパープロセス `zsh.exe --winzsh-broker <pipe> <sentinel_handle> <shm_name>` を 1 つ起動する。
      - **別プロセス**にすることで、`zsh.exe` 本体は**シングルスレッド**に保たれ、`RtlCloneUserProcess` 実行時に別スレッドがヒープ `CRITICAL_SECTION` や `LdrpLoaderLock` を保持してデッドロックする問題を原理的に排除できる。
      - クローンされた任意階層の子・孫プロセスが `execve()` を呼ぶと、名前付きパイプ経由で Broker に起動要求を送る（パイプ通信は純粋な NT ファイル I/O のため `csrss.exe` 不要）。
      - Broker は `OpenProcess(PROCESS_DUP_HANDLE)` + `DuplicateHandle` で要求元の `stdin` / `stdout` / `stderr`（および非 `FD_CLOEXEC` ハンドル群）を取り出し、`EXTENDED_STARTUPINFO_PRESENT` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 付きで `CreateProcessW` を実行し、生成した `hProcess` を要求元へ `DuplicateHandle` で返却する。
@@ -109,7 +109,7 @@
 
 ### 3.3 待機の方式（`shim_fd.c`、`shim_proc.c`、`shim_signal.c`）
 
-ブロックするシステムコール（`sigsuspend`、`waitpid`、`read`、`poll`、`select`、`nanosleep`）は、対象ハンドルとシグナル用イベントを同時に監視する。名前付きパイプの同期ハンドルなど `WaitForMultipleObjects` で直接入力待機できない対象は、高分解能タイマ（`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`）とシグナルイベントを併用し、ポーリング間隔を 0.2ms から最大 5ms まで段階的に延ばしながら待機する。負荷は 1 コアの約 0.5% である。`FSCTL_PIPE_ASSIGN_EVENT` は未対応で、0 バイトの読み取りを発行して待つ方式は、同じ端を共有する別プロセスの確認を止めるため使えない。
+ブロックするシステムコール（`sigsuspend`、`waitpid`、`read`、`poll`、`select`、`nanosleep`）は、どれもシグナル用イベントで起きる。`sigsuspend`・`waitpid` とコンソールの `read` は、対象ハンドルとシグナル用イベントを同時に監視する。パイプの `read` のように、対象を `WaitForMultipleObjects` で直接待てないものは、高分解能タイマ（`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`）とシグナル用イベントを併用し、ポーリング間隔を 0.2ms から最大 5ms まで段階的に延ばしながら待機する。負荷は 1 コアの約 0.5% である。`poll` と `select` は、シグナル用イベントを待ちながら最長 10ms ごとに全 FD を調べる。`nanosleep` は、シグナル用イベントだけを待つ。`FSCTL_PIPE_ASSIGN_EVENT` は未対応で、0 バイトの読み取りを発行して待つ方式は、同じ端を共有する別プロセスの確認を止めるため使えない。
 
 **パイプへの書き込み（`shim_pipe.c`）** は同期の書き込みで行い、待っている間は `IO_STATUS_BLOCK` の番地とスレッド ID を自分のスロットへ公開する。シグナルを送る側は、保留ビットを立てたあと `NtCancelSynchronousIoFile` でその書き込みを取り消す。1 回に書く量をパイプの容量以下に分けるため、取り消した書き込みは 1 バイトも渡っていない。途中まで書けていれば部分書き込み、1 バイトも書けていなければ `EINTR` を返す。読み手が読んでいる最中の取り消しはデータが重複しうるため、20 ミリ秒以上進んでいない書き込みだけを取り消す。CRT の stdio は中断を扱えないため、パイプへ向いたストリームの掃き出しは `shim_stdio.c` が行う。中断された `print` は glibc と同じくエラーになり、残りのバッファを捨てる。
 
@@ -120,7 +120,7 @@
 - **ウィジェットの中の `Ctrl-C`**：ZLE の設定では `Ctrl-C` はただの文字として届く。そのため、ウィジェットが外部プログラムを起動するときと、ウィジェットの処理が 50 ミリ秒以上続いたときに、`ENABLE_PROCESSED_INPUT` を足して効くようにし、ZLE が次に入力を待つときに戻す（共有メモリの `zle_interrupt_lent`）。編集中も常に足しておくと、プロンプトで押した `Ctrl-C` が zsh を起動した側のプログラムにも届く。足すのは 1 回だけで、後から起動したプログラムが、先に動いている fzf などの設定を変えることはない。
 - **背景からの設定の変更**：前面でないグループからの `tcsetattr()` は `EIO` で拒む。Unix の `SIGTTOU` による停止に相当する。`SIGTTOU` を無視しているプロセスは変更できる。
 - **クローン時の再接続**：クローン直後に `FreeConsole()` → `AttachConsole()` を行う。`FreeConsole()` は OS が起動時に内部記憶した標準ハンドル値を**無条件に閉じる**仕様がある。そのため、起動時に元のコンソールハンドルを複製へ差し替えて保護しておき、クローン時はコンソール系 FD を切り離し前にいったん閉じ、再アタッチ後に `CONIN$` / `CONOUT$` を開き直す。これを怠ると、標準入力を閉じた状態での `$(...)` 等でパイプに再利用されたハンドル番号が勝手に閉じられ、出力欠落が起きる。
-- **キー入力**：ZLE 編集中（非カノニカルモード）は `ENABLE_VIRTUAL_TERMINAL_INPUT` と `ReadConsoleInputW` を用いて UTF-16（サロゲートペア対応）を UTF-8 へ変換する。`ECHO` が有効なら、Linux と同じく互換層がエコーする。絵文字入力や Alt+テンキー入力は、押下ではなく Alt キー（`VK_MENU`）の**キー離上イベント**に文字が載る仕様に対応する。
+- **キー入力**：ZLE 編集中（非カノニカルモード）は `ENABLE_VIRTUAL_TERMINAL_INPUT` と `ReadConsoleInputExW`（入力が無ければ待たずに戻る `CONSOLE_READ_NOWAIT_FLAG` 付き）を用いて UTF-16（サロゲートペア対応）を UTF-8 へ変換する。`ECHO` が有効なら、Linux と同じく互換層がエコーする。絵文字入力や Alt+テンキー入力は、押下ではなく Alt キー（`VK_MENU`）の**キー離上イベント**に文字が載る仕様に対応する。
 - **行単位の入力（`shim_lineedit.c`）**：カノニカルモードの行編集は、`ReadConsoleW` に任せず自前で行う。`ReadConsoleW` は、待つ間にシグナルも時間切れも処理できないためである。文字の表示幅は、画面へ出したときのカーソル移動量から求める。打ちかけの行は、fork・exec・終了の前に端末の入力へ返し、次に読むプロセスへ引き継ぐ。`Ctrl-C` による入力の破棄は、共有メモリの通し番号 `input_discards` で各プロセスへ伝える。
 - **端末設定**：コンソールの `termios` は共有メモリ（`console_tio`）に置く。サブシェルの `stty` が元のシェルに効き、同じセッションの入れ子の zsh は終了時に設定を戻さない。
 - **`TMOUT`**：プログラムの終了やパイプの出力を 0.5 秒以上待っている間は、端末を操作しているものとみなす。ZLE ウィジェットから起動したプログラムを使っている間にログアウトしないようにするためである。
@@ -258,7 +258,7 @@ win-zsh/
 | `chmod +x` だけで実行可能にする | NTFS に POSIX 実行ビットが無い | 拡張子を付けるか先頭に `#!` 行を書く |
 | `chmod` による読み取り禁止、setuid / setgid / sticky | Windows の権限は ACL で管理される（`chmod` は読み取り専用属性のみ反映） | `icacls` |
 | 使用中（カレント）ディレクトリの改名・削除 | OS がディレクトリハンドルで保護する | 先に `cd` で外へ出る |
-| `zpty` の中で外部プログラムを端末として動かす（`stty` を含む） | 自作の擬似端末は外部プログラムからは名前付きパイプに見える | 対話が必要な外部プログラムは通常の端末上で動かす |
+| `zpty` の中で外部プログラムを端末として動かす（外部の `stty` を含む） | 自作の擬似端末は外部プログラムからは名前付きパイプに見える | `stty` は内蔵のものを使う。対話が必要な外部プログラムは通常の端末上で動かす |
 | 外部プログラムが自分自身を停止する（`sh -c 'kill -TSTP 0'`） | MSYS のシグナルは MSYS プロセス間だけで処理され互換層へ届かない | Windows ネイティブのプログラムなら `Ctrl-Z` と `kill -STOP` が使える |
 | MSYS 製プログラムの `Ctrl-Z` | 端末入力を自前で処理し、親が MSYS でなければ停止シグナルを捨てる。外から強制停止すると、同じ端末で次に動かす MSYS 製プログラムの `Ctrl-C` が効かなくなる（実測）ため、あえて止めない | 初めから `&` を付けて動かすか、ネイティブ版コマンド（uutils など）を使う |
 | 約 240〜260 文字を超える長いパス | 互換層が従来の Win32 `MAX_PATH` 基準のバッファと API 制限に従っている | `subst` やジャンクションでパスを短くする |

@@ -1,4 +1,4 @@
-﻿# 公式テストスイート・Linux との突き合わせ・Windows 固有の検査・文書の例・高負荷の検査・対話テストをまとめて実行する。既知の失敗 (tests/expected_failures.json) 以外があれば 1 を返す
+﻿# 公式テストスイート・Linux との突き合わせ・Windows 固有の検査・文書の例・高負荷の検査・対話テストをまとめて実行する。既知の失敗 (tests/expected_failures.json と tests/compat/known_failures.json) 以外があれば 1 を返す
 param(
     [string]$BuildDir = "build",
     [string]$ZshRoot = "upstream\zsh",
