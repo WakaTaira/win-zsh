@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -106,6 +107,55 @@ def measure_startup(exe: Path, name: str, cwd: Path) -> list[float]:
     return times
 
 
+# 補完の準備まで済ませる起動。-u を付けると、利用者の設定では行われる持ち主の確認が省かれる
+COMPINIT = "autoload -Uz compinit; compinit -d ${ZSH_ARGZERO:a:h}/dump"
+PREPARED = {
+    "起動して compinit": False,
+    "起動して compinit (ウイルス対策の検査前)": True,
+}
+
+
+def copy_install(exe: Path, target: Path) -> Path:
+    """zsh.exe と付属の関数を target へ写し、写した zsh.exe を返す。"""
+    (target / "bin").mkdir(parents=True)
+    shutil.copy2(exe, target / "bin")
+    functions = "share/zsh/functions"
+    shutil.copytree(exe.parent.parent / functions, target / functions)
+    return target / "bin" / exe.name
+
+
+def forget_scans(folder: Path) -> None:
+    """同じ内容を書き直し、ウイルス対策ソフトに「まだ検査していない」と扱わせる。
+
+    ウイルス対策の定義が更新されると、すべてのファイルがこの状態に戻る。更新日時は元のまま保つ。
+    """
+    for path in folder.rglob("*"):
+        if path.is_file():
+            times = path.stat()
+            path.write_bytes(path.read_bytes())
+            os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+def measure_prepared(exe: Path, name: str, cwd: Path) -> list[float]:
+    """写した一式で、補完の準備を済ませて終わるまでの時間を 1 回測る。"""
+    install = cwd.parent / f"install-{abs(hash(exe))}"
+    copied = install / "bin" / exe.name
+    if not install.exists():
+        copy_install(exe, install)
+        run(copied, ["-fc", COMPINIT], cwd)
+    if PREPARED[name]:
+        forget_scans(install)
+    start = time.perf_counter()
+    run(copied, ["-fc", COMPINIT], cwd)
+    return [(time.perf_counter() - start) * 1000]
+
+
+def measure(exe: Path, name: str, cwd: Path) -> list[float]:
+    if name in PREPARED:
+        return measure_prepared(exe, name, cwd)
+    return (measure_case if name in CASES else measure_startup)(exe, name, cwd)
+
+
 def measure_case(exe: Path, name: str, cwd: Path) -> list[float]:
     setup, body = CASES[name]
     script = TIMED.format(setup=setup, body=body, inner=3)
@@ -126,15 +176,15 @@ def main() -> int:
     args = parser.parse_args()
 
     exes = [Path(e).resolve() for e in args.exe]
-    names = [n for n in [*STARTUPS, *CASES] if args.k in n]
+    names = [n for n in [*STARTUPS, *PREPARED, *CASES] if args.k in n]
     with tempfile.TemporaryDirectory(prefix="winzsh-bench-") as work:
-        cwd = Path(work).resolve()
+        cwd = Path(work).resolve() / "tree"
+        cwd.mkdir()
         make_tree(cwd)
         for name in names:
             times: dict[Path, list[float]] = {exe: [] for exe in exes}
             for lap in range(args.r + 1):
                 for exe in exes:
-                    measure = measure_case if name in CASES else measure_startup
                     got = measure(exe, name, cwd)
                     # 最初の周はファイルのキャッシュが温まっていないため捨てる
                     if lap:

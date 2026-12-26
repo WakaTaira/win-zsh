@@ -434,6 +434,58 @@ wait $pid; write_atomically f fail; print $?; head -n 1 f; print -l *.new.*(N)
     check(r.run(script).split(), ["1", "30"])
 
 
+def test_startup_trace(r: Recipe) -> None:
+    # 最初のプロンプトの前に動くものも、2 回目の実行で前回の記録が混ざらないことも確かめる
+    r.write(".zshrc", "cmd.exe /d /c rem\nprecmd() { cmd.exe /d /c rem; exit }\n")
+    # 利用者の .zshrc を読ませるため、例の中の zsh には -f を付けない
+    for _ in range(2):
+        out = r.run("")
+        check(len(re.findall(r' exec path="[^"]*cmd\.exe" ', out)), 2)
+
+
+def test_cached_init(r: Recipe) -> None:
+    """2 回目は保存した内容を使い、.zshrc かツールが新しくなると作り直すこと。"""
+    r.write(".zshrc", "")
+    r.write("tool.cmd", "@echo x>>count\n@echo loaded=ok\n")
+    script = """
+path=($PWD $path); once() { source_cached tool tool.cmd init; print "$loaded $(wc -l < count)" }
+once; once; sleep 1.1; : >> .zshrc; touch .zshrc; once; sleep 1.1; touch tool.shim; once; source_cached none no-such-tool; print $?
+"""
+    check(r.run(script).split(), ["ok", "1", "ok", "1", "ok", "2", "ok", "3", "1"])
+
+
+def test_p10k_ssh(r: Recipe) -> None:
+    show = 'print "[$P9K_SSH]"'
+    check(r.run(show, SSH_CLIENT="", SSH_TTY="", SSH_CONNECTION=""), "[0]\n")
+    check(r.run(show, SSH_CONNECTION="192.0.2.1 1 192.0.2.2 22"), "[]\n")
+
+
+def test_p10k_instant_prompt(r: Recipe) -> None:
+    """powerlevel10k v1.20.0 と同じ書き方の関数が、期待どおりに書き換わること。"""
+    recipe = r.read(f"{r.name}.zsh")
+    r.write(
+        f"{r.name}.zsh",
+        """_p9k_dump_instant_prompt() {
+  print -r -- '() { local pwd=${(%):-%/}
+  [[ $pwd == /* ]] || return
+  if (( 1 )); then
+    command stty -icanon 2>/dev/null
+  fi
+  print ok }'
+  : aliased
+}
+alias :="print changed"
+"""
+        + recipe,
+    )
+    script = """
+[[ $functions[_p9k_dump_instant_prompt] == *changed* ]] && print alias
+text=$(_p9k_dump_instant_prompt); print -r -- $text | grep -c stty
+eval $text; cd /; eval $text; [[ C: == (/|[A-Za-z]:/)* ]] || print no
+"""
+    check(r.run(script).split(), ["0", "ok", "ok", "no"])
+
+
 def test_trace(r: Recipe) -> None:
     r.write("job.zsh", "cmd.exe /d /c 'exit 3'; exit 5")
     out = r.run("")

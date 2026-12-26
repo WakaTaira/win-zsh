@@ -213,6 +213,7 @@ WINZSH_TRACE=trace.log zsh ./job.zsh
 ```
 
 - 時刻は UTC、次の数字は zsh から見た PID です。fork した子や入れ子の zsh も同じファイルへ書き、行は混ざりません。
+- `read-head` は、実行できるファイルかどうかを調べるために先頭を読んだことを表します。
 - **開いたファイルや実行したプログラムのパスは記録されます。** 他人に渡す前に中身を確かめてください。
 - コマンドの引数には秘密が含まれることがあるため、既定では個数だけを記録します。`WINZSH_TRACE_ARGS=1` も設定すると中身を記録します。環境変数の値と、読み書きした内容は記録しません。
 - ソケットの操作は記録しません。ファイルは自動では消えず、大きくなり続けます。
@@ -248,7 +249,7 @@ zip には、本家 `zsh` と PCRE2 のライセンス（`LICENSE-zsh`、`LICENS
 
 ## 詳しい文書
 
-- [docs/recipes.md](docs/recipes.md): 常駐・並列実行・coproc・TCP サーバー・フォルダの監視・クリップボードなどの実用例
+- [docs/recipes.md](docs/recipes.md): 常駐・並列実行・coproc・TCP サーバー・フォルダの監視・クリップボード・起動の高速化などの実用例
 - [DESIGN.md](DESIGN.md): アーキテクチャ設計（`RtlCloneUserProcess` と Spawn Broker の仕組み、プロセス表、コンソール・擬似端末・FIFO の設計）、制約と代替手段、Linux との対応一覧
 - [UPSTREAM.md](UPSTREAM.md): 本家 `zsh` の新しい版への追従手順、パッチ一覧、動作確認とテスト結果の記録、取得物の出所
 

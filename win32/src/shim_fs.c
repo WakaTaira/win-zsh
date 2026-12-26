@@ -323,6 +323,7 @@ static int has_windows_exec_permission(const wchar_t *wpath, uint64_t size) {
     if (size < 2) return 0;
 
     /* 先頭 2 バイト (#! または MZ) を確認 */
+    if (g_trace_enabled) wzsh_trace_read_head(wpath);
     HANDLE h = CreateFileW(wpath, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);

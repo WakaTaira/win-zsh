@@ -10,6 +10,7 @@ win-zsh で実際に使える例を集めました。どの例も `tests/test_re
 - [フォルダの監視](#フォルダの監視)
 - [クリップボード](#クリップボード)
 - [定期実行と排他](#定期実行と排他)
+- [起動を速くする](#起動を速くする)
 - [困ったときの調べ方](#困ったときの調べ方)
 
 ## 使う前に
@@ -336,6 +337,77 @@ write_atomically() {
   local new=$1.new.$sysparams[pid]
   "${@:2}" > $new && mv -f $new $1 || { rm -f $new; return 1 }
 }
+```
+
+## 起動を速くする
+
+端末を開いてからプロンプトが出るまでの時間は、ほとんどが `.zshrc` の中身で決まります。Windows で特に遅いのは次の 2 つです。
+
+- **外部コマンドの起動**: Git for Windows の `who` や `stty` は、1 回で 0.1 秒以上かかることがあります。
+- **初めて開くファイル**: ウイルス対策ソフトが検査するため、小さなファイルでも 1 個あたり数ミリ秒かかります。検査の記録は定義の更新で消えるので、しばらく使わなかった後の起動が遅くなります。
+
+### 起動中に動く外部コマンドを探す
+
+普段使う端末の中で実行し、プロンプトが出たら `exit` と入力してください。最後に何も表示されなければ、起動中に外部コマンドは動いていません。
+
+<!-- test: startup_trace -->
+```zsh
+rm -f startup.log    # 記録は追記されるため、前回の分を消す
+WINZSH_TRACE=startup.log zsh -i
+grep ' exec ' startup.log
+```
+
+### ツールの初期化コードを保存しておく
+
+`fzf --zsh` や `zoxide init zsh` の出力を保存し、ツールか `.zshrc` が新しくなったときだけ作り直します。scoop で入れたツールは、`shims` フォルダにある `.shim` ファイルの日時で更新を見分けます。zip を展開して更新したときなど、日時が古いままの場合は見分けられないため、`~/.cache/zsh` の中のファイルを消してください。
+
+<!-- test: cached_init -->
+```zsh
+# 使い方: source_cached 名前 コマンド [引数...]
+source_cached() {
+  local file=$HOME/.cache/zsh/$1.zsh exe=${commands[$2]}
+  [[ -n $exe ]] || return
+  if [[ ! -s $file || $exe -nt $file || ${exe:r}.shim -nt $file || $HOME/.zshrc -nt $file ]]; then
+    mkdir -p ${file:h} && "${@:2}" >| $file
+  fi
+  source $file
+}
+# 例: source_cached fzf fzf --zsh
+```
+
+### powerlevel10k を使う場合
+
+powerlevel10k には、設定を読み終える前にプロンプトを出す機能（instant prompt）があります。ただし、`C:/` で始まるフォルダでは動きません。また、SSH で接続しているかを調べるために `who` を、端末の設定のために `stty` を起動します。次の 2 つを `.zshrc` に加えると、どちらも解消します。v1.20.0 で確かめました。
+
+1 つ目は、`p10k-instant-prompt-*.zsh` を読み込む行より前に置きます。
+
+<!-- test: p10k_ssh -->
+```zsh
+# SSH で接続していないことを伝え、who を起動させない
+if [[ -z $SSH_CLIENT$SSH_TTY$SSH_CONNECTION ]]; then
+  export P9K_SSH=0 _P9K_SSH_TTY=$TTY
+fi
+```
+
+2 つ目は、`powerlevel10k.zsh-theme` を読み込む行より後に置きます。
+
+<!-- test: p10k_instant_prompt -->
+```zsh
+() {
+  emulate -L zsh -o no_aliases    # 利用者の別名が、書き換えた関数に入り込まないようにする
+  local text=$functions[_p9k_dump_instant_prompt]
+  # C:/ で始まるフォルダでも、先にプロンプトを出す
+  local from='$pwd == /*' to='$pwd == (/|[A-Za-z]:/)*'
+  text=${text/"$from"/"$to"}
+  # 外部の stty は Windows の端末の設定を変えられないため、起動しない
+  functions[_p9k_dump_instant_prompt]=${text/command stty -icanon/true}
+}
+```
+
+保存済みの古いプロンプトを消してから、端末を 2 回開き直してください。2 回目から効きます。
+
+```
+rm -r ~/.cache/p10k-*
 ```
 
 ## 困ったときの調べ方

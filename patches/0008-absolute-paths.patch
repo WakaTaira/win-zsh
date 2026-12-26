@@ -289,10 +289,10 @@ index 5b4370441..a7267c791 100644
  	else
  	    us = ztrdup(s);
 diff --git a/Src/glob.c b/Src/glob.c
-index 89dc6859b..c13fefee4 100644
+index 89dc6859b..2660eab99 100644
 --- a/Src/glob.c
 +++ b/Src/glob.c
-@@ -814,6 +851,14 @@ parsepat(char *str)
+@@ -814,6 +869,14 @@ parsepat(char *str)
  	str++;
  	pathbuf[0] = '/';
  	pathbuf[pathpos = 1] = '\0';

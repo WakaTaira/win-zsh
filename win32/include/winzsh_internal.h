@@ -583,6 +583,7 @@ extern int g_trace_enabled;
 void wzsh_trace_init(void);
 void wzsh_trace(const char *event, const char *fmt, ...);
 void wzsh_trace_open(const char *path, int flags, int fd);
+void wzsh_trace_read_head(const wchar_t *wpath);
 void wzsh_trace_exec(const char *path, char *const argv[]);
 void wzsh_trace_wait(pid_t pid, int status);
 const char *wzsh_trace_signal_name(int sig);

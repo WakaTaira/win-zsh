@@ -1,0 +1,18 @@
+x: d/run
+^x: d/plain
+*: d/run
+^*: d/plain
+f:u+x:: d/run
+f:u-x:: d/plain
+^f:u+x:: d/plain
+f:u+r:: d/plain d/run
+f:u+r,o+x:: d/run
+x,w: d/plain d/run
+w^x: d/plain
+u1000: d/plain d/run
+^u1000:
+u0:
+^u0: d/plain d/run
+G: d/plain d/run
+^u0u1000:
+d/ d/plain  d/run* d/plain d/run

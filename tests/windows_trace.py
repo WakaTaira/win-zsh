@@ -144,6 +144,45 @@ zmodload zsh/zpty; zpty t 'stty -echo; print done'; zpty -r t line '*done*'; zpt
     assert any("echo=0" in r and "result=0" in r for r in settings), events
 
 
+def heads_read(exe: Path, script: str) -> list[str]:
+    """script の中で、実行できるかを調べるために先頭を読まれたファイルの名前。"""
+    events, _, _ = trace(exe, script)
+    return sorted(Path(r[6:-1]).name for _, e, r in events if e == "read-head")
+
+
+def test_files_are_not_read_needlessly(exe: Path) -> None:
+    """実行ビットが結果に影響しない場面で、ファイルを 1 つずつ読まないこと。
+
+    読むとウイルス対策ソフトの検査が入り、compinit のように多数のファイルを調べる処理が数秒かかる。
+    """
+    make = "mkdir d; print '# x' > d/a; print '# x' > d/b; "
+    for quals in ("u0", "^u0u1000", "g0", "f:o+w:", "f:u-w:", "w", "=", "s", "p"):
+        check((quals, heads_read(exe, f"{make}x=(d/*(N{quals}))")), (quals, []))
+    for quals in ("*", "x", "X", "f:u+x:", "f:o-x:", "f=644", "u0,x"):
+        check((quals, heads_read(exe, f"{make}x=(d/*(N{quals}))")[:1]), (quals, ["a"]))
+    # 関数の読み込みと source は、更新時刻を比べるだけで足りる
+    check(heads_read(exe, f"{make}fpath=($PWD/d); autoload -U a; whence x; a"), [])
+    check(heads_read(exe, f"{make}x() :; . d/a"), [])
+
+
+def test_long_path_is_written_whole(exe: Path) -> None:
+    """日本語の長いパスも、途中で切れたり余計な文字が続いたりしないこと。"""
+    with work_dir() as work:
+        folder = Path("\\\\?\\" + str(Path(work).resolve()), *["あ" * 110] * 3)
+        folder.mkdir(parents=True)
+        target = folder / "x"
+        target.write_text("# x", "utf-8")
+        events, _, _ = trace(exe, "[[ -x $LONG ]]; :", LONG=str(target))
+    found = [r for _, e, r in events if e == "read-head"]
+    check([r.count("あ") for r in found], [330])
+    assert found[0].endswith('x"'), found
+
+
+def test_compinit_does_not_read_every_file(exe: Path) -> None:
+    script = "autoload -Uz compinit; compinit -d $PWD/dump; print -n > trace.log; compinit -d $PWD/dump"
+    check(heads_read(exe, script), [])
+
+
 def test_unwritable_file_is_reported(exe: Path) -> None:
     """記録できないときは、その旨を伝えて普段どおり動くこと。"""
     with work_dir() as work:

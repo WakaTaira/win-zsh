@@ -102,8 +102,8 @@ TOPICS = (
         "0013-cheap-stat",
         "結果に影響しないときは、実行ビットの判定 (ファイルを開いて先頭を読む) を省く。\n"
         "**/ の探索では、フォルダかどうかを readdir が返す種別で判断する。",
-        r"Src/(cond|glob)\.c",
-        r"need_exec_bits|wzsh_l?stat_noexec|wzsh_dirent_type",
+        r"Src/(cond|glob|parse)\.c",
+        r"needs?_exec_bits|wzsh_l?stat_noexec|wzsh_dirent_type|dumpstat",
     ),
     Topic(
         "0014-pipeline-interrupt",

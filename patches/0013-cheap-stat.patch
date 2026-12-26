@@ -4,7 +4,8 @@
 **/ の探索では、フォルダかどうかを readdir が返す種別で判断する。
 
   Src/cond.c  +6 -0
-  Src/glob.c  +37 -0
+  Src/glob.c  +55 -0
+  Src/parse.c  +14 -6
 
 diff --git a/Src/cond.c b/Src/cond.c
 index df3c901ae..d33008267 100644
@@ -25,16 +26,37 @@ index df3c901ae..d33008267 100644
      return &st;
  }
 diff --git a/Src/glob.c b/Src/glob.c
-index 89dc6859b..c13fefee4 100644
+index 89dc6859b..2660eab99 100644
 --- a/Src/glob.c
 +++ b/Src/glob.c
-@@ -273,6 +273,29 @@ addpath(char *s, int l)
+@@ -273,6 +273,47 @@ addpath(char *s, int l)
      pathbuf[pathpos] = '\0';
  }
  
 +#ifdef _WIN32
 +/* Finding the execute bits means reading the file.  Return true if they  *
-+ * can affect the result; qualifiers not listed here are assumed to care. */
++ * can affect this qualifier; ones not listed here are assumed to care.   */
++
++static int
++qual_needs_exec_bits(struct qual *qn)
++{
++    static int (*const never[]) (char *, Statptr, off_t, char *) = {
++	qualisreg, qualisdir, qualislnk, qualissock, qualisfifo, qualisdev,
++	qualisblk, qualischr, qualnonemptydir, qualsize, qualtime, qualnlink,
++	qualuid, qualgid, qualdev, qualsheval
++    };
++    size_t i;
++
++    if (qn->func == qualflags)
++	return (qn->data & 0111) != 0;
++    /* the bits that must be set, and above them those that must not be */
++    if (qn->func == qualmodeflags)
++	return ((qn->data | (qn->data >> 12)) & 0111) != 0;
++    for (i = 0; i < sizeof(never) / sizeof(*never); i++)
++	if (qn->func == never[i])
++	    return 0;
++    return 1;
++}
 +
 +/**/
 +static int
@@ -46,10 +68,7 @@ index 89dc6859b..c13fefee4 100644
 +	return 1;
 +    for (qo = quals; qo; qo = qo->or)
 +	for (qn = qo; qn && qn->func; qn = qn->next)
-+	    if (qn->func != qualisreg && qn->func != qualisdir &&
-+		qn->func != qualislnk && qn->func != qualnonemptydir &&
-+		qn->func != qualsize && qn->func != qualtime &&
-+		qn->func != qualnlink && qn->func != qualsheval)
++	    if (qual_needs_exec_bits(qn))
 +		return 1;
 +    return 0;
 +}
@@ -58,7 +77,7 @@ index 89dc6859b..c13fefee4 100644
  /* stat the filename s appended to pathbuf.  l should be true for lstat,    *
   * false for stat.  If st is NULL, the file is only checked for existence.  *
   * s == "" is treated as s == ".".  This is necessary since on most systems *
-@@ -305,6 +328,10 @@ statfullpath(const char *s, struct stat *st, int l)
+@@ -305,6 +346,10 @@ statfullpath(const char *s, struct stat *st, int l)
      }
      unmetafy(buf, NULL);
      if (st) {
@@ -69,7 +88,7 @@ index 89dc6859b..c13fefee4 100644
  	return l ? lstat(buf, st) : stat(buf, st);
      }
      else if (check_for_being_a_directory) {
-@@ -644,6 +671,16 @@ scanner(Complist q, int shortcircuit)
+@@ -644,6 +689,16 @@ scanner(Complist q, int shortcircuit)
  			/* if matching multiple directories */
  			struct stat buf;
  
@@ -86,3 +105,62 @@ index 89dc6859b..c13fefee4 100644
  			if (statfullpath(fn, &buf, !q->follow)) {
  			    if (errno != ENOENT && errno != EINTR &&
  				errno != ENOTDIR && !errflag) {
+diff --git a/Src/parse.c b/Src/parse.c
+index b9b86c49c..91a03a6c7 100644
+--- a/Src/parse.c
++++ b/Src/parse.c
+@@ -3632,6 +3632,14 @@ build_cur_dump(char *nam, char *dump, char **names, int match, int map,
+ /**/
+ #endif
+ 
++/* Only the times and the identity of the files are used below.  Finding
++ * the execute bits as well would mean reading each of them. */
++#ifdef _WIN32
++#define dumpstat(f, b) wzsh_stat_noexec(f, b)
++#else
++#define dumpstat(f, b) stat(f, b)
++#endif
++
+ /**/
+ #ifdef USE_MMAP
+ 
+@@ -3643,7 +3651,7 @@ static FuncDump dumps;
+ static int
+ zwcstat(char *filename, struct stat *buf)
+ {
+-    if (stat(filename, buf)) {
++    if (dumpstat(filename, buf)) {
+ #ifdef HAVE_FSTAT
+         FuncDump f;
+     
+@@ -3719,7 +3727,7 @@ load_dump_file(char *dump, struct stat *sbuf, int other, int len)
+ 
+ #else
+ 
+-#define zwcstat(f, b) (!!stat(f, b))
++#define zwcstat(f, b) (!!dumpstat(f, b))
+ 
+ /**/
+ #endif
+@@ -3748,8 +3756,8 @@ try_dump_file(char *path, char *name, char *file, int *ksh, int test_only)
+     wc = dyncat(file, FD_EXT);
+ 
+     rd = zwcstat(dig, &std);
+-    rc = stat(wc, &stc);
+-    rn = stat(file, &stn);
++    rc = dumpstat(wc, &stc);
++    rn = dumpstat(file, &stn);
+ 
+     /* See if there is a digest file for the directory, it is younger than
+      * both the uncompiled function file and its compiled version (or they
+@@ -3800,8 +3808,8 @@ try_source_file(char *file)
+     }
+     wc = dyncat(file, FD_EXT);
+ 
+-    rc = stat(wc, &stc);
+-    rn = stat(file, &stn);
++    rc = dumpstat(wc, &stc);
++    rn = dumpstat(file, &stn);
+ 
+     queue_signals();
+     if (!rc && (rn || stc.st_mtime >= stn.st_mtime) &&

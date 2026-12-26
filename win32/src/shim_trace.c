@@ -115,6 +115,17 @@ void wzsh_trace_open(const char *path, int flags, int fd) {
     errno = saved_errno;
 }
 
+/* 実行できるファイルかどうかを調べるために、先頭を読んだファイルを書く */
+void wzsh_trace_read_head(const wchar_t *wpath) {
+    char path[MAX_PATH * 6] = "";    /* 呼び出し元の上限 MAX_PATH * 2 文字が、UTF-8 で収まる大きさ */
+    line_t line;
+    wzsh_wide_to_utf8(wpath, path, sizeof(path));
+    begin_line(&line, "read-head");
+    append(&line, " path=");
+    append_quoted(&line, path);
+    write_line(&line);
+}
+
 void wzsh_trace_exec(const char *path, char *const argv[]) {
     line_t line;
     int argc = 0;
