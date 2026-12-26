@@ -61,9 +61,12 @@ def watch_pipes(pid: int) -> list[str]:
 
 
 def test_events(exe: Path) -> None:
-    """作成・変更・改名・削除と、日本語の名前を受け取れること。開始直後の変更も失わないこと。"""
+    """作成・変更・改名・削除と、日本語の名前を受け取れること。開始直後の変更も失わないこと。
+
+    遅い環境でも 1 回にまとまるよう、静かになるのを待つ時間 (-w) を長くする。test_filters も同じ。
+    """
     script = """
-zfswatch -r -v fd w; print $? $(( fd >= 10 )); mkdir w/s; print x > 'w/s/日本 語'; zfswatch -u $fd; print $?; show
+zfswatch -w 1 -r -v fd w; print $? $(( fd >= 10 )); mkdir w/s; print x > 'w/s/日本 語'; zfswatch -u $fd; print $?; show
 print y >> 'w/s/日本 語'; zfswatch -u $fd; show
 mv 'w/s/日本 語' w/b; zfswatch -u $fd; show
 mv w/b .; zfswatch -u $fd; show
@@ -115,11 +118,11 @@ def test_filters(exe: Path) -> None:
     """再帰しない指定・名前・種別の絞り込みが効くこと。"""
     script = """
 mkdir w/s w/.git
-zfswatch -v fd w; : > w/s/deep; : > w/top; zfswatch -u $fd; show; zfswatch -c $fd
-zfswatch -r -p '*.(c|h)' -i '(.git|*.gen.c)' -v fd w
+zfswatch -w 1 -v fd w; : > w/s/deep; : > w/top; zfswatch -u $fd; show; zfswatch -c $fd
+zfswatch -w 1 -r -p '*.(c|h)' -i '(.git|*.gen.c)' -v fd w
 : > w/s/a.c; : > w/a.gen.c; : > w/.git/b.c; : > w/c.o; : > w/d.h; zfswatch -u $fd; show; zfswatch -c $fd
-zfswatch -r -p 'w/s/*' -v fd .; : > w/e; : > w/s/f; zfswatch -u $fd; show; zfswatch -c $fd
-zfswatch -e modify -v fd w; : > w/g; print x > w/top; zfswatch -u $fd; show
+zfswatch -w 1 -r -p 'w/s/*' -v fd .; : > w/e; : > w/s/f; zfswatch -u $fd; show; zfswatch -c $fd
+zfswatch -w 1 -e modify -v fd w; : > w/g; print x > w/top; zfswatch -u $fd; show
 """
     check(
         run(exe, script),
