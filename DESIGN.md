@@ -234,7 +234,7 @@ win-zsh/
 ├── CMakeLists.txt        ビルド定義 (CMake + Ninja + MinGW-w64 GCC)
 ├── cmake/                組み込むライブラリ (PCRE2) の取得とビルド
 ├── upstream/zsh/         公式リポジトリの clone に patches/ を当てた作業ツリー
-├── patches/              本家への変更 (主題別 15 本) と、基準版の記録 BASE
+├── patches/              本家への変更 (主題別 16 本) と、基準版の記録 BASE
 │   └── pending/          基準版より新しいコードに必要な変更
 ├── win32/include/, src/  Win32 / NT POSIX 互換層 (shim)
 ├── win32/modules/        win-zsh 専用のモジュール (zsh/win/tools、zsh/win/watch)

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import ctypes.wintypes
 import dataclasses
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
 
@@ -656,6 +658,54 @@ def test_folder_watch(exe: Path) -> None:
 def test_trace_log(exe: Path) -> None:
     """WINZSH_TRACE (tests/windows_trace.py)。"""
     run_script(windows_trace, exe)
+
+
+# 使われなかった <(...) の終了、USR1、送信元の終了が重なると、溜めたシグナルを処理する瞬間に次が届きやすい
+QUEUED_SIGNALS = """
+zmodload zsh/zselect zsh/datetime
+once() {
+  local got=0 n=0
+  : <(print unread)
+  repeat $1 :
+  trap '(( got++ ))' USR1
+  ( kill -USR1 $$ ) &
+  while (( ! got )); do
+    zselect -t 1; (( ++n < 500 )) || { print "$i 回目の USR1 が消えた"; exit 1 }
+  done
+  wait; trap - USR1
+}
+i=0; end=$(( EPOCHREALTIME + 15 ))
+while (( EPOCHREALTIME < end )); do (( i++ )); once $(( RANDOM % 60 )); done
+"""
+
+
+@contextlib.contextmanager
+def few_cpus(count: int):
+    """この間に起動するプロセスを、先頭の count 個の CPU だけで動かす。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+    size, handle = ctypes.c_size_t, ctypes.wintypes.HANDLE
+    pointer = ctypes.POINTER(size)
+    kernel32.GetProcessAffinityMask.argtypes = [handle, pointer, pointer]
+    kernel32.SetProcessAffinityMask.argtypes = [handle, size]
+    me, before, system = kernel32.GetCurrentProcess(), size(), size()
+    kernel32.GetProcessAffinityMask(me, ctypes.byref(before), ctypes.byref(system))
+    allowed = [bit for bit in range(64) if before.value >> bit & 1][:count]
+    kernel32.SetProcessAffinityMask(me, sum(1 << bit for bit in allowed))
+    try:
+        yield
+    finally:
+        kernel32.SetProcessAffinityMask(me, before.value)
+
+
+def test_queued_signals_are_not_lost(exe: Path) -> None:
+    """続けて届いたシグナルが 1 つも消えないこと。
+
+    まれにしか起きないため、CPU を奪い合う状態で並べて繰り返す。
+    """
+    with few_cpus(4), ThreadPoolExecutor(8) as pool:
+        runs = list(pool.map(lambda _: zsh(exe, "-fc", QUEUED_SIGNALS), range(8)))
+    check([r.stdout + r.stderr for r in runs if r.returncode], [])
 
 
 def test_output_ends_with_shell(exe: Path) -> None:

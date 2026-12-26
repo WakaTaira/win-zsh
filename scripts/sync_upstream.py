@@ -120,6 +120,13 @@ TOPICS = (
         r"getbgstatus",
     ),
     Topic(
+        "0016-queued-signal-loss",
+        "溜めておいたシグナルを処理する瞬間に別のシグナルが届くと、溜めた分が 1 つ消える問題を直す。\n"
+        "マスクを戻す間に残りが先に処理されて先頭の位置が進み、別のシグナルを読んでしまう。本家の master にもある。",
+        r"Src/signals\.h",
+        r"qsig",
+    ),
+    Topic(
         "0008-absolute-paths",
         "先頭が '/' かどうかの判定を IS_ABSPATH へ置き換え、ドライブ名を根として扱う。",
         r"Src/.*",

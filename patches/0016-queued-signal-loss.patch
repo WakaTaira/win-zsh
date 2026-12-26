@@ -1,0 +1,29 @@
+0016-queued-signal-loss
+
+溜めておいたシグナルを処理する瞬間に別のシグナルが届くと、溜めた分が 1 つ消える問題を直す。
+マスクを戻す間に残りが先に処理されて先頭の位置が進み、別のシグナルを読んでしまう。本家の master にもある。
+
+  Src/signals.h  +5 -1
+
+diff --git a/Src/signals.h b/Src/signals.h
+index a9c12679f..795eaa744 100644
+--- a/Src/signals.h
++++ b/Src/signals.h
+@@ -75,12 +75,16 @@
+ 
+ #define MAX_QUEUE_SIZE 128
+ 
++/* Take the signal out of the queue before restoring the mask: a signal *
++ * arriving at that moment runs the rest of the queue, moving the front. */
+ #define run_queued_signals() do { \
+     while (queue_front != queue_rear) {      /* while signals in queue */ \
+ 	sigset_t oset; \
++	int qsig; \
+ 	queue_front = (queue_front + 1) % MAX_QUEUE_SIZE; \
++	qsig = signal_queue[queue_front]; \
+ 	oset = signal_setmask(signal_mask_queue[queue_front]); \
+-	zhandler(signal_queue[queue_front]);  /* handle queued signal   */ \
++	zhandler(qsig);                       /* handle queued signal   */ \
+ 	signal_setmask(oset); \
+     } \
+ } while (0)
