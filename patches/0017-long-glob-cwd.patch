@@ -1,0 +1,21 @@
+0017-long-glob-cwd
+
+4096 バイトを超えるパスの glob の後に、作業場所が別のフォルダへ変わる問題を直す。
+途中のフォルダへ移って続きを探した後、階層の数だけを頼りに戻るため、戻る先を誤る。元の場所を記録して戻す。
+
+  Src/utils.c  +3 -0
+
+diff --git a/Src/utils.c b/Src/utils.c
+index 44ad6b9f9..4884fa2e0 100644
+--- a/Src/utils.c
++++ b/Src/utils.c
+@@ -7399,6 +7435,9 @@ lchdir(char const *path, struct dirsav *d, int hard)
+ #endif
+     {
+ 	if (d != &ds) {
++	    /* the level alone can't restore the directory reliably */
++	    if (!d->dirname && !zgetdir(d))
++		return -1;
+ 	    for (pptr = path; *pptr; level++) {
+ 		while (*pptr && *pptr++ != '/');
+ 		while (*pptr == '/')

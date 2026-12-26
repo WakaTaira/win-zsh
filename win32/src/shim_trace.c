@@ -117,7 +117,7 @@ void wzsh_trace_open(const char *path, int flags, int fd) {
 
 /* 実行できるファイルかどうかを調べるために、先頭を読んだファイルを書く */
 void wzsh_trace_read_head(const wchar_t *wpath) {
-    char path[MAX_PATH * 6] = "";    /* 呼び出し元の上限 MAX_PATH * 2 文字が、UTF-8 で収まる大きさ */
+    char path[WZSH_PATH_BYTES] = "";    /* 呼び出し元の上限 WZSH_PATH_CHARS 文字が、UTF-8 で収まる大きさ */
     line_t line;
     wzsh_wide_to_utf8(wpath, path, sizeof(path));
     begin_line(&line, "read-head");
@@ -170,22 +170,22 @@ void wzsh_trace_wait(pid_t pid, int status) {
  * 作業フォルダの異なる Broker と子孫の zsh も同じファイルへ書くよう、環境変数を絶対パスに直す。
  * utf8 は、変換前の値を受け取り、変換後の値を返す。
  */
-static int resolve_trace_path(char *utf8, int utf8_cap, wchar_t full[MAX_PATH * 2]) {
-    wchar_t wide[MAX_PATH * 2];
-    if (wzsh_path_to_win32(utf8, wide, MAX_PATH * 2, NULL) != WZSH_PATH_NORMAL) return -1;
-    DWORD n = GetFullPathNameW(wide, MAX_PATH * 2, full, NULL);
-    if (n == 0 || n >= MAX_PATH * 2) return -1;
+static int resolve_trace_path(char *utf8, int utf8_cap, wchar_t full[WZSH_PATH_CHARS]) {
+    wchar_t wide[WZSH_PATH_CHARS];
+    if (wzsh_path_to_win32(utf8, wide, WZSH_PATH_CHARS, NULL) != WZSH_PATH_NORMAL) return -1;
+    DWORD n = GetFullPathNameW(wide, WZSH_PATH_CHARS, full, NULL);
+    if (n == 0 || n >= WZSH_PATH_CHARS) return -1;
     wzsh_win32_to_posix(full, utf8, utf8_cap);
     return 0;
 }
 
 /* 起動時に 1 度だけ呼ぶ。ハンドルは fork した子へ継承させ、外部プログラムへは渡さない */
 void wzsh_trace_init(void) {
-    wchar_t value[MAX_PATH * 2], full[MAX_PATH * 2], args[4];
-    char path[MAX_PATH * 6];
-    DWORD n = GetEnvironmentVariableW(L"WINZSH_TRACE", value, MAX_PATH * 2);
+    wchar_t value[WZSH_PATH_CHARS], full[WZSH_PATH_CHARS], args[4];
+    char path[WZSH_PATH_BYTES];
+    DWORD n = GetEnvironmentVariableW(L"WINZSH_TRACE", value, WZSH_PATH_CHARS);
     if (n == 0) return;
-    if (n < MAX_PATH * 2) {
+    if (n < WZSH_PATH_CHARS) {
         wzsh_wide_to_utf8(value, path, sizeof(path));
         if (resolve_trace_path(path, sizeof(path), full) == 0) {
             SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };

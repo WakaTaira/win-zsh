@@ -52,6 +52,8 @@ int wzsh_utf8_to_wide(const char *utf8, wchar_t *wbuf, int wbuf_cap) {
     if (n == 0) {
         n = MultiByteToWideChar(CP_ACP, 0, utf8, -1, wbuf, wbuf_cap);
     }
+    /* 入りきらない名前を途中で切ると、別のファイルを指しうる。どこも指さない空の名前にする */
+    if (n == 0) wbuf[0] = L'\0';
     return n;
 }
 
@@ -61,7 +63,9 @@ int wzsh_wide_to_utf8(const wchar_t *wide, char *ubuf, int ubuf_cap) {
         ubuf[0] = '\0';
         return 1;
     }
-    return WideCharToMultiByte(CP_UTF8, 0, wide, -1, ubuf, ubuf_cap, NULL, NULL);
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, ubuf, ubuf_cap, NULL, NULL);
+    if (n == 0) ubuf[0] = '\0';
+    return n;
 }
 
 /* 長さ制限なしの UTF-8 -> UTF-16 変換。戻り値は free() で解放する */
@@ -196,6 +200,16 @@ static int map_global_startup_file(const char *path, wchar_t *wout, int wout_cap
     return 0;
 }
 
+/* 「前半\後半」を作る。入りきらないときは、途中で切らずに空にする */
+static void join_mapped(wchar_t *wout, int wout_cap, const wchar_t *head, const char *rest) {
+    wchar_t *tail = wzsh_utf8_dup_wide(rest);
+    size_t need = tail ? wcslen(head) + wcslen(tail) + 2 : 0;
+    if (tail && need <= (size_t)wout_cap) _snwprintf(wout, (size_t)wout_cap, L"%ls\\%ls", head, tail);
+    else wout[0] = L'\0';
+    free(tail);
+    for (int i = 0; wout[i]; i++) if (wout[i] == L'/') wout[i] = L'\\';
+}
+
 /*
  * POSIX / Windows 混在パスを Win32 の UTF-16 パスまたは特殊デバイス種別へ変換する。使えない文字は置き換えない。
  * ワイルドカードや区切りとしての記号を含みうる文字列 (外部プログラムへの引数、PATH の要素) に使う。
@@ -237,7 +251,8 @@ wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wo
     /* Named Pipe パス (//./pipe/... または \\.\pipe\...) */
     if (strncmp(posix_path, "//./pipe/", 9) == 0 || strncmp(posix_path, "\\\\.\\pipe\\", 9) == 0) {
         wchar_t wtail[256];
-        wzsh_utf8_to_wide(posix_path + 9, wtail, 256);
+        /* 名前を空にして前半だけを残すと、パイプの一覧そのものを開いてしまう */
+        if (wzsh_utf8_to_wide(posix_path + 9, wtail, 256) == 0) return WZSH_PATH_NORMAL;
         _snwprintf(wout, wout_cap, L"\\\\.\\pipe\\%ls", wtail);
         return WZSH_PATH_NORMAL;
     }
@@ -255,7 +270,7 @@ wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wo
     /* /usr/local/share/zsh/functions(/...) -> バンドルされた Functions ディレクトリ */
     if (strncmp(posix_path, "/usr/local/share/zsh/functions", 30) == 0 &&
         (posix_path[30] == '\0' || posix_path[30] == '/')) {
-        char mapped[MAX_PATH * 4];
+        char mapped[WZSH_PATH_BYTES];
         snprintf(mapped, sizeof(mapped), "%s%s", g_share_functions_posix, posix_path + 30);
         wzsh_utf8_to_wide(mapped, wout, wout_cap);
         for (int i = 0; wout[i]; i++) if (wout[i] == L'/') wout[i] = L'\\';
@@ -264,17 +279,14 @@ wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wo
 
     /* /tmp または /tmp/... -> Windows %TEMP% */
     if (strcmp(posix_path, "/tmp") == 0 || strncmp(posix_path, "/tmp/", 5) == 0) {
-        wchar_t wtmp[MAX_PATH];
-        DWORD tlen = GetTempPathW(MAX_PATH, wtmp);
-        if (tlen > 0 && wtmp[tlen - 1] == L'\\') wtmp[tlen - 1] = L'\0';
+        wchar_t wtmp[MAX_PATH + 1] = L"";
+        DWORD tlen = GetTempPathW(MAX_PATH + 1, wtmp);
+        if (tlen > 0 && tlen <= MAX_PATH && wtmp[tlen - 1] == L'\\') wtmp[tlen - 1] = L'\0';
         if (posix_path[4] == '\0') {
             wcsncpy(wout, wtmp, wout_cap - 1);
         } else {
-            wchar_t wsub[MAX_PATH * 2];
-            wzsh_utf8_to_wide(posix_path + 5, wsub, MAX_PATH * 2);
-            _snwprintf(wout, wout_cap, L"%ls\\%ls", wtmp, wsub);
+            join_mapped(wout, wout_cap, wtmp, posix_path + 5);
         }
-        for (int i = 0; wout[i]; i++) if (wout[i] == L'/') wout[i] = L'\\';
         return WZSH_PATH_NORMAL;
     }
 
@@ -286,11 +298,9 @@ wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wo
             if (posix_path[2] == '\0') {
                 wcsncpy(wout, drv_root, wout_cap - 1);
             } else {
-                wchar_t wrest[MAX_PATH * 2];
-                wzsh_utf8_to_wide(posix_path + 3, wrest, MAX_PATH * 2);
-                _snwprintf(wout, wout_cap, L"%lc:\\%ls", drv_root[0], wrest);
+                drv_root[2] = L'\0';
+                join_mapped(wout, wout_cap, drv_root, posix_path + 3);
             }
-            for (int i = 0; wout[i]; i++) if (wout[i] == L'/') wout[i] = L'\\';
             return WZSH_PATH_NORMAL;
         }
     }
@@ -521,9 +531,9 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
         return -1;
     }
 
-    wchar_t wpath[MAX_PATH * 2];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dev_fd = -1;
-    wzsh_special_path_t sp = wzsh_path_to_win32(path, wpath, MAX_PATH * 2, &dev_fd);
+    wzsh_special_path_t sp = wzsh_path_to_win32(path, wpath, WZSH_PATH_CHARS, &dev_fd);
 
     if (sp == WZSH_PATH_DEV_FD) {
         return wzsh_fstat_fn(dev_fd, buf);
@@ -561,8 +571,8 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
     }
 
     int by_name_rc;
-    if (stat_without_open(wpath, MAX_PATH * 2, want_exec, buf, &by_name_rc)) return by_name_rc;
-    resolve_exe_suffix(wpath, MAX_PATH * 2);
+    if (stat_without_open(wpath, WZSH_PATH_CHARS, want_exec, buf, &by_name_rc)) return by_name_rc;
+    resolve_exe_suffix(wpath, WZSH_PATH_CHARS);
 
     DWORD open_flags = FILE_FLAG_BACKUP_SEMANTICS;
     int is_symlink = 0;
@@ -587,7 +597,7 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
         int rc = fill_stat_from_handle(h, want_exec ? wpath : NULL, is_symlink, buf);
         CloseHandle(h);
         if (rc == 0 && is_symlink) {
-            char target[MAX_PATH * 4];
+            char target[WZSH_PATH_BYTES];
             ssize_t len = wzsh_readlink(path, target, sizeof(target));
             if (len > 0) buf->st_size = len;
             else mark_unix_socket(wpath, buf);
@@ -694,7 +704,7 @@ int wzsh_has_win32_executable(const char *posix_path) {
     }
     static const char *exts[] = { ".exe", ".com", ".cmd", ".bat", NULL };
     for (int i = 0; exts[i]; i++) {
-        char cand[MAX_PATH * 4];
+        char cand[WZSH_PATH_BYTES];
         snprintf(cand, sizeof(cand), "%s%s", posix_path, exts[i]);
         if (do_stat_path(cand, &st, 1) == 0 && S_ISREG(st.st_mode)) {
             return 1;
@@ -704,9 +714,9 @@ int wzsh_has_win32_executable(const char *posix_path) {
 }
 
 int wzsh_chmod(const char *path, mode_t mode) {
-    wchar_t wpath[MAX_PATH * 2];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
-    if (wzsh_path_to_win32(path, wpath, MAX_PATH * 2, &dfd) != WZSH_PATH_NORMAL) return 0;
+    if (wzsh_path_to_win32(path, wpath, WZSH_PATH_CHARS, &dfd) != WZSH_PATH_NORMAL) return 0;
     DWORD attr = GetFileAttributesW(wpath);
     if (attr == INVALID_FILE_ATTRIBUTES) {
         wzsh_win32_err_to_errno(GetLastError());
@@ -761,8 +771,8 @@ int wzsh_lchown(const char *pathname, uid_t owner, gid_t group) {
  * 戻り値は次の呼び出しまで有効な静的領域を指す。
  */
 char *wzsh_normalize_cd_path(const char *path) {
-    static char buf[MAX_PATH * 6];
-    wchar_t wpath[MAX_PATH * 2];
+    static char buf[WZSH_PATH_BYTES];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
     snprintf(buf, sizeof(buf), "%s", skip_to_embedded_drive(path));
     wzsh_slashes_to_posix(buf);
@@ -773,16 +783,18 @@ char *wzsh_normalize_cd_path(const char *path) {
     if (isalpha((unsigned char)buf[0]) && buf[1] == ':') buf[0] = (char)toupper((unsigned char)buf[0]);
     if (buf[0] != '/' || is_unc) return buf;
 
-    if (wzsh_path_to_win32(buf, wpath, MAX_PATH * 2, &dfd) != WZSH_PATH_NORMAL) return buf;
+    if (wzsh_path_to_win32(buf, wpath, WZSH_PATH_CHARS, &dfd) != WZSH_PATH_NORMAL) return buf;
+    /* 長すぎて変換できない名前は、元のまま返して cd を失敗させる。空にすると、移動せずに成功してしまう */
+    if (!wpath[0]) return buf;
     if (wpath[0] == L'\\') {
         /* ドライブ指定のない絶対パスは、現在のドライブのルートからのパスとみなす。
            ネットワーク上にいるときは現在のドライブが無いため、システムドライブを使う */
-        wchar_t cwd[MAX_PATH * 2];
-        DWORD len = GetCurrentDirectoryW(MAX_PATH * 2, cwd);
-        if (len < 2 || len >= MAX_PATH * 2) return buf;
+        wchar_t cwd[WZSH_PATH_CHARS];
+        DWORD len = GetCurrentDirectoryW(WZSH_PATH_CHARS, cwd);
+        if (len < 2 || len >= WZSH_PATH_CHARS) return buf;
         if (cwd[1] != L':' && !GetEnvironmentVariableW(L"SystemDrive", cwd, MAX_PATH)) return buf;
         size_t wlen = wcslen(wpath);
-        if (wlen + 3 > MAX_PATH * 2) return buf;
+        if (wlen + 3 > WZSH_PATH_CHARS) return buf;
         memmove(wpath + 2, wpath, (wlen + 1) * sizeof(wchar_t));
         wpath[0] = cwd[0];
         wpath[1] = L':';
@@ -793,9 +805,9 @@ char *wzsh_normalize_cd_path(const char *path) {
 
 int wzsh_chdir(const char *path) {
     if (!path || !*path) { errno = ENOENT; return -1; }
-    wchar_t wpath[MAX_PATH * 2];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
-    wzsh_path_to_win32(path, wpath, MAX_PATH * 2, &dfd);
+    wzsh_path_to_win32(path, wpath, WZSH_PATH_CHARS, &dfd);
     if (!SetCurrentDirectoryW(wpath)) {
         wzsh_win32_err_to_errno(GetLastError());
         return -1;
@@ -806,20 +818,20 @@ int wzsh_chdir(const char *path) {
 int wzsh_fchdir(int fd) {
     HANDLE h = wzsh_fd_get_handle(fd);
     if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
-    wchar_t wpath[MAX_PATH * 2];
-    DWORD len = GetFinalPathNameByHandleW(h, wpath, MAX_PATH * 2, FILE_NAME_NORMALIZED);
-    if (len == 0 || len >= MAX_PATH * 2) {
+    wchar_t wpath[WZSH_PATH_CHARS];
+    DWORD len = GetFinalPathNameByHandleW(h, wpath, WZSH_PATH_CHARS, FILE_NAME_NORMALIZED);
+    if (len == 0 || len >= WZSH_PATH_CHARS) {
         wzsh_win32_err_to_errno(GetLastError());
         return -1;
     }
-    char posix[MAX_PATH * 6];
+    char posix[WZSH_PATH_BYTES];
     wzsh_win32_to_posix(wpath, posix, sizeof(posix));
     return wzsh_chdir(posix);
 }
 
 static int path_contains_reparse_point(const wchar_t *path) {
-    wchar_t part[MAX_PATH * 2];
-    if (wcslen(path) >= MAX_PATH * 2) return 0;
+    wchar_t part[WZSH_PATH_CHARS];
+    if (wcslen(path) >= WZSH_PATH_CHARS) return 0;
     wcscpy(part, path);
     for (;;) {
         DWORD attr = wzsh_get_attributes(part);
@@ -831,13 +843,17 @@ static int path_contains_reparse_point(const wchar_t *path) {
 }
 
 char *wzsh_getcwd(char *buf, size_t size) {
-    wchar_t wcwd[MAX_PATH * 2];
-    DWORD len = GetCurrentDirectoryW(MAX_PATH * 2, wcwd);
+    wchar_t wcwd[WZSH_PATH_CHARS];
+    DWORD len = GetCurrentDirectoryW(WZSH_PATH_CHARS, wcwd);
     if (len == 0) {
         wzsh_win32_err_to_errno(GetLastError());
         return NULL;
     }
-    char posix_cwd[MAX_PATH * 4];
+    if (len >= WZSH_PATH_CHARS) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    char posix_cwd[WZSH_PATH_BYTES];
     wzsh_win32_to_posix(wcwd, posix_cwd, sizeof(posix_cwd));
     /* getcwd() は物理パスを返す規約だが、subst やネットワークドライブの表記まで変えないよう、
        途中にリンクがある場合だけ解決する */
@@ -864,9 +880,9 @@ char *wzsh_getcwd(char *buf, size_t size) {
 
 int wzsh_mkdir(const char *path, mode_t mode) {
     (void)mode;
-    wchar_t wpath[MAX_PATH * 2];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
-    wzsh_path_to_win32(path, wpath, MAX_PATH * 2, &dfd);
+    wzsh_path_to_win32(path, wpath, WZSH_PATH_CHARS, &dfd);
     if (!CreateDirectoryW(wpath, NULL)) {
         wzsh_win32_err_to_errno(GetLastError());
         /* ドライブ直下は「アクセス拒否」で失敗する。POSIX と同じく「既に存在する」と報告する (zf_mkdir -p が依存する) */
@@ -877,9 +893,9 @@ int wzsh_mkdir(const char *path, mode_t mode) {
 }
 
 int wzsh_rmdir(const char *pathname) {
-    wchar_t wpath[MAX_PATH * 2];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
-    wzsh_path_to_win32(pathname, wpath, MAX_PATH * 2, &dfd);
+    wzsh_path_to_win32(pathname, wpath, WZSH_PATH_CHARS, &dfd);
     if (!RemoveDirectoryW(wpath)) {
         wzsh_win32_err_to_errno(GetLastError());
         return -1;
@@ -891,9 +907,9 @@ int wzsh_rmdir(const char *pathname) {
 int wzsh_unlink(const char *pathname) {
     if (!pathname) { errno = EFAULT; return -1; }
     if (wzsh_unlink_fifo(pathname)) return 0;
-    wchar_t wpath[MAX_PATH * 2];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
-    wzsh_path_to_win32(pathname, wpath, MAX_PATH * 2, &dfd);
+    wzsh_path_to_win32(pathname, wpath, WZSH_PATH_CHARS, &dfd);
 
     DWORD attr = GetFileAttributesW(wpath);
     if (attr == INVALID_FILE_ATTRIBUTES) {
@@ -940,12 +956,12 @@ static int rename_posix(const wchar_t *from, const wchar_t *to) {
         DWORD flags;
         HANDLE root;
         DWORD name_bytes;
-        WCHAR name[MAX_PATH * 2];
+        WCHAR name[WZSH_PATH_CHARS];
     } info;
     enum { RENAME_INFO_EX = 22, REPLACE_IF_EXISTS = 0x1, POSIX_SEMANTICS = 0x2 };
-    ZeroMemory(&info, sizeof(info));
-    DWORD len = GetFullPathNameW(to, MAX_PATH * 2, info.name, NULL);
-    if (len == 0 || len >= MAX_PATH * 2) return 0;
+    info.root = NULL;
+    DWORD len = GetFullPathNameW(to, WZSH_PATH_CHARS, info.name, NULL);
+    if (len == 0 || len >= WZSH_PATH_CHARS) return 0;
     HANDLE h = CreateFileW(from, DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -957,10 +973,10 @@ static int rename_posix(const wchar_t *from, const wchar_t *to) {
 }
 
 int wzsh_rename(const char *oldpath, const char *newpath) {
-    wchar_t wold[MAX_PATH * 2], wnew[MAX_PATH * 2];
+    wchar_t wold[WZSH_PATH_CHARS], wnew[WZSH_PATH_CHARS];
     int d1 = -1, d2 = -1;
-    wzsh_path_to_win32(oldpath, wold, MAX_PATH * 2, &d1);
-    wzsh_path_to_win32(newpath, wnew, MAX_PATH * 2, &d2);
+    wzsh_path_to_win32(oldpath, wold, WZSH_PATH_CHARS, &d1);
+    wzsh_path_to_win32(newpath, wnew, WZSH_PATH_CHARS, &d2);
     if (rename_posix(wold, wnew)) return 0;
     /* 別ボリュームへの移動や、POSIX 方式に対応しないファイルシステムでは従来の方式を使う */
     if (!MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
@@ -1033,9 +1049,9 @@ char *wzsh_mktemp(char *tmpl) {
             tmpl[len - 6 + i] = chars[v % 36];
             v /= 36;
         }
-        wchar_t wpath[MAX_PATH * 2];
+        wchar_t wpath[WZSH_PATH_CHARS];
         int dfd = -1;
-        wzsh_path_to_win32(tmpl, wpath, MAX_PATH * 2, &dfd);
+        wzsh_path_to_win32(tmpl, wpath, WZSH_PATH_CHARS, &dfd);
         if (GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES) {
             return tmpl;
         }
@@ -1048,11 +1064,14 @@ char *wzsh_mktemp(char *tmpl) {
 /* 変換済みの絶対パスを realpath() の戻り値の規約に合わせて返す */
 static char *return_realpath(const char *path, char *resolved_path) {
     if (!resolved_path) return _strdup(path);
-    snprintf(resolved_path, PATH_MAX, "%s", path);
+    if (strlen(path) >= PATH_MAX) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    strcpy(resolved_path, path);
     return resolved_path;
 }
 
-/* realpath() 実装。途中の構成要素が存在しない場合やリンクが循環している場合は POSIX と同じく失敗する */
 /* パス中の最初の ".." 要素の位置を返す。無ければ NULL。 */
 static const char *find_dotdot(const char *path) {
     for (const char *p = strstr(path, "/.."); p; p = strstr(p + 1, "/..")) {
@@ -1066,19 +1085,56 @@ static const char *find_dotdot(const char *path) {
  * 「手前の部分を解決してから親へ上がる」処理を自前で行う。
  */
 static char *realpath_through_dotdot(const char *path, const char *dotdot, char *resolved_path) {
-    char head[MAX_PATH * 6], joined[MAX_PATH * 6];
-    snprintf(head, sizeof(head), "%.*s", (int)(dotdot - path), path);
+    char *head = _strdup(path);
+    if (!head) return NULL;
+    head[dotdot - path] = '\0';
     char *base = wzsh_realpath(head[0] ? head : "/", NULL);
+    free(head);
     if (!base) return NULL;
     char *sep = strrchr(base, '/');
     if (sep) *sep = '\0';
-    const char *rest = dotdot + 3;
-    int n = snprintf(joined, sizeof(joined), "%s%s", base, *rest ? rest : "/");
+    const char *rest = dotdot[3] ? dotdot + 3 : "/";
+    size_t bytes = strlen(base) + strlen(rest) + 1;
+    char *joined = (char *)malloc(bytes);
+    if (joined) snprintf(joined, bytes, "%s%s", base, rest);
     free(base);
-    if (n < 0 || (size_t)n >= sizeof(joined)) { errno = ENAMETOOLONG; return NULL; }
-    return wzsh_realpath(joined, resolved_path);
+    char *result = joined ? wzsh_realpath(joined, resolved_path) : NULL;
+    free(joined);
+    return result;
 }
 
+/* ".." を含まないパスを解決する。".." の数だけ再帰する呼び出し元のスタックを増やさないよう、関数を分ける */
+static __attribute__((noinline)) char *realpath_plain(const char *path, char *resolved_path) {
+    wchar_t wpath[WZSH_PATH_CHARS], wfull[WZSH_PATH_CHARS];
+    char full[WZSH_PATH_BYTES];
+    int dfd = -1;
+    wzsh_path_to_win32(path, wpath, WZSH_PATH_CHARS, &dfd);
+
+    resolve_exe_suffix(wpath, WZSH_PATH_CHARS);
+
+    HANDLE h = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    DWORD n;
+    if (h != INVALID_HANDLE_VALUE) {
+        n = GetFinalPathNameByHandleW(h, wfull, WZSH_PATH_CHARS, FILE_NAME_NORMALIZED);
+        CloseHandle(h);
+    } else if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_SHARING_VIOLATION) {
+        /* 存在はするが開けない (pagefile.sys 等): リンクを解決せず正規化だけを行う */
+        n = GetFullPathNameW(wpath, WZSH_PATH_CHARS, wfull, NULL);
+    } else {
+        wzsh_win32_err_to_errno(GetLastError());
+        return NULL;
+    }
+    if (n == 0 || n >= WZSH_PATH_CHARS) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    wzsh_win32_to_posix(wfull, full, sizeof(full));
+    return return_realpath(full, resolved_path);
+}
+
+/* realpath() 実装。途中の構成要素が存在しない場合やリンクが循環している場合は POSIX と同じく失敗する */
 char *wzsh_realpath(const char *path, char *resolved_path) {
     if (!path) { errno = EINVAL; return NULL; }
     if (!path[0]) { errno = ENOENT; return NULL; }
@@ -1087,41 +1143,14 @@ char *wzsh_realpath(const char *path, char *resolved_path) {
         return return_realpath(path, resolved_path);
     }
     const char *dotdot = find_dotdot(path);
-    if (dotdot) return realpath_through_dotdot(path, dotdot, resolved_path);
-    wchar_t wpath[MAX_PATH * 2], wfull[MAX_PATH * 2];
-    char full[MAX_PATH * 6];
-    int dfd = -1;
-    wzsh_path_to_win32(path, wpath, MAX_PATH * 2, &dfd);
-
-    resolve_exe_suffix(wpath, MAX_PATH * 2);
-
-    HANDLE h = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    DWORD n;
-    if (h != INVALID_HANDLE_VALUE) {
-        n = GetFinalPathNameByHandleW(h, wfull, MAX_PATH * 2, FILE_NAME_NORMALIZED);
-        CloseHandle(h);
-    } else if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_SHARING_VIOLATION) {
-        /* 存在はするが開けない (pagefile.sys 等): リンクを解決せず正規化だけを行う */
-        n = GetFullPathNameW(wpath, MAX_PATH * 2, wfull, NULL);
-    } else {
-        wzsh_win32_err_to_errno(GetLastError());
-        return NULL;
-    }
-    if (n == 0 || n >= MAX_PATH * 2) {
-        errno = ENAMETOOLONG;
-        return NULL;
-    }
-    wzsh_win32_to_posix(wfull, full, sizeof(full));
-    return return_realpath(full, resolved_path);
+    return dotdot ? realpath_through_dotdot(path, dotdot, resolved_path) : realpath_plain(path, resolved_path);
 }
 
 int wzsh_link(const char *oldpath, const char *newpath) {
-    wchar_t wold[MAX_PATH * 2], wnew[MAX_PATH * 2];
+    wchar_t wold[WZSH_PATH_CHARS], wnew[WZSH_PATH_CHARS];
     int d1 = -1, d2 = -1;
-    wzsh_path_to_win32(oldpath, wold, MAX_PATH * 2, &d1);
-    wzsh_path_to_win32(newpath, wnew, MAX_PATH * 2, &d2);
+    wzsh_path_to_win32(oldpath, wold, WZSH_PATH_CHARS, &d1);
+    wzsh_path_to_win32(newpath, wnew, WZSH_PATH_CHARS, &d2);
     if (!CreateHardLinkW(wnew, wold, NULL)) {
         wzsh_win32_err_to_errno(GetLastError());
         return -1;
@@ -1133,16 +1162,21 @@ int wzsh_link(const char *oldpath, const char *newpath) {
 static DWORD link_target_attributes(const wchar_t *wlnk, const wchar_t *wtgt) {
     const wchar_t *sep = wcsrchr(wlnk, L'\\');
     if (!sep || wtgt[0] == L'\\' || (wtgt[0] && wtgt[1] == L':')) return GetFileAttributesW(wtgt);
-    wchar_t joined[MAX_PATH * 4];
-    _snwprintf(joined, MAX_PATH * 4, L"%.*ls%ls", (int)(sep - wlnk + 1), wlnk, wtgt);
+    wchar_t joined[WZSH_PATH_CHARS * 2];
+    _snwprintf(joined, WZSH_PATH_CHARS * 2, L"%.*ls%ls", (int)(sep - wlnk + 1), wlnk, wtgt);
     return GetFileAttributesW(joined);
 }
 
 int wzsh_symlink(const char *target, const char *linkpath) {
-    wchar_t wtgt[MAX_PATH * 2], wlnk[MAX_PATH * 2];
+    wchar_t wtgt[WZSH_PATH_CHARS], wlnk[WZSH_PATH_CHARS];
     int d1 = -1, d2 = -1;
-    wzsh_path_to_win32(target, wtgt, MAX_PATH * 2, &d1);
-    wzsh_path_to_win32(linkpath, wlnk, MAX_PATH * 2, &d2);
+    wzsh_path_to_win32(target, wtgt, WZSH_PATH_CHARS, &d1);
+    wzsh_path_to_win32(linkpath, wlnk, WZSH_PATH_CHARS, &d2);
+
+    if (!wtgt[0] && target[0]) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
 
     DWORD flags = 0x2; /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */
     DWORD attr = link_target_attributes(wlnk, wtgt);
@@ -1159,9 +1193,9 @@ int wzsh_symlink(const char *target, const char *linkpath) {
 /* readlink() 実装: NTFS シンボリックリンクおよびジャンクション (IO_REPARSE_TAG_MOUNT_POINT) を解決 */
 ssize_t wzsh_readlink(const char *pathname, char *buf, size_t bufsiz) {
     if (!pathname || !buf || bufsiz == 0) { errno = EINVAL; return -1; }
-    wchar_t wpath[MAX_PATH * 2];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
-    wzsh_path_to_win32(pathname, wpath, MAX_PATH * 2, &dfd);
+    wzsh_path_to_win32(pathname, wpath, WZSH_PATH_CHARS, &dfd);
 
     HANDLE h = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -1207,12 +1241,12 @@ ssize_t wzsh_readlink(const char *pathname, char *buf, size_t bufsiz) {
         return -1;
     }
 
-    wchar_t wcopy[MAX_PATH * 2];
-    if (wlen >= MAX_PATH * 2) wlen = MAX_PATH * 2 - 1;
+    wchar_t wcopy[WZSH_PATH_CHARS];
+    if (wlen >= WZSH_PATH_CHARS) wlen = WZSH_PATH_CHARS - 1;
     memcpy(wcopy, wtarget, wlen * sizeof(wchar_t));
     wcopy[wlen] = L'\0';
 
-    char posix_tgt[MAX_PATH * 4];
+    char posix_tgt[WZSH_PATH_BYTES];
     wzsh_win32_to_posix(wcopy, posix_tgt, sizeof(posix_tgt));
     size_t slen = strlen(posix_tgt);
     if (slen > bufsiz) slen = bufsiz;

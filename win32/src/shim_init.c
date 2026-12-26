@@ -296,7 +296,12 @@ static void init_sysconf_dir(void) {
 }
 
 static void init_self_paths(void) {
-    GetModuleFileNameW(NULL, g_self_exe_w, MAX_PATH);
+    if (GetModuleFileNameW(NULL, g_self_exe_w, MAX_PATH) >= MAX_PATH) {
+        /* 途中で切れた場所からは、付属の関数や設定を見つけられない */
+        fprintf(stderr, "win-zsh: zsh.exe must be installed in a path shorter than 260 characters\n");
+        ExitProcess(1);
+    }
+    wzsh_remember_own_image();
     init_sysconf_dir();
     wzsh_win32_to_posix(g_self_exe_w, g_self_exe_posix, sizeof(g_self_exe_posix));
 
@@ -657,6 +662,7 @@ int wzsh_runtime_init(int *argc, char ***argv) {
         int rc = wzsh_run_broker_main(pipe_w, sent_val);
         ExitProcess((UINT)rc);
     }
+    wzsh_adopt_handoff_cwd();
     if (argc && argv && *argc == 4 && strcmp((*argv)[1], WZSH_CLIP_OPTION) == 0) {
         ExitProcess((UINT)wzsh_clipboard_helper_main((*argv)[2], (*argv)[3]));
     }

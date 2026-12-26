@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import winreg
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
@@ -1173,6 +1174,164 @@ def test_symbols_in_tmp_arguments(exe: Path) -> None:
     check(json.loads(done.stdout)[0].rpartition("/")[2], "*.a:b?")
 
 
+def long_paths_enabled() -> bool:
+    """Windows の設定で、260 文字以上のパスが許可されているか。"""
+    key = r"SYSTEM\CurrentControlSet\Control\FileSystem"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as opened:
+        try:
+            return winreg.QueryValueEx(opened, "LongPathsEnabled")[0] == 1
+        except FileNotFoundError:
+            return False
+
+
+@contextlib.contextmanager
+def long_dir(length: int):
+    """絶対パスがちょうど length 文字になるフォルダを作る。"""
+    with work_dir() as work:
+        base = str(Path(work).resolve())
+        path = base + "\\long"
+        while length - len(path) > 100:
+            path += "\\" + "d" * 60
+        path += "\\" + "e" * (length - len(path) - 1)
+        os.makedirs("\\\\?\\" + path)
+        try:
+            yield path
+        finally:
+            shutil.rmtree("\\\\?\\" + base + "\\long", ignore_errors=True)
+
+
+def in_dir(exe: Path, folder: str, script: str, **env: str):
+    path = f"{test_compat.find_msys_bin()};{os.environ['PATH']}"
+    return zsh(
+        exe, "-fc", f"cd -- $WORK || exit; {script}", WORK=folder, PATH=path, **env
+    )
+
+
+def test_long_cwd_boundary(exe: Path) -> None:
+    """Windows 製のプログラムが、作業場所が 258 文字なら動き、259 文字なら理由を示して断られること。"""
+    for length, status in ((258, "0"), (259, "127")):
+        with long_dir(length) as folder:
+            script = "print $#PWD; $PY -c 'import os;print(len(os.getcwd()))'; print $?"
+            done = in_dir(exe, folder, script)
+            ran = [str(length)] if status == "0" else []
+            check(done.stdout.split(), [str(length), *ran, status])
+            check("can't start Windows programs" in done.stderr, status != "0")
+
+
+def test_long_cwd_programs(exe: Path) -> None:
+    """長いフォルダの中で、MSYS 製のプログラム・zsh 自身・それらのスクリプトが、その場所で動くこと。"""
+    script = """print hi > a; command cat a; (print sub $(<a)); print cs $(command ls)
+sh -c 'cat a; printf "[%s]" "$@"; exit 7' x 'a b' 'q"' '*' '\\'; print " $?"
+$ZSH_EXE -fc 'print $#PWD $(<a) ${WINZSH_CWD-unset}'
+print '#!/bin/bash\ncat a; echo "$1"' > s; ./s 'x y'
+print "#!$ZSH_EXE -f\nprint \\$#PWD \\$1" > z; ./z 'x y'
+command cat < a | command cat; command sleep 9 & kill $!; wait $!; print $?"""
+    with long_dir(400) as folder:
+        done = in_dir(exe, folder, script, ZSH_EXE=exe.as_posix())
+        lines = ["hi", "sub hi", "cs a", "hi", '[a b][q"][*][\\] 7', "400 hi unset"]
+        lines += ["hi", "x y", "400 x y", "hi", "143"]
+        check(done.stdout.splitlines(), lines)
+
+
+def test_long_cwd_through_shim(exe: Path) -> None:
+    """長いフォルダの中で、別のパスから指した同じ zsh は動き、別の zsh.exe は断られること。"""
+    with long_dir(400) as folder, work_dir() as bin_dir:
+        shim = Path(bin_dir, "zsh.exe")
+        shutil.copy(shutil.which("where.exe"), shim)
+        script = "$SHIM -fc 'print $#PWD'; print $?"
+        check(in_dir(exe, folder, script, SHIM=shim.as_posix()).stdout, "127\n")
+        Path(bin_dir, "zsh.shim").write_text(f'path = "{exe}"\n')
+        check(in_dir(exe, folder, script, SHIM=shim.as_posix()).stdout, "400\n0\n")
+
+
+def test_long_program_path(exe: Path) -> None:
+    """260 文字以上の場所にある exe とバッチファイルを、短い作業場所から起動できること。"""
+    with long_dir(400) as folder:
+        shutil.copy(shutil.which("where.exe"), f"\\\\?\\{folder}\\w.exe")
+        Path(f"\\\\?\\{folder}\\b.cmd").write_text("@echo bat %1\n")
+        script = (
+            "$D/w.exe cmd.exe >/dev/null; print $?; $D/b.cmd x; path=($D $path); b y"
+        )
+        done = zsh(exe, "-fc", script, D=Path(folder).as_posix())
+        check(done.stdout.split(), ["0", "bat", "x", "bat", "y"])
+
+
+def test_long_cwd_signals(exe: Path) -> None:
+    """長いフォルダで動く MSYS 製のプログラムの本体に、停止・再開・終了と CPU 時間の上限が効くこと。"""
+    script = """zmodload zsh/zselect; size() { local text=$(<log); print $#text }
+for sig in TERM KILL; do
+  rm -f log; command perl -e '$|=1; for (1..400) { print "x"; select(undef,undef,undef,.05) }' > log & pid=$!
+  until [[ -e log ]] && (( $(size) )); do zselect -t 5; done
+  kill -STOP $pid; zselect -t 30; a=$(size); zselect -t 50; [[ $a = "$(size)" ]] && print stopped
+  kill -CONT $pid; zselect -t 50; [[ $a = "$(size)" ]] || print resumed
+  kill -$sig $pid; wait $pid; print $?; a=$(size); zselect -t 50; [[ $a = "$(size)" ]] && print ended
+done
+(ulimit -t 1; bash -c 'while :; do :; done'); print $?"""
+    with long_dir(400) as folder:
+        words = in_dir(exe, folder, script).stdout.split()
+        expected = [["stopped", "resumed", code, "ended"] for code in ("143", "137")]
+        check(words, [*sum(expected, []), "152"])
+
+
+def test_long_cwd_refusal_is_final(exe: Path) -> None:
+    """Windows 製のプログラムを断った後に、PATH の後ろにある同名の MSYS 製を動かさないこと。"""
+    with long_dir(400) as folder, work_dir() as bin_dir:
+        shutil.copy(shutil.which("where.exe"), Path(bin_dir, "cat.exe"))
+        Path(bin_dir, "tac.cmd").write_text("@echo bat\n")
+        Path(bin_dir, "ls").write_text("#!/usr/bin/env python\n", newline="\n")
+        script = """print secret > a; path=($BIN $path); rehash; for c in cat tac ls; do command $c a; print $?; done
+cat() { print function }; cat; cd /; path=($path[2,-1]); print x | command cat"""
+        done = in_dir(exe, folder, script, BIN=Path(bin_dir).as_posix())
+        check(done.stdout.split(), ["127", "127", "127", "function", "x"])
+
+
+def test_long_cwd_git_launcher(exe: Path) -> None:
+    """長いフォルダでも、Git の bin/bash.exe が付属の道具を PATH の先頭に加えること。"""
+    git = Path(test_compat.find_msys_bin()).parent.parent
+    script = "path=(/c/Windows/System32); $GIT/bin/bash.exe -c 'type sort sed; echo $MSYSTEM'"
+    with long_dir(400) as folder, work_dir() as short:
+        long_result = in_dir(exe, folder, script, GIT=git.as_posix(), MSYSTEM="")
+        short_result = in_dir(exe, short, script, GIT=git.as_posix(), MSYSTEM="")
+        check("/usr/bin/sed" in long_result.stdout, True)
+        check(long_result.stdout.splitlines()[:2], short_result.stdout.splitlines()[:2])
+
+
+def test_long_cwd_replaced_shell(exe: Path) -> None:
+    """動作中に zsh.exe が差し替えられたら、別の場所で動かさずに断ること。"""
+    with long_dir(400) as folder, work_dir() as bin_dir:
+        own = Path(bin_dir, "zsh.exe")
+        shutil.copy(exe, own)
+        script = "$OWN -fc 'print same'; mv $OWN $OWN.old; cp $OWN.old $OWN; $OWN -fc 'print other'; print $?"
+        done = in_dir(own, folder, script, OWN=own.as_posix())
+        check(done.stdout.split(), ["same", "127"])
+
+
+def test_long_glob_keeps_cwd(exe: Path) -> None:
+    """4096 バイトを超えるパスを検索しても、全て見つかり、作業場所が変わらないこと。"""
+    with long_dir(120) as folder:
+        path = folder + "\\top"
+        os.makedirs("\\\\?\\" + path)
+        for _ in range(12):
+            path += "\\" + "あ" * 150
+            os.mkdir("\\\\?\\" + path)
+            Path("\\\\?\\" + path, "f").write_text("")
+        script = """a=$(pwd -P); x=(top/**/f(N)); print $#x; [[ $a = $(pwd -P) ]] && print same
+x=($PWD/top/**/f(N)); print $#x; [[ $a = $(pwd -P) ]] && print same"""
+        check(in_dir(exe, folder, script).stdout.split(), ["12", "same"] * 2)
+
+
+def test_oversized_names_are_refused(exe: Path) -> None:
+    """扱える長さを超える名前を、途中で切った別の名前とみなさないこと。"""
+    script = """zmodload zsh/files; print keep > a; long=./${(l:4094::/:)}a
+for f in $long{,/b} /tmp/$long $PWD/$long; do print x > $f; zf_rm $f; [[ -e $f ]]; cd $f && print moved; done 2>/dev/null
+cd /${(l:5000::x:)} 2>/dev/null && print moved; : < //./pipe/${(l:300::x:)} && print opened
+$PY -c 'import sys;print(len(sys.argv[1])>5000)' /tmp/${(l:5000::x:)}
+print -r -- $(<a) *"""
+    with work_dir() as work:
+        done = zsh(exe, "-fc", f"cd -- {shlex.quote(Path(work).as_posix())}; {script}")
+        check(done.stdout.split(), ["True", "keep", "a"])
+
+
 def test_build_scripts(exe: Path) -> None:
     """PCRE2 の取得と、配布用の zip の作成 (tests/windows_build.py)。"""
     for part in windows_build.CHECKS:
@@ -1204,6 +1363,9 @@ def main() -> int:
         if not (name.startswith("test_") and callable(test)) or args.k not in name:
             continue
         if skipped(__file__, name):
+            continue
+        if "_long_" in name and not long_paths_enabled():
+            print(f"SKIP {name}: 長いパスを許可する Windows の設定が無効")
             continue
         try:
             test(exe)

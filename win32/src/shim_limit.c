@@ -49,6 +49,13 @@ static uint64_t process_cpu_ticks(HANDLE process) {
            (((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime);
 }
 
+/* Job に属したことのある全プロセスが使った時間 */
+static uint64_t job_cpu_ticks(HANDLE job) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+    if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL)) return 0;
+    return (uint64_t)(info.TotalUserTime.QuadPart + info.TotalKernelTime.QuadPart);
+}
+
 /* --- Job Object --- */
 
 /* Job へ CPU 時間とメモリの上限を設定する。0 は無制限を表す。keep_flags は併せて残す制限の種類である */
@@ -233,9 +240,10 @@ void wzsh_limits_adopt(const wzsh_proc_slot_t *slot) {
 
 /*
  * 外部プログラムの終了を待つ。CPU 時間の上限があれば、使った時間 (ユーザー + カーネル) を調べながら待ち、
- * 超えたら終了させる。上限を超えて終わった場合は対応するシグナル番号を、それ以外は 0 を返す。
+ * 超えたら終了させる。job があれば、その中の全プロセスの合計で判定する (`env` を挟んだ起動。shim_long_cwd.c)。
+ * 上限を超えて終わった場合は対応するシグナル番号を、それ以外は 0 を返す。
  */
-int wzsh_limits_wait_child(HANDLE child, uint64_t limit) {
+int wzsh_limits_wait_child(HANDLE child, HANDLE job, uint64_t limit) {
     if (!limit) {
         wzsh_broker_wait_child(child);
         return 0;
@@ -243,7 +251,7 @@ int wzsh_limits_wait_child(HANDLE child, uint64_t limit) {
     int sig = s_limits[RLIMIT_CPU].rlim_cur >= s_limits[RLIMIT_CPU].rlim_max ? SIGKILL : SIGXCPU;
     DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     for (;;) {
-        uint64_t used = process_cpu_ticks(child);
+        uint64_t used = job ? job_cpu_ticks(job) : process_cpu_ticks(child);
         if (used >= limit) break;
         if (g_shm->broker_wanted) wzsh_broker_answer_request();
         /* 全ての CPU を使い続けても上限を大きく超えない間隔で調べる */
@@ -251,10 +259,12 @@ int wzsh_limits_wait_child(HANDLE child, uint64_t limit) {
         if (WaitForSingleObject(child, wait_ms < 10 ? 10 : wait_ms > 1000 ? 1000 : (DWORD)wait_ms) == WAIT_OBJECT_0) {
             DWORD code = 0;
             GetExitCodeProcess(child, &code);
-            return code == STATUS_QUOTA_EXCEEDED_CODE ? sig : 0;
+            return code == STATUS_QUOTA_EXCEEDED_CODE || (job && job_cpu_ticks(job) >= limit) ? sig : 0;
         }
     }
-    if (!TerminateProcess(child, STATUS_QUOTA_EXCEEDED_CODE)) return 0;
+    BOOL ended = job ? TerminateJobObject(job, STATUS_QUOTA_EXCEEDED_CODE)
+                     : TerminateProcess(child, STATUS_QUOTA_EXCEEDED_CODE);
+    if (!ended) return 0;
     WaitForSingleObject(child, INFINITE);
     return sig;
 }

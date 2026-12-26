@@ -193,6 +193,15 @@ static void add_process_times(HANDLE hProc, uint64_t *utime, uint64_t *stime) {
     }
 }
 
+/* Job に属したことのある全プロセスの CPU 時間を加算する */
+static int add_job_times(HANDLE job, uint64_t *utime, uint64_t *stime) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+    if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL)) return 0;
+    *utime += (uint64_t)info.TotalUserTime.QuadPart;
+    *stime += (uint64_t)info.TotalKernelTime.QuadPart;
+    return 1;
+}
+
 /*
  * カレントディレクトリのハンドルを継承可能にする。
  * PEB が持つこのハンドルは既定では継承されず、クローン側では無効値を指して相対パスが開けなくなる。
@@ -208,6 +217,21 @@ static void share_cwd_handle(void) {
     char *params = *(char **)(void *)(peb + PEB_PROCESS_PARAMETERS);
     HANDLE cwd = *(HANDLE *)(void *)(params + PARAMS_CWD_HANDLE);
     if (cwd) SetHandleInformation(cwd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+}
+
+/*
+ * 長いパスに対応したプログラムであることを示す、PEB の印。マニフェストの longPathAware から OS が付けるが、
+ * RtlCloneUserProcess で写し取った子では消えており、260 文字以上のパスを開けない。親の値を子で付け直す。
+ */
+enum { PEB_BIT_FIELD = 3, PEB_LONG_PATH_AWARE = 0x80 };
+static BYTE s_long_path_bit;
+
+static void remember_long_path_bit(void) {
+    s_long_path_bit = ((const BYTE *)RtlGetCurrentPeb())[PEB_BIT_FIELD] & PEB_LONG_PATH_AWARE;
+}
+
+static void restore_long_path_bit(void) {
+    ((BYTE *)RtlGetCurrentPeb())[PEB_BIT_FIELD] |= s_long_path_bit;
 }
 
 /*
@@ -229,6 +253,7 @@ static void wait_for_registration(LONG birth_floor, DWORD parent_real_pid) {
 /* fork 直後の子プロセス側の初期化 */
 static void init_forked_child(DWORD parent_pid, DWORD parent_real_pid, LONG birth_floor) {
     g_is_forked_child = 1;
+    restore_long_path_bit();
     g_real_pid = GetCurrentProcessId();
     g_main_tid = GetCurrentThreadId();
     g_my_ppid = parent_pid;
@@ -300,6 +325,7 @@ pid_t wzsh_fork(void) {
     LONG birth_floor = g_shm ? g_shm->fifo_seq : 0;
     wzsh_interrupt_before_fork();
     share_cwd_handle();
+    remember_long_path_bit();
 
     NTSTATUS st = clone_process(&info);
     if (st == STATUS_PROCESS_CLONED) {
@@ -521,15 +547,16 @@ static void wstr_put_path_list(wstr_t *w, const char *src) {
         const char *start = p;
         while (*p && *p != ';' && !(*p == ':' && !wzsh_is_drive_colon(start, p))) p++;
 
-        char elem[MAX_PATH * 3];
+        char elem[WZSH_PATH_BYTES];
         size_t elen = (size_t)(p - start);
         if (elen >= sizeof(elem)) continue;
         memcpy(elem, start, elen);
         elem[elen] = '\0';
 
-        wchar_t welem[MAX_PATH * 2];
+        wchar_t welem[WZSH_PATH_CHARS];
         int dev_fd = -1;
-        wzsh_path_to_win32_as_is(elem, welem, MAX_PATH * 2, &dev_fd);
+        wzsh_path_to_win32_as_is(elem, welem, WZSH_PATH_CHARS, &dev_fd);
+        if (!welem[0]) continue;
         if (!first) wstr_putc(w, L';');
         wstr_puts(w, welem);
         first = 0;
@@ -540,28 +567,41 @@ static void wstr_end_entry(wstr_t *w) {
     wstr_putc(w, L'\0');
 }
 
+static void wstr_put_env(wstr_t *w, const wchar_t *name, const wchar_t *value) {
+    wstr_puts(w, name);
+    wstr_putc(w, L'=');
+    wstr_puts(w, value);
+    wstr_end_entry(w);
+}
+
 /* 現プロセスの Win32 環境変数を、環境ブロックへそのまま 1 件書き写す */
 static void wstr_copy_win32_env(wstr_t *w, const wchar_t *name) {
     wchar_t val[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(name, val, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return;
-    wstr_puts(w, name);
-    wstr_putc(w, L'=');
-    wstr_puts(w, val);
-    wstr_end_entry(w);
+    wstr_put_env(w, name, val);
 }
 
-/* envp 配列から CreateProcessW 用の UTF-16 環境変数ブロックを構築する。戻り値は free() で解放する */
-wchar_t *wzsh_build_env_block(char *const envp[], uint32_t *out_wchars) {
+/*
+ * envp 配列から CreateProcessW 用の UTF-16 環境変数ブロックを構築する。戻り値は free() で解放する。
+ * extra は、長い作業場所から起動するときに加えるもの (shim_long_cwd.c)。不要なら NULL
+ */
+wchar_t *wzsh_build_env_block(char *const envp[], const wzsh_env_extra_t *extra, uint32_t *out_wchars) {
+    static const wzsh_env_extra_t none;
+    if (!extra) extra = &none;
     wstr_t w = {0};
+    int has_path = 0, has_msystem = 0;
     int has_sysroot = 0, has_comspec = 0;
     for (int i = 0; envp && envp[i]; i++) {
         const char *kv = envp[i];
         if (_strnicmp(kv, "SystemRoot=", 11) == 0) has_sysroot = 1;
         if (_strnicmp(kv, "COMSPEC=", 8) == 0) has_comspec = 1;
-        if (strncmp(kv, "WINZSH_SHM_NAME=", 16) == 0) continue;
+        if (strncmp(kv, "MSYSTEM=", 8) == 0) has_msystem = 1;
+        if (strncmp(kv, "WINZSH_SHM_NAME=", 16) == 0 || strncmp(kv, WZSH_CWD_ENV "=", sizeof(WZSH_CWD_ENV)) == 0) continue;
         if (strncmp(kv, "PATH=", 5) == 0) {
+            has_path = 1;
             wstr_puts(&w, L"PATH=");
+            wstr_puts(&w, extra->path_prefix);
             wstr_put_path_list(&w, kv + 5);
         } else {
             wchar_t *wkv = wzsh_utf8_dup_wide(kv);
@@ -579,6 +619,9 @@ wchar_t *wzsh_build_env_block(char *const envp[], uint32_t *out_wchars) {
         wstr_puts(&w, g_shm->shm_name);
         wstr_end_entry(&w);
     }
+    if (extra->handoff_cwd) wstr_put_env(&w, L"" WZSH_CWD_ENV, extra->handoff_cwd);
+    if (extra->path_prefix[0] && !has_path) wstr_put_env(&w, L"PATH", extra->path_prefix);
+    if (extra->msystem[0] && !has_msystem) wstr_put_env(&w, L"MSYSTEM", extra->msystem);
     if (w.len == 0) wstr_end_entry(&w);
     wstr_end_entry(&w);
     *out_wchars = (uint32_t)w.len;
@@ -623,11 +666,11 @@ static int search_command_in_path(const char *name, const char *path_env, int sk
         if (dlen == 0) continue;
 
         for (int e = 0; exts[e]; e++) {
-            char cand[MAX_PATH * 3];
+            char cand[WZSH_PATH_BYTES];
             snprintf(cand, sizeof(cand), "%.*s/%s%s", (int)dlen, start, name, exts[e]);
-            wchar_t wcand[MAX_PATH * 2];
+            wchar_t wcand[WZSH_PATH_CHARS];
             int dfd = -1;
-            wzsh_path_to_win32(cand, wcand, MAX_PATH * 2, &dfd);
+            wzsh_path_to_win32(cand, wcand, WZSH_PATH_CHARS, &dfd);
             DWORD attr = GetFileAttributesW(wcand);
             if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
                 if (skip_wsl && is_wsl_launcher(wcand)) continue;
@@ -640,9 +683,12 @@ static int search_command_in_path(const char *name, const char *path_env, int sk
     return -1;
 }
 
-/* scoop の shim (同じ場所の <名前>.shim) が指す実体のパスを path へ書き戻して 1 を返す。shim でなければ何もせず 0 を返す */
+/*
+ * scoop の shim (同じ場所の <名前>.shim) が指す実体のパスを path へ書き戻して 1 を返す。shim でなければ何もせず 0 を返す。
+ * shim が固定の引数 (args) を足す場合は 2 を返す
+ */
 int wzsh_follow_scoop_shim(char *path, size_t cap) {
-    char file[MAX_PATH * 3], line[MAX_PATH * 3];
+    char file[WZSH_PATH_BYTES], line[WZSH_PATH_BYTES];
     size_t len = strlen(path);
     if (len > 4 && _stricmp(path + len - 4, ".exe") == 0) len -= 4;
     snprintf(file, sizeof(file), "%.*s.shim", (int)len, path);
@@ -653,17 +699,18 @@ int wzsh_follow_scoop_shim(char *path, size_t cap) {
     line[n > 0 ? n : 0] = '\0';
     char *start = strstr(line, "path = ");
     if (!start) return 0;
+    int found = strstr(line, "args = ") ? 2 : 1;
     start += strlen("path = ");
     if (*start == '"') start++;
     start[strcspn(start, "\"\r\n")] = '\0';
     snprintf(path, cap, "%s", start);
     wzsh_slashes_to_posix(path);
-    return 1;
+    return found;
 }
 
 /* PATH に bash が無い場合に、Git for Windows 付属の bash を git の場所から割り出す */
 static int find_git_bash(const char *path_env, char *out, size_t cap) {
-    char git[MAX_PATH * 3];
+    char git[WZSH_PATH_BYTES];
     if (search_command_in_path("git", path_env, 0, git, sizeof(git)) != 0) return -1;
     wzsh_follow_scoop_shim(git, sizeof(git));
     char *leaf = strrchr(git, '/');
@@ -739,10 +786,14 @@ static int resolve_win32_executable_file(const char *pathname, wchar_t *wresolve
     *out_is_pe = 0;
     shebang_line[0] = '\0';
 
-    wchar_t wbase[MAX_PATH * 2];
+    wchar_t wbase[WZSH_PATH_CHARS];
     int dfd = -1;
-    if (wzsh_path_to_win32(pathname, wbase, MAX_PATH * 2, &dfd) != WZSH_PATH_NORMAL) {
+    if (wzsh_path_to_win32(pathname, wbase, WZSH_PATH_CHARS, &dfd) != WZSH_PATH_NORMAL) {
         errno = ENOENT;
+        return -1;
+    }
+    if (!wbase[0] || wcslen(wbase) + 5 > (size_t)wcap) {
+        errno = pathname[0] ? ENAMETOOLONG : ENOENT;
         return -1;
     }
     if (locate_executable(wbase, wresolved, wcap) != 0) return -1;
@@ -1023,7 +1074,7 @@ static int exec_builtin_env(char *const argv_in[], char *const envp[], int from_
         for (int i = 0; new_env[i]; i++) printf("%s\n", new_env[i]);
         wzsh_exit(0);
     } else {
-        char target[MAX_PATH * 3];
+        char target[WZSH_PATH_BYTES];
         const char *path_val = find_in_envp(new_env, "PATH");
         int found = from_shebang ? find_script_interpreter(*command, path_val, target, sizeof(target))
                                  : search_command_in_path(*command, path_val, 0, target, sizeof(target));
@@ -1090,10 +1141,11 @@ static wchar_t *translate_arg(const char *arg, int is_shell, wzsh_exe_kind_t kin
         if (plain) backslash_procsubst_paths(plain);
         return plain;
     }
-    wchar_t *out = (wchar_t *)malloc(MAX_PATH * 2 * sizeof(wchar_t));
+    size_t cap = strlen(arg) + MAX_PATH + 2;
+    wchar_t *out = (wchar_t *)malloc(cap * sizeof(wchar_t));
     if (!out) return NULL;
     int dfd = -1;
-    wzsh_path_to_win32_as_is(arg, out, MAX_PATH * 2, &dfd);
+    wzsh_path_to_win32_as_is(arg, out, (int)cap, &dfd);
     if (is_tmp && !use_backslash) {
         for (wchar_t *p = out; *p; p++) if (*p == L'\\') *p = L'/';
     }
@@ -1234,10 +1286,16 @@ static void resume_spawned(const spawned_t *s) {
  */
 HANDLE wzsh_spawn_helper(wchar_t *cmdline, HANDLE hIn, HANDLE hOut) {
     wzsh_broker_req_hdr_t *hdr = (wzsh_broker_req_hdr_t *)calloc(1, sizeof(*hdr));
-    uint32_t env_wchars = 0;
-    wchar_t *env_blk = wzsh_build_env_block(environ, &env_wchars);
     spawned_t spawned = {0};
-    if (hdr && env_blk) {
+    wzsh_env_extra_t extra = {0};
+    wchar_t *long_cwd = hdr ? wzsh_choose_spawn_cwd(hdr->cwd, MAX_PATH) : NULL;
+    extra.handoff_cwd = long_cwd;
+    uint32_t env_wchars = 0;
+    wchar_t *env_blk = wzsh_build_env_block(environ, &extra, &env_wchars);
+    int refused = long_cwd && !wzsh_is_own_program(g_self_exe_w);
+    free(long_cwd);
+    if (refused) errno = ENAMETOOLONG;
+    if (hdr && env_blk && !refused) {
         hdr->op = WZSH_BROKER_REQ_SPAWN;
         hdr->requester_pid = g_real_pid;
         /*
@@ -1249,8 +1307,7 @@ HANDLE wzsh_spawn_helper(wchar_t *cmdline, HANDLE hIn, HANDLE hOut) {
         hdr->new_group = 1;
         hdr->h_stdin = (uint64_t)(uintptr_t)hIn;
         hdr->h_stdout = (uint64_t)(uintptr_t)hOut;
-        wcsncpy(hdr->app_path, g_self_exe_w, 1023);
-        GetCurrentDirectoryW(1023, hdr->cwd);
+        wcscpy(hdr->app_path, g_self_exe_w);
         hdr->cmdline_len = (uint32_t)wcslen(cmdline);
         hdr->env_wchars = env_wchars;
         if (request_spawn(hdr, cmdline, env_blk, &spawned) == 0) resume_spawned(&spawned);
@@ -1311,7 +1368,8 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawn
     resume_spawned(spawned);
     WZSH_TRACE("exec-start", "win32_pid=%lu", (unsigned long)GetProcessId(hChild));
     if (hFeed) wzsh_device_feed_run(feed_type, hFeed, hChild);
-    int limit_sig = wzsh_limits_wait_child(hChild, hdr->cpu_limit_100ns);
+    HANDLE hWhole = hdr->contained ? spawned->job : NULL;
+    int limit_sig = wzsh_limits_wait_child(hChild, hWhole, hdr->cpu_limit_100ns);
     wzsh_finish_fd_args();
     DWORD exit_code = 0;
     GetExitCodeProcess(hChild, &exit_code);
@@ -1322,13 +1380,27 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawn
         if (slot && slot->pid == g_my_pid) slot->term_sig = limit_sig;
         wzsh_shm_unlock();
     }
-    add_process_times(hChild, &s_children_utime, &s_children_stime);
+    if (!hWhole || !add_job_times(hWhole, &s_children_utime, &s_children_stime)) {
+        add_process_times(hChild, &s_children_utime, &s_children_stime);
+    }
     wzsh_interrupt_note_program_end(hChild, spawned->job, hdr->app_path);
     CloseHandle(hChild);
     exit_with_code(exit_code);
 }
 
-/* 起動要求ヘッダを現在の FD・CWD・シグナル状態から組み立てる */
+/* 起動するプログラムを絶対パスで書き込む。CreateProcessW は 260 文字以上のパスを "\\\\?\\" 付きでしか受け取らない */
+static void set_app_path(wzsh_broker_req_hdr_t *hdr, const wchar_t *app) {
+    enum { PREFIX = 4 };
+    DWORD len = GetFullPathNameW(app, WZSH_PATH_CHARS - PREFIX, hdr->app_path, NULL);
+    if (len == 0 || len >= WZSH_PATH_CHARS - PREFIX) {
+        wcsncpy(hdr->app_path, app, WZSH_PATH_CHARS - 1);
+    } else if (len >= MAX_PATH && hdr->app_path[1] == L':') {
+        wmemmove(hdr->app_path + PREFIX, hdr->app_path, len + 1);
+        wmemcpy(hdr->app_path, L"\\\\?\\", PREFIX);
+    }
+}
+
+/* 起動要求ヘッダを現在の FD・シグナル状態から組み立てる。作業場所は呼び出し元が決める */
 static void fill_spawn_request(wzsh_broker_req_hdr_t *hdr, const wchar_t *app) {
     ZeroMemory(hdr, sizeof(*hdr));
     hdr->op = WZSH_BROKER_REQ_SPAWN;
@@ -1347,10 +1419,8 @@ static void fill_spawn_request(wzsh_broker_req_hdr_t *hdr, const wchar_t *app) {
     hdr->h_stdout = encode_fd_for_broker(1);
     hdr->h_stderr = encode_fd_for_broker(2);
     /* Broker の作業フォルダは要求元と異なるため、相対パス (./tool など) は絶対パスにして渡す */
-    DWORD full_len = GetFullPathNameW(app, 1024, hdr->app_path, NULL);
-    if (full_len == 0 || full_len >= 1024) wcsncpy(hdr->app_path, app, 1023);
+    set_app_path(hdr, app);
     wzsh_limits_fill_spawn(hdr, _wcsicmp(app, g_self_exe_w) == 0);
-    GetCurrentDirectoryW(1023, hdr->cwd);
     for (int fd = 3; fd < WZSH_MAX_FDS && hdr->extra_handle_count < WZSH_BROKER_MAX_HANDLES; fd++) {
         if (g_fd_meta[fd].type == WZSH_FD_NONE || g_fd_meta[fd].cloexec) continue;
         uint64_t hv = encode_fd_for_broker(fd);
@@ -1362,7 +1432,7 @@ static void fill_spawn_request(wzsh_broker_req_hdr_t *hdr, const wchar_t *app) {
 
 /* PowerShell スクリプトを起動するためのシバン相当の行を作る。PowerShell 7 が無ければ付属の 5.1 を使う */
 static void use_powershell(char *line, size_t cap, const char *path_env) {
-    char found[MAX_PATH * 3];
+    char found[WZSH_PATH_BYTES];
     int has_pwsh = search_command_in_path("pwsh", path_env, 0, found, sizeof(found)) == 0;
     snprintf(line, cap, "/usr/bin/env -S %s -NoProfile -File", has_pwsh ? "pwsh" : "powershell");
 }
@@ -1381,10 +1451,10 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     /* コマンドが見つからない場合などは、エラー表示を含めて本来の env に任せる */
     if (can_replace_external_env(pathname, argv)) exec_builtin_env(argv, envp ? envp : environ, 0);
 
-    wchar_t wapp[MAX_PATH * 2];
+    wchar_t wapp[WZSH_PATH_CHARS];
     int is_batch = 0, is_pe = 0;
     char shebang[256];
-    int resolved = resolve_win32_executable_file(pathname, wapp, MAX_PATH * 2, &is_batch, &is_pe, shebang, sizeof(shebang));
+    int resolved = resolve_win32_executable_file(pathname, wapp, WZSH_PATH_CHARS, &is_batch, &is_pe, shebang, sizeof(shebang));
     const wchar_t *ext = resolved == 0 || errno == ENOEXEC ? wcsrchr(wapp, L'.') : NULL;
     int is_ps1 = ext && _wcsicmp(ext, L".ps1") == 0 && !shebang[0];
     if (resolved != 0 && !is_ps1) return -1;
@@ -1405,14 +1475,14 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
             if (*p) opt_arg = p;
         }
 
-        char resolved_interp[MAX_PATH * 3];
+        char resolved_interp[WZSH_PATH_BYTES];
         if (strcmp(interp, "/usr/bin/env") == 0 || strcmp(interp, "/bin/env") == 0) {
             strcpy(resolved_interp, "/usr/bin/env");
         } else if (find_script_interpreter(interp, find_in_envp(envp, "PATH"), resolved_interp, sizeof(resolved_interp)) != 0) {
             return -1;
         }
 
-        char real_script_posix[MAX_PATH * 4];
+        char real_script_posix[WZSH_PATH_BYTES];
         wzsh_win32_to_posix_as_is(wapp, real_script_posix, sizeof(real_script_posix));
 
         int old_argc = 0;
@@ -1430,12 +1500,16 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
         return rc;
     }
 
-    wchar_t wexec_app[MAX_PATH * 2];
+    wchar_t wexec_app[WZSH_PATH_CHARS];
     wstr_t cmdline = {0};
     wzsh_exe_kind_t kind = WZSH_EXE_NATIVE;
     int built;
+    int too_long_cwd = wzsh_cwd_is_too_long();
+    uint32_t contained = 0;
+    wzsh_env_extra_t extra = {0};
     if (is_batch) {
-        if (!GetEnvironmentVariableW(L"COMSPEC", wexec_app, MAX_PATH * 2)) {
+        if (too_long_cwd) return wzsh_refuse_long_cwd();
+        if (!GetEnvironmentVariableW(L"COMSPEC", wexec_app, WZSH_PATH_CHARS)) {
             wcscpy(wexec_app, L"C:\\Windows\\System32\\cmd.exe");
         }
         built = build_batch_cmdline(&cmdline, wexec_app, wapp, argv);
@@ -1445,7 +1519,17 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
         int is_shell = _wcsicmp(wapp, g_self_exe_w) == 0 || (leaf && _wcsicmp(leaf + 1, L"zsh.exe") == 0);
         if (!is_shell && !reads_raw_cmdline(wapp)) kind = wzsh_classify_executable(wapp);
         wzsh_note_script_arg(wapp, argv);
-        built = build_pe_cmdline(&cmdline, wapp, argv, is_shell, kind);
+        char **wrapped = NULL;
+        if (too_long_cwd && wzsh_is_own_program(wapp)) {
+            wcscpy(wexec_app, g_self_exe_w);
+        } else if (too_long_cwd) {
+            wrapped = wzsh_wrap_for_long_cwd(wapp, argv, wexec_app, WZSH_PATH_CHARS, &extra);
+            contained = 1;
+            if (!wrapped) return -1;
+            kind = WZSH_EXE_MSYS;
+        }
+        built = build_pe_cmdline(&cmdline, wexec_app, wrapped ? wrapped : argv, is_shell, kind);
+        free(wrapped);
     }
     if (built != 0 || cmdline.len >= WZSH_CMDLINE_MAX) {
         /* 途中で切り詰めて別の意味のコマンドを実行しないよう、上限超過は明示的に失敗させる */
@@ -1459,16 +1543,21 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     wzsh_stdio_flush_before_fork();
     wzsh_broker_req_hdr_t hdr;
     fill_spawn_request(&hdr, wexec_app);
+    hdr.contained = contained;
     wzsh_fd_type_t feed_type = g_fd_meta[0].type;
     HANDLE hFeedRead = NULL;
     HANDLE hFeed = wzsh_is_device_type(feed_type) ? wzsh_device_feed_create(&hFeedRead) : NULL;
     if (hFeed) hdr.h_stdin = (uint64_t)(uintptr_t)hFeedRead;
     uint32_t env_wchars = 0;
-    wchar_t *env_blk = wzsh_build_env_block(envp ? envp : environ, &env_wchars);
+    wchar_t *long_cwd = wzsh_choose_spawn_cwd(hdr.cwd, MAX_PATH);
+    int to_self = _wcsicmp(hdr.app_path, g_self_exe_w) == 0;
+    if (to_self) extra.handoff_cwd = long_cwd;
+    wchar_t *env_blk = wzsh_build_env_block(envp ? envp : environ, &extra, &env_wchars);
+    free(long_cwd);
     hdr.cmdline_len = (uint32_t)cmdline.len;
     hdr.env_wchars = env_wchars;
     spawned_t spawned = {0};
-    wzsh_console_prepare_for_program(_wcsicmp(hdr.app_path, g_self_exe_w) == 0);
+    wzsh_console_prepare_for_program(to_self);
     wzsh_pty_hand_over();
     if (g_my_slot) {
         g_my_slot->exec_ignores_interrupt = kind != WZSH_EXE_NATIVE && feed_type != WZSH_FD_CONSOLE_IN;
@@ -1490,7 +1579,9 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
 int wzsh_execve(const char *pathname, char *const argv[], char *const envp[]) {
     wzsh_console_return_input();
     if (g_trace_enabled) wzsh_trace_exec(pathname, argv);
+    if (wzsh_was_refused(pathname, argv)) return -1;
     int rc = execve_depth(pathname, argv, envp, 0);
+    wzsh_note_refused(pathname, argv);
     WZSH_TRACE("exec-failed", "error=\"%s\"", wzsh_strerror(errno));
     return rc;
 }

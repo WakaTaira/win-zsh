@@ -397,9 +397,9 @@ static int open_path(const char *pathname, int flags) {
     int clip_fd = wzsh_clipboard_open(pathname, flags, cloexec);
     if (clip_fd != WZSH_DEVICE_NOT_MINE) return clip_fd;
 
-    wchar_t wpath[MAX_PATH * 2];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dev_fd = -1;
-    wzsh_special_path_t sp = wzsh_path_to_win32(pathname, wpath, MAX_PATH * 2, &dev_fd);
+    wzsh_special_path_t sp = wzsh_path_to_win32(pathname, wpath, WZSH_PATH_CHARS, &dev_fd);
 
     if (sp == WZSH_PATH_DEV_FD) {
         return dup_to_min_fd(dev_fd, 0, cloexec);

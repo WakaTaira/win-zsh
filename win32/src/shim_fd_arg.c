@@ -44,9 +44,9 @@ static int is_deleted_file(HANDLE h) {
 
 /* 開いているファイルの現在の名前を返す。戻り値は free() で解放する */
 static wchar_t *name_of_file(HANDLE h, int use_backslash) {
-    wchar_t buf[MAX_PATH * 4];
-    DWORD n = GetFinalPathNameByHandleW(h, buf, MAX_PATH * 4, FILE_NAME_NORMALIZED);
-    if (n == 0 || n >= MAX_PATH * 4) return NULL;
+    wchar_t buf[WZSH_PATH_CHARS];
+    DWORD n = GetFinalPathNameByHandleW(h, buf, WZSH_PATH_CHARS, FILE_NAME_NORMALIZED);
+    if (n == 0 || n >= WZSH_PATH_CHARS) return NULL;
     wchar_t *name = buf;
     if (wcsncmp(buf, L"\\\\?\\UNC\\", 8) == 0) {
         name = buf + 6;

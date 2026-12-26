@@ -89,13 +89,14 @@ static BOOL is_job_empty(HANDLE hJob) {
 
 /*
  * 起動するプログラム用の Job を作る。資源制限がある場合は、抜け出して制限を逃れることも禁じる。
+ * `env` を挟んだ起動 (contained) でも禁じる。MSYS は exec のたびに Job を抜けるため、本体に kill や停止が届かなくなる。
  * Job の寿命は中のプロセスと結び付けておく。Broker が消えて Job が閉じると中のプロセスも終了する。
  */
 static HANDLE create_job(const wzsh_broker_req_hdr_t *hdr) {
     HANDLE hJob = CreateJobObjectW(NULL, NULL);
     if (!hJob) return NULL;
     DWORD flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (!hdr->cpu_limit_100ns && !hdr->memory_limit) flags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    if (!hdr->cpu_limit_100ns && !hdr->memory_limit && !hdr->contained) flags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     if (wzsh_job_set_limits(hJob, flags, hdr->cpu_limit_100ns, hdr->memory_limit) == 0) return hJob;
     CloseHandle(hJob);
     return NULL;

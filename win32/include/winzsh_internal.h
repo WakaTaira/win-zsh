@@ -20,6 +20,13 @@
 intptr_t wzsh_osfhandle(int fd);
 #define _get_osfhandle(fd) wzsh_osfhandle(fd)
 
+/*
+ * パスを置く領域の大きさ。zsh が扱うパスの上限 (PATH_MAX = 4096 バイト) に合わせる。
+ * UTF-16 の 1 単位は、UTF-8 で最大 3 バイトになる。
+ */
+#define WZSH_PATH_CHARS PATH_MAX
+#define WZSH_PATH_BYTES (WZSH_PATH_CHARS * 3)
+
 /* --- NT カーネル未公開 API 型定義 --- */
 typedef LONG NTSTATUS;
 #define STATUS_SUCCESS        ((NTSTATUS)0x00000000L)
@@ -230,9 +237,9 @@ int wzsh_hangup_signal(DWORD ctrl_type, const wzsh_proc_slot_t *target);
 void wzsh_hangup_forward(DWORD ctrl_type, DWORD own_pgid);
 void wzsh_hangup_watch_console(void);
 
-/* 異なるビルドの zsh.exe が同じセッションへ接続しないよう、構造体サイズを識別子へ含める */
+/* 異なるビルドの zsh.exe が同じセッションへ接続しないよう、共有する構造体と Broker への要求の大きさを識別子へ含める */
 #define WZSH_SHM_BYTES (sizeof(wzsh_shm_t) + WZSH_MAX_PROCS * sizeof(wzsh_proc_slot_t))
-#define WZSH_SHM_MAGIC (0x575A0000U ^ (uint32_t)WZSH_SHM_BYTES)
+#define WZSH_SHM_MAGIC (0x575A0000U ^ (uint32_t)WZSH_SHM_BYTES ^ (uint32_t)(sizeof(wzsh_broker_req_hdr_t) << 8))
 
 /* --- Spawn Broker RPC パケット --- */
 #define WZSH_BROKER_MAX_HANDLES 64
@@ -256,6 +263,7 @@ typedef struct {
     DWORD priority_class;           /* 0 なら既定 */
     uint64_t cpu_limit_100ns;       /* プロセスごとの CPU 時間の上限 (0 = 無制限) */
     uint64_t memory_limit;          /* プロセスごとのコミット量の上限 (0 = 無制限) */
+    uint32_t contained;             /* 中のプロセスが Job から抜け出すことを禁じる */
     uint32_t console_lost;          /* 要求元が、端末が閉じられたことを既に知っている */
     uint64_t h_stdin;
     uint64_t h_stdout;
@@ -263,8 +271,8 @@ typedef struct {
     uint32_t extra_handle_count;
     uint64_t extra_handles[WZSH_BROKER_MAX_HANDLES];
     int32_t extra_fds[WZSH_BROKER_MAX_HANDLES];     /* extra_handles に対応する FD 番号 (3 以上) */
-    wchar_t app_path[1024];
-    wchar_t cwd[1024];
+    wchar_t app_path[WZSH_PATH_CHARS];
+    wchar_t cwd[MAX_PATH];          /* CreateProcessW の上限。超える場合は shim_long_cwd.c が扱う */
     uint32_t cmdline_len;
     uint32_t env_wchars;
     /* 続けて cmdline (wchar_t[cmdline_len]) + env_block (wchar_t[env_wchars]) を送信 */
@@ -350,7 +358,13 @@ const wchar_t *wzsh_parse_one_arg(const wchar_t *p, wchar_t *dst);
 void wzsh_time_init(void);
 void wzsh_env_init(void);
 void wzsh_children_cpu_times(struct timeval *utime, struct timeval *stime);
-wchar_t *wzsh_build_env_block(char *const envp[], uint32_t *out_wchars);
+/* 長い作業場所から起動するときに、環境変数へ加えるもの (shim_long_cwd.c) */
+typedef struct {
+    const wchar_t *handoff_cwd;     /* 起動する zsh が自分で移る作業場所 */
+    wchar_t path_prefix[WZSH_PATH_CHARS];
+    wchar_t msystem[16];
+} wzsh_env_extra_t;
+wchar_t *wzsh_build_env_block(char *const envp[], const wzsh_env_extra_t *extra, uint32_t *out_wchars);
 
 
 typedef enum {
@@ -421,6 +435,20 @@ typedef enum {
 } wzsh_exe_kind_t;
 wzsh_exe_kind_t wzsh_classify_executable(const wchar_t *path);
 int wzsh_msys_runtime_of(const wchar_t *path, char *dll, size_t cap);
+int wzsh_find_scoop_target(const wchar_t *path, wchar_t *target, int cap);
+int wzsh_find_msys_program(const wchar_t *path, wchar_t *real, size_t cap);
+
+/* --- 長い作業場所からの起動 (shim_long_cwd.c) --- */
+#define WZSH_CWD_ENV "WINZSH_CWD"
+void wzsh_adopt_handoff_cwd(void);
+wchar_t *wzsh_choose_spawn_cwd(wchar_t *out, size_t cap);
+int wzsh_cwd_is_too_long(void);
+int wzsh_refuse_long_cwd(void);
+int wzsh_is_own_program(const wchar_t *app);
+char **wzsh_wrap_for_long_cwd(const wchar_t *app, char *const argv[], wchar_t *env_exe, size_t cap, wzsh_env_extra_t *extra);
+void wzsh_note_refused(const char *path, char *const argv[]);
+int wzsh_was_refused(const char *path, char *const argv[]);
+void wzsh_remember_own_image(void);
 int wzsh_follow_scoop_shim(char *path, size_t cap);
 
 /* --- 引数の /dev/fd/N (shim_fd_arg.c) --- */
@@ -541,7 +569,7 @@ void wzsh_limits_fill_spawn(wzsh_broker_req_hdr_t *hdr, int is_self);
 void wzsh_limits_export(wzsh_proc_slot_t *slot);
 void wzsh_limits_adopt(const wzsh_proc_slot_t *slot);
 int wzsh_limits_are_inescapable(void);
-int wzsh_limits_wait_child(HANDLE child, uint64_t limit);
+int wzsh_limits_wait_child(HANDLE child, HANDLE job, uint64_t limit);
 void wzsh_priority_init(void);
 void wzsh_priority_boost(int on);
 

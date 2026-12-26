@@ -11,8 +11,8 @@ struct wzsh_dir {
     WIN32_FIND_DATAW fdata;
     int first_pending;
     int finished;
-    wchar_t pattern[MAX_PATH * 2];
     struct wzsh_dirent ent;
+    wchar_t pattern[];              /* 開いたフォルダの名前に合わせた大きさで確保する */
 };
 
 /* 短い名前 (8.3 形式) を求めずに走査を始める */
@@ -25,9 +25,9 @@ WZSH_DIR *wzsh_opendir(const char *name) {
         errno = ENOENT;
         return NULL;
     }
-    wchar_t wdir[MAX_PATH * 2];
+    wchar_t wdir[WZSH_PATH_CHARS];
     int dfd = -1;
-    wzsh_path_to_win32(name, wdir, MAX_PATH * 2, &dfd);
+    wzsh_path_to_win32(name, wdir, WZSH_PATH_CHARS, &dfd);
 
     DWORD attr = wzsh_get_attributes(wdir);
     if (attr == INVALID_FILE_ATTRIBUTES) {
@@ -39,14 +39,14 @@ WZSH_DIR *wzsh_opendir(const char *name) {
         return NULL;
     }
 
-    WZSH_DIR *d = (WZSH_DIR *)calloc(1, sizeof(WZSH_DIR));
+    size_t len = wcslen(wdir), chars = len + 3;
+    WZSH_DIR *d = (WZSH_DIR *)calloc(1, sizeof(WZSH_DIR) + chars * sizeof(wchar_t));
     if (!d) { errno = ENOMEM; return NULL; }
 
-    size_t len = wcslen(wdir);
     if (len > 0 && (wdir[len - 1] == L'\\' || wdir[len - 1] == L'/')) {
-        _snwprintf(d->pattern, MAX_PATH * 2, L"%ls*", wdir);
+        _snwprintf(d->pattern, chars, L"%ls*", wdir);
     } else {
-        _snwprintf(d->pattern, MAX_PATH * 2, L"%ls\\*", wdir);
+        _snwprintf(d->pattern, chars, L"%ls\\*", wdir);
     }
 
     d->hFind = find_first(d->pattern, &d->fdata);
@@ -506,9 +506,9 @@ static char s_dl_err[256];
 void *wzsh_dlopen(const char *filename, int flags) {
     (void)flags;
     if (!filename) return (void *)GetModuleHandleW(NULL);
-    wchar_t wpath[MAX_PATH * 2];
+    wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
-    wzsh_path_to_win32(filename, wpath, MAX_PATH * 2, &dfd);
+    wzsh_path_to_win32(filename, wpath, WZSH_PATH_CHARS, &dfd);
     HMODULE h = LoadLibraryW(wpath);
     if (!h) {
         snprintf(s_dl_err, sizeof(s_dl_err), "LoadLibrary failed (%lu)", (unsigned long)GetLastError());

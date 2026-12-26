@@ -159,14 +159,14 @@ static void copy_address_out(const wzsh_socket_resp_t *resp, struct sockaddr *ad
 
 /* 長すぎるパスを、フォルダ部分の短い名前 (8.3 形式) で縮める。ファイル自体はまだ無くてよい */
 static void shorten_directory(wchar_t *path, size_t cap) {
-    wchar_t dir[MAX_PATH * 2], leaf[MAX_PATH * 2];
+    wchar_t dir[WZSH_PATH_CHARS], leaf[WZSH_PATH_CHARS];
     wchar_t *slash = wcsrchr(path, L'\\');
     if (!slash || slash == path) return;
     wcscpy(leaf, slash);
     *slash = L'\0';
-    DWORD n = GetShortPathNameW(path, dir, MAX_PATH * 2);
+    DWORD n = GetShortPathNameW(path, dir, WZSH_PATH_CHARS);
     *slash = L'\\';
-    if (n > 0 && n < MAX_PATH * 2 && n + wcslen(leaf) < cap) _snwprintf(path, cap, L"%ls%ls", dir, leaf);
+    if (n > 0 && n < WZSH_PATH_CHARS && n + wcslen(leaf) < cap) _snwprintf(path, cap, L"%ls%ls", dir, leaf);
 }
 
 /*
@@ -174,17 +174,17 @@ static void shorten_directory(wchar_t *path, size_t cap) {
  */
 static int convert_unix_path(wzsh_socket_req_t *req) {
     struct { u_short family; char path[108]; } un;
-    wchar_t wide[MAX_PATH * 2], full[MAX_PATH * 2];
+    wchar_t wide[WZSH_PATH_CHARS], full[WZSH_PATH_CHARS];
     memcpy(&un, &req->addr, sizeof(un));
     un.path[sizeof(un.path) - 1] = '\0';
-    if (wzsh_path_to_win32(un.path, wide, MAX_PATH * 2, NULL) != WZSH_PATH_NORMAL || !wide[0]) {
+    if (wzsh_path_to_win32(un.path, wide, WZSH_PATH_CHARS, NULL) != WZSH_PATH_NORMAL || !wide[0]) {
         errno = EINVAL;
         return -1;
     }
-    DWORD n = GetFullPathNameW(wide, MAX_PATH * 2, full, NULL);
-    if (n < MAX_PATH * 2 && wcslen(full) >= sizeof(un.path)) shorten_directory(full, MAX_PATH * 2);
+    DWORD n = GetFullPathNameW(wide, WZSH_PATH_CHARS, full, NULL);
+    if (n < WZSH_PATH_CHARS && wcslen(full) >= sizeof(un.path)) shorten_directory(full, WZSH_PATH_CHARS);
     ZeroMemory(un.path, sizeof(un.path));
-    if (n == 0 || n >= MAX_PATH * 2 ||
+    if (n == 0 || n >= WZSH_PATH_CHARS ||
         WideCharToMultiByte(CP_UTF8, 0, full, -1, un.path, sizeof(un.path), NULL, NULL) == 0) {
         errno = ENAMETOOLONG;
         return -1;

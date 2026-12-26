@@ -302,10 +302,10 @@ static int get_files(void) {
 
 /* 1 行のパスを、実在する絶対パスへ直して足す */
 static int add_file(wchar_t **p, const wchar_t *limit, const char *line) {
-    wchar_t wide[MAX_PATH * 2], full[MAX_PATH * 2];
-    if (wzsh_path_to_win32(line, wide, MAX_PATH * 2, NULL) != WZSH_PATH_NORMAL) return 0;
-    DWORD n = GetFullPathNameW(wide, MAX_PATH * 2, full, NULL);
-    if (n == 0 || n >= MAX_PATH * 2 || *p + n + 2 > limit) return 0;
+    wchar_t wide[WZSH_PATH_CHARS], full[WZSH_PATH_CHARS];
+    if (wzsh_path_to_win32(line, wide, WZSH_PATH_CHARS, NULL) != WZSH_PATH_NORMAL) return 0;
+    DWORD n = GetFullPathNameW(wide, WZSH_PATH_CHARS, full, NULL);
+    if (n == 0 || n >= WZSH_PATH_CHARS || *p + n + 2 > limit) return 0;
     if (GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES) return 0;
     memcpy(*p, full, (n + 1) * sizeof(wchar_t));
     *p += n + 1;
@@ -317,7 +317,7 @@ static int set_files(blob_t *in) {
     size_t lines = 1;
     in->data[in->len] = '\0';
     for (size_t i = 0; i < in->len; i++) lines += in->data[i] == '\n';
-    size_t bytes = sizeof(dropfiles_t) + (lines * MAX_PATH * 2 + 1) * sizeof(wchar_t);
+    size_t bytes = sizeof(dropfiles_t) + (lines * WZSH_PATH_CHARS + 1) * sizeof(wchar_t);
     dropfiles_t *head = (dropfiles_t *)calloc(1, bytes);
     if (!head) return fail(WZSH_CLIP_FAILED);
     head->offset = sizeof(*head);

@@ -8,7 +8,7 @@
 #include "winzsh_internal.h"
 #include <sys/xattr.h>
 
-#define XATTR_PATH_MAX (MAX_PATH * 2)
+#define XATTR_PATH_MAX (WZSH_PATH_CHARS)
 #define SHARE_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 
 static int fail(int err) {

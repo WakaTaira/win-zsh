@@ -466,7 +466,7 @@ index f45192622..461b31dde 100644
  			if (here[strlen(here)-1] != '/')
  			    *str = zhtricat(metafy(here, -1, META_HEAPDUP), "/", *str);
 diff --git a/Src/utils.c b/Src/utils.c
-index 44ad6b9f9..38be1871a 100644
+index 44ad6b9f9..4884fa2e0 100644
 --- a/Src/utils.c
 +++ b/Src/utils.c
 @@ -792,7 +792,7 @@ findpwd(char *s)
@@ -629,7 +629,7 @@ index 44ad6b9f9..38be1871a 100644
  #endif
  	level = -1;
  #ifndef HAVE_FCHDIR
-@@ -7414,11 +7450,16 @@ lchdir(char const *path, struct dirsav *d, int hard)
+@@ -7414,11 +7453,16 @@ lchdir(char const *path, struct dirsav *d, int hard)
      if (d->dirfd < 0) {
  	close_dir = 1;
          if ((d->dirfd = open(".", O_RDONLY | O_NOCTTY)) < 0 &&
@@ -648,7 +648,7 @@ index 44ad6b9f9..38be1871a 100644
  	if (chdir("/") < 0)
  	    zwarn("failed to chdir(/): %e", errno);
      for(;;) {
-@@ -7525,7 +7566,7 @@ restoredir(struct dirsav *d)
+@@ -7525,7 +7569,7 @@ restoredir(struct dirsav *d)
      int err = 0;
      struct stat sbuf;
  

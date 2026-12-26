@@ -127,6 +127,13 @@ TOPICS = (
         r"qsig",
     ),
     Topic(
+        "0017-long-glob-cwd",
+        "4096 バイトを超えるパスの glob の後に、作業場所が別のフォルダへ変わる問題を直す。\n"
+        "途中のフォルダへ移って続きを探した後、階層の数だけを頼りに戻るため、戻る先を誤る。元の場所を記録して戻す。",
+        r"Src/utils\.c",
+        r"can't restore the directory",
+    ),
+    Topic(
         "0008-absolute-paths",
         "先頭が '/' かどうかの判定を IS_ABSPATH へ置き換え、ドライブ名を根として扱う。",
         r"Src/.*",

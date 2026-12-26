@@ -20,7 +20,7 @@ typedef struct {
     OVERLAPPED ov;
     BYTE *notify;
     const char *shown;
-    wchar_t full[MAX_PATH * 2];
+    wchar_t full[WZSH_PATH_CHARS];
     char *renamed_from;             /* 対になる新しい名前を待っている、改名前の名前 */
 } watched_dir_t;
 
@@ -376,9 +376,9 @@ static void __attribute__((noreturn)) watcher_main(watcher_t *w, HANDLE ready) {
 /* --- 監視の開始 (zsh 側) --- */
 
 static int open_dir(watched_dir_t *d, const char *path) {
-    wchar_t wide[MAX_PATH * 2];
+    wchar_t wide[WZSH_PATH_CHARS];
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    if (wzsh_path_to_win32(path, wide, MAX_PATH * 2, NULL) != WZSH_PATH_NORMAL) {
+    if (wzsh_path_to_win32(path, wide, WZSH_PATH_CHARS, NULL) != WZSH_PATH_NORMAL) {
         errno = ENOTDIR;
         return -1;
     }
@@ -394,8 +394,8 @@ static int open_dir(watched_dir_t *d, const char *path) {
         errno = ENOTDIR;
         return -1;
     }
-    DWORD n = GetFullPathNameW(wide, MAX_PATH * 2, d->full, NULL);
-    if (n == 0 || n >= MAX_PATH * 2) {
+    DWORD n = GetFullPathNameW(wide, WZSH_PATH_CHARS, d->full, NULL);
+    if (n == 0 || n >= WZSH_PATH_CHARS) {
         errno = ENAMETOOLONG;
         return -1;
     }

@@ -114,31 +114,38 @@ static int is_msys_image(const wchar_t *path) {
 
 /*
  * Git for Windows の bin\bash.exe と bin\sh.exe はネイティブ製の起動役であり、受け取ったコマンドラインを
- * そのまま ..\usr\bin にある同名の MSYS 製プログラムへ渡す。その実体で判定する。
+ * そのまま ..\usr\bin にある同名の MSYS 製プログラムへ渡す。その実体のパスを返す。起動役でなければ 0
  */
-static int is_git_shell_launcher(const wchar_t *path) {
+static int find_git_shell(const wchar_t *path, wchar_t *real, size_t cap) {
     const wchar_t *leaf = wcsrchr(path, L'\\');
     if (!leaf || leaf - path < 4 || _wcsnicmp(leaf - 4, L"\\bin", 4) != 0) return 0;
     if (_wcsicmp(leaf, L"\\bash.exe") != 0 && _wcsicmp(leaf, L"\\sh.exe") != 0) return 0;
-    wchar_t real[MAX_PATH * 2];
-    int n = _snwprintf(real, MAX_PATH * 2, L"%.*ls\\usr\\bin%ls", (int)(leaf - 4 - path), path, leaf);
-    return n > 0 && n < MAX_PATH * 2 && is_msys_image(real);
+    int n = _snwprintf(real, cap, L"%.*ls\\usr\\bin%ls", (int)(leaf - 4 - path), path, leaf);
+    return n > 0 && (size_t)n < cap && is_msys_image(real);
 }
 
-/* scoop の shim は、残りの引数をコマンドラインの綴りのまま実体へ渡す。実体のパスを返す。shim でなければ 0 */
-static int find_scoop_shim_target(const wchar_t *path, wchar_t *target, int cap) {
-    char posix[MAX_PATH * 4];
+/* scoop の shim は、残りの引数をコマンドラインの綴りのまま実体へ渡す。実体のパスを返す。shim でなければ 0、固定の引数を足す shim なら 2 */
+int wzsh_find_scoop_target(const wchar_t *path, wchar_t *target, int cap) {
+    char posix[WZSH_PATH_BYTES];
     wzsh_win32_to_posix(path, posix, sizeof(posix));
-    if (!wzsh_follow_scoop_shim(posix, sizeof(posix))) return 0;
+    int found = wzsh_follow_scoop_shim(posix, sizeof(posix));
     int dfd = -1;
-    return wzsh_path_to_win32(posix, target, cap, &dfd) == WZSH_PATH_NORMAL;
+    return found && wzsh_path_to_win32(posix, target, cap, &dfd) == WZSH_PATH_NORMAL ? found : 0;
+}
+
+/* path を起動したときに動く MSYS / Cygwin 製のプログラムを返す。MSYS 製でなければ 0、Git の起動役を経由するなら 2 */
+int wzsh_find_msys_program(const wchar_t *path, wchar_t *real, size_t cap) {
+    wchar_t target[WZSH_PATH_CHARS];
+    if (!is_msys_image(path) && wzsh_find_scoop_target(path, target, WZSH_PATH_CHARS)) path = target;
+    if (!is_msys_image(path)) return find_git_shell(path, real, cap) ? 2 : 0;
+    if (wcslen(path) >= cap) return 0;
+    wcscpy(real, path);
+    return 1;
 }
 
 /* 起動先が、引数を MSYS / Cygwin の規則で読むか、FD を直接渡せるかを判定する */
 wzsh_exe_kind_t wzsh_classify_executable(const wchar_t *path) {
     if (is_msys_image(path)) return WZSH_EXE_MSYS;
-    wchar_t target[MAX_PATH * 2];
-    if (find_scoop_shim_target(path, target, MAX_PATH * 2)) path = target;
-    if ((path == target && is_msys_image(path)) || is_git_shell_launcher(path)) return WZSH_EXE_MSYS_LAUNCHER;
-    return WZSH_EXE_NATIVE;
+    wchar_t real[WZSH_PATH_CHARS];
+    return wzsh_find_msys_program(path, real, WZSH_PATH_CHARS) ? WZSH_EXE_MSYS_LAUNCHER : WZSH_EXE_NATIVE;
 }

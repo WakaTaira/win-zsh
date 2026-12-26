@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """shmdump.py - 稼働中の win-zsh セッションの共有プロセステーブルを表示する診断ツール
 
-Slot と Shm は win32/include/winzsh_internal.h の wzsh_proc_slot_t と wzsh_shm_t に一致させる必要がある。
+Slot、Shm、SpawnRequest は、win32/include/winzsh_internal.h の wzsh_proc_slot_t、wzsh_shm_t、
+wzsh_broker_req_hdr_t に一致させる必要がある。
 食い違いは、構造体の大きさを含む magic の照合で検出する。
 
 使い方: python tools/shmdump.py [root_pid ...]   (省略時は全 zsh.exe を走査)
@@ -56,6 +57,23 @@ class Slot(C.Structure):
         ("ctty_read", C.c_uint64),
         ("ctty_write", C.c_uint64),
         ("hangup_delivered", W.LONG),
+    ]
+
+
+class SpawnRequest(C.Structure):
+    """中身は読まず、大きさだけを magic の計算に使う。"""
+
+    _fields_ = [
+        ("ids", W.DWORD * 6),
+        ("limits", C.c_uint64 * 2),
+        ("flags", C.c_uint32 * 2),
+        ("stdio", C.c_uint64 * 3),
+        ("extra_handle_count", C.c_uint32),
+        ("extra_handles", C.c_uint64 * 64),
+        ("extra_fds", C.c_int32 * 64),
+        ("app_path", C.c_wchar * 4096),
+        ("cwd", C.c_wchar * 260),
+        ("lengths", C.c_uint32 * 2),
     ]
 
 
@@ -119,7 +137,11 @@ class Shm(C.Structure):
 
 # WZSH_MAX_PROCS と同じ値
 MAX_PROCS = 16384
-MAGIC = 0x575A0000 ^ (C.sizeof(Shm) + MAX_PROCS * C.sizeof(Slot))
+MAGIC = (
+    0x575A0000
+    ^ (C.sizeof(Shm) + MAX_PROCS * C.sizeof(Slot))
+    ^ (C.sizeof(SpawnRequest) << 8)
+)
 
 k32 = C.WinDLL("kernel32", use_last_error=True)
 k32.OpenFileMappingW.restype = W.HANDLE
