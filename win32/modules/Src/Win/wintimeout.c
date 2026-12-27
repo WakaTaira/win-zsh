@@ -241,8 +241,7 @@ timeout_supervise(struct timeout_request *r, char **words)
     for (i = 0; i < FORWARDED_COUNT; i++)
 	sigaction(forwarded[i], &saved[i], NULL);
     child_unblock();
-    if (!r->foreground && !r->shared_group)
-	setpgid(0, group);
+    /* 元のグループへは戻らない。戻ると、コマンドが既に処理した Ctrl-C を、自分が受けたものとして扱ってしまう */
     timeout_die_like(status, timed_out);
     return timeout_status(r, status, timed_out);
 }

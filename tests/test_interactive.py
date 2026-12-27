@@ -572,6 +572,15 @@ def test_ctrl_c_ends_loop_of_nested_timeout(s: Session) -> None:
             raise AssertionError(f"{outer} {inner}: Ctrl-C の後もループが続いた")
 
 
+def test_handled_ctrl_c_keeps_status_under_timeout(s: Session) -> None:
+    """コマンドが Ctrl-C を自分で処理して返した終了コードを、timeout が変えないこと。"""
+    body = "TRAPINT() { exit 5 }; print ${:-8}; repeat 60 sleep 0.2"
+    s.command(f"body='{body}'", PROMPT)
+    for command in ("timeout 60", "timeout 60 timeout 50", "timeout 60 setsid"):
+        interrupt_when_started(s, f'{command} zsh -fc "$body" > started')
+        run(s, "print rc=$?", r"rc=5")
+
+
 def test_ctrl_c_lets_program_under_timeout_clean_up(s: Session) -> None:
     """スクリプトの timeout の下で、入れ子の zsh が起動したプログラムが、Ctrl-C を自分で受けて後始末できること。"""
     python = Path(sys.executable).as_posix()
