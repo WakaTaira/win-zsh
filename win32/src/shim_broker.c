@@ -277,6 +277,21 @@ static BYTE *build_crt_fd_table(const int32_t *fds, const HANDLE *handles, uint3
     return table;
 }
 
+/*
+ * 直前の失敗の Win32 エラーを返す。自分か要求元が強制終了されている最中の失敗は ERROR_PROCESS_ABORTED にする。
+ * スレッドは、プロセスが終了し始めてから止まるまでの間も動く。その間の CreateProcessW は「アクセス拒否」で
+ * 失敗するため、そのまま返すと、要求元には起動できないプログラムに見える。
+ */
+static DWORD last_spawn_error(void) {
+    typedef LONG (NTAPI *get_status_t)(void);
+    const LONG process_is_terminating = (LONG)0xC000010A;
+    DWORD err = GetLastError();
+    if (err != ERROR_ACCESS_DENIED) return err;
+    get_status_t get_status =
+        (get_status_t)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetLastNtStatus");
+    return get_status && get_status() == process_is_terminating ? ERROR_PROCESS_ABORTED : err;
+}
+
 /* 単一の SPAWN 要求を処理して外部 Win32 プロセスを起動する */
 static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
                                  wchar_t *cmdline, wchar_t *env_block,
@@ -284,7 +299,7 @@ static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
                                  HANDLE *out_process) {
     HANDLE hReqProc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, hdr->requester_pid);
     if (!hReqProc) {
-        resp->win32_err = GetLastError();
+        resp->win32_err = last_spawn_error();
         return;
     }
 
@@ -365,7 +380,7 @@ static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
     );
 
     if (!ok) {
-        resp->win32_err = GetLastError();
+        resp->win32_err = last_spawn_error();
         if (hJob) CloseHandle(hJob);
     } else {
         register_job(hdr->job_key, hJob);
@@ -374,7 +389,7 @@ static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
         if (!DuplicateHandle(GetCurrentProcess(), pi.hProcess,
                              hReqProc, &hBack, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
             /* 要求元が既に消えている: 停止したままの孤児を残さない */
-            resp->win32_err = GetLastError();
+            resp->win32_err = last_spawn_error();
             TerminateProcess(pi.hProcess, 1);
         } else {
             *out_process = pi.hProcess;
@@ -483,8 +498,11 @@ static DWORD WINAPI serve_client_thread(LPVOID param) {
         HANDLE hWrapper = hProcess ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
                                                  hdr.requester_pid) : NULL;
         DWORD written = 0;
-        WriteFile(hPipe, &resp, sizeof(resp), &written, NULL);
-        FlushFileBuffers(hPipe);
+        /* 終了中の失敗には応えない。要求元は、応答の前に接続が切れると、起動し直された Broker へ依頼し直す */
+        if (resp.win32_err != ERROR_PROCESS_ABORTED) {
+            WriteFile(hPipe, &resp, sizeof(resp), &written, NULL);
+            FlushFileBuffers(hPipe);
+        }
         if (hProcess) hand_over_process(hPipe, hProcess, hWrapper, &hdr);
         DisconnectNamedPipe(hPipe);
     }
