@@ -1424,6 +1424,30 @@ lines=(${{(f)"$(<o)"}}); print $#lines ${{(ou)lines}}"""
         check(done.stdout.split(), ["35000", "0123456789abcde", "z"])
 
 
+def test_append_git_with_hook(exe: Path) -> None:
+    """git の出力を >> で追記でき、フックの表示が、標準出力と標準エラー出力のどちらでも失われないこと。"""
+    # 利用者の設定 (常駐する監視やフック) の影響を受けないようにする
+    script = """export GIT_CONFIG_GLOBAL=$PWD/none GIT_CONFIG_NOSYSTEM=1
+git init -q .; git config user.name t; git config user.email t@example.invalid
+git config core.hooksPath hooks; mkdir hooks; print old > o; print old > p
+print -l '#!/bin/sh' 'echo hook-out; echo hook-err >&2' > hooks/pre-commit
+print one; git commit -q --allow-empty -m first >> o; print $?
+git commit --allow-empty -m second >> p 2>&1; print $?
+git log --format=%s >> p; print end >> p; print -r -- $(<o) / $(<p)"""
+    with work_dir() as work:
+        done = in_dir(exe, work, script)
+        # git の記録は読み取り専用で、そのままでは後片付けで消せない
+        for file in Path(work, ".git", "objects").rglob("*"):
+            file.chmod(0o777)
+        lines = done.stdout.splitlines()
+        check(lines[:3], ["one", "0", "0"])
+        first, second = lines[3].split(" / ")
+        check(first.split()[0], "old")
+        words = second.split()
+        check(words[:3], ["old", "hook-out", "hook-err"])
+        check(words[-3:], ["second", "first", "end"])
+
+
 def test_append_only_permission(exe: Path) -> None:
     """追記だけが許されたファイルへ、zsh の組み込みと Windows 製のプログラムが追記できること。"""
     script = "print one >> o; print $?; cmd.exe /c echo two >> o; print $?; print x > o; print $?"

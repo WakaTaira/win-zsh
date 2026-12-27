@@ -1175,6 +1175,15 @@ static int reads_raw_cmdline(const wchar_t *wapp) {
     return _wcsicmp(leaf, L"cmd.exe") == 0 || _wcsicmp(leaf, L"wsl.exe") == 0 || is_wsl_launcher(wapp);
 }
 
+/*
+ * 出力を MSYS / Cygwin 製の子にも書かせる、Windows 製のプログラムか判定する。
+ * git は、フックやエイリアスを付属の MSYS 製の sh で動かす。
+ */
+static int runs_msys_children(const wchar_t *wapp) {
+    const wchar_t *leaf = wcsrchr(wapp, L'\\');
+    return _wcsicmp(leaf ? leaf + 1 : wapp, L"git.exe") == 0;
+}
+
 /* PE 実行ファイル用のコマンドラインを組み立てる */
 static int build_pe_cmdline(wstr_t *w, const wchar_t *wapp, char *const argv[], int is_shell, wzsh_exe_kind_t kind) {
     int raw = reads_raw_cmdline(wapp);
@@ -1546,7 +1555,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     fill_spawn_request(&hdr, wexec_app);
     hdr.contained = contained;
     if (is_shell) wzsh_append_give_to_shell(&hdr, _wcsicmp(wexec_app, g_self_exe_w) == 0);
-    else if (kind != WZSH_EXE_NATIVE) wzsh_append_give_to_msys(&hdr);
+    else if (kind != WZSH_EXE_NATIVE || runs_msys_children(wexec_app)) wzsh_append_give_to_msys(&hdr);
     wzsh_fd_type_t feed_type = g_fd_meta[0].type;
     HANDLE hFeedRead = NULL;
     HANDLE hFeed = wzsh_is_device_type(feed_type) ? wzsh_device_feed_create(&hFeedRead) : NULL;
