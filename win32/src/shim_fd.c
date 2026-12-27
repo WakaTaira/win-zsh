@@ -58,6 +58,17 @@ static void reserve_original_console_handle(int fd) {
                  (HANDLE)_get_osfhandle(fd));
 }
 
+static void replace_fd_handle(int fd, HANDLE h);
+
+/* 追記の FD を受け継いだ場合は、FD 自身を追記専用のハンドルへ差し替える */
+static void adopt_append_fd(int fd) {
+    HANDLE limited = wzsh_append_adopt(fd);
+    if (!limited) return;
+    replace_fd_handle(fd, limited);
+    if (fd == 1) SetStdHandle(STD_OUTPUT_HANDLE, wzsh_fd_get_handle(1));
+    if (fd == 2) SetStdHandle(STD_ERROR_HANDLE, wzsh_fd_get_handle(2));
+}
+
 /* 起動時点で開いている FD の種別を判別して登録する */
 static void register_inherited_fd(int fd) {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
@@ -73,6 +84,7 @@ static void register_inherited_fd(int fd) {
                          0, access);
         /* ソケットもパイプと同じ種別で報告される */
         if (type == FILE_TYPE_PIPE) wzsh_socket_adopt(fd);
+        if (fd != 0 && g_fd_meta[fd].type == WZSH_FD_FILE) adopt_append_fd(fd);
     }
     _setmode(fd, _O_BINARY);
 }
@@ -285,6 +297,7 @@ int wzsh_dup2(int oldfd, int newfd) {
     if (_dup2(oldfd, newfd) < 0) {
         return -1;
     }
+    wzsh_append_release(newfd);
     copy_fd_meta(oldfd, newfd, 0);
     if (newfd <= 2) retarget_tty_direction(newfd);
     if (newfd == 0) SetStdHandle(STD_INPUT_HANDLE, wzsh_fd_get_handle(0));
@@ -308,6 +321,7 @@ int wzsh_close(int fd) {
     wzsh_lock_on_close(fd);
     HANDLE clip = wzsh_clipboard_before_close(fd);
     wzsh_socket_on_close(fd);
+    wzsh_append_release(fd);
     ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
     int rc = _close(fd);
     WZSH_TRACE("close", "fd=%d", fd);
@@ -476,18 +490,11 @@ static int open_path(const char *pathname, int flags) {
     int acc = flags & O_ACCMODE;
     if (acc == O_RDONLY) desired = GENERIC_READ;
     else if (acc == O_WRONLY) {
-        /*
-         * O_APPEND 時は FILE_WRITE_DATA を外し FILE_APPEND_DATA のみを付与することで、
-         * 外部 Win32 プロセス (cat.exe >>file 等) の書き込みも NT カーネルレベルで原子的に末尾追記させる。
-         */
-        desired = (flags & O_APPEND)
-            ? (FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | STANDARD_RIGHTS_WRITE | SYNCHRONIZE)
-            : GENERIC_WRITE;
+        desired = GENERIC_WRITE;
     } else {
-        desired = (flags & O_APPEND)
-            ? (GENERIC_READ | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | STANDARD_RIGHTS_WRITE | SYNCHRONIZE)
-            : (GENERIC_READ | GENERIC_WRITE);
+        desired = GENERIC_READ | GENERIC_WRITE;
     }
+    int appends = (flags & O_APPEND) && acc != O_RDONLY;
 
     DWORD disp = OPEN_EXISTING;
     if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) disp = CREATE_NEW;
@@ -499,7 +506,9 @@ static int open_path(const char *pathname, int flags) {
     DWORD fattr = FILE_ATTRIBUTE_NORMAL;
     if (flags & O_NOFOLLOW) fattr |= FILE_FLAG_OPEN_REPARSE_POINT;
 
-    HANDLE hFile = CreateFileW(wpath, desired, share, &sa, disp, fattr, NULL);
+    HANDLE writable = NULL;
+    HANDLE hFile = appends ? wzsh_open_for_append(wpath, acc == O_RDWR, disp, fattr, &writable)
+                           : CreateFileW(wpath, desired, share, &sa, disp, fattr, NULL);
     if (hFile == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
         /* ディレクトリに対する O_RDONLY オープンへの対応 */
@@ -518,15 +527,17 @@ static int open_path(const char *pathname, int flags) {
 
     int crt_flags = _O_BINARY;
     if (acc == O_RDONLY) crt_flags |= _O_RDONLY;
-    else if (flags & O_APPEND) crt_flags |= _O_APPEND;
+    /* _O_APPEND は付けない。CRT が書き込みのたびに位置を動かすようになる。ハンドルが追記専用のため、付けなくても末尾へ書かれる */
 
     int fd = _open_osfhandle((intptr_t)hFile, crt_flags);
     if (fd < 0) {
         CloseHandle(hFile);
+        if (writable) CloseHandle(writable);
         errno = EMFILE;
         return -1;
     }
     wzsh_fd_register(fd, WZSH_FD_FILE, cloexec, flags);
+    g_fd_meta[fd].append_writable = writable;
     return fd;
 }
 
@@ -675,7 +686,8 @@ ssize_t wzsh_write(int fd, const void *buf, size_t count) {
         return done;
     }
 
-    if (t == WZSH_FD_FILE && (g_fd_meta[fd].fl_flags & O_APPEND)) {
+    /* 追記専用のハンドルは OS が末尾へ書く。位置を動かすと、位置を共有する MSYS 製の出力を上書きさせてしまう */
+    if (t == WZSH_FD_FILE && (g_fd_meta[fd].fl_flags & O_APPEND) && !g_fd_meta[fd].append_writable) {
         LARGE_INTEGER zero = {0};
         SetFilePointerEx(h, zero, NULL, FILE_END);
     }
@@ -695,6 +707,17 @@ ssize_t wzsh_write(int fd, const void *buf, size_t count) {
     return (ssize_t)written;
 }
 
+/*
+ * ファイルの現在位置を調べる。SetFilePointerEx(h, 0, &pos, FILE_CURRENT) は、調べた位置を設定し直すため、
+ * 同じ位置を共有するプロセスが書いている間に呼ぶと、相手の位置を戻して出力を上書きさせる
+ * (実測: 60000 行のうち 28422 行だけが残った)。
+ */
+BOOL wzsh_query_file_position(HANDLE h, LARGE_INTEGER *pos) {
+    enum { FILE_POSITION_INFORMATION_CLASS = 14 };
+    ULONG_PTR io_status[2];
+    return g_NtQueryInformationFile(h, io_status, pos, sizeof(*pos), FILE_POSITION_INFORMATION_CLASS) >= 0;
+}
+
 off_t wzsh_lseek(int fd, off_t offset, int whence) {
     HANDLE h = wzsh_fd_get_handle(fd);
     if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
@@ -707,6 +730,7 @@ off_t wzsh_lseek(int fd, off_t offset, int whence) {
     DWORD method = (whence == SEEK_SET) ? FILE_BEGIN :
                    (whence == SEEK_CUR) ? FILE_CURRENT : FILE_END;
     LARGE_INTEGER li, newpos;
+    if (whence == SEEK_CUR && offset == 0 && wzsh_query_file_position(h, &newpos)) return (off_t)newpos.QuadPart;
     li.QuadPart = offset;
     if (!SetFilePointerEx(h, li, &newpos, method)) {
         wzsh_win32_err_to_errno(GetLastError());
@@ -1122,6 +1146,7 @@ int wzsh_fclose(FILE *fp) {
     HANDLE clip = known ? wzsh_clipboard_before_close(fd) : NULL;
     int rc = (fclose)(fp);
     if (known) {
+        wzsh_append_release(fd);
         ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
     }
     wzsh_clipboard_after_close(clip);

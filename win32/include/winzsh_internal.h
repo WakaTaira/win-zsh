@@ -124,6 +124,7 @@ typedef struct {
     void *extra;
     int is_watch;                   /* フォルダの監視結果が届くパイプ (shim_watch.c) */
     HANDLE clip_commit;             /* クリップボードへの書き込みを担う補助プロセス (shim_clipboard.c) */
+    HANDLE append_writable;         /* 追記の FD で、MSYS 製と子の zsh へ渡す書き込み可能なハンドル (shim_append.c) */
 } wzsh_fd_meta_t;
 
 extern wzsh_fd_meta_t g_fd_meta[WZSH_MAX_FDS];
@@ -478,6 +479,15 @@ int wzsh_fifo_open_server(const char *path, int flags, int cloexec);
 long wzsh_fifo_wanted_bytes(HANDLE server);
 HANDLE wzsh_fd_get_handle(int fd);
 void wzsh_fd_register(int fd, wzsh_fd_type_t type, int cloexec, int fl_flags);
+
+BOOL wzsh_query_file_position(HANDLE h, LARGE_INTEGER *pos);
+
+/* 追記の FD (shim_append.c) */
+HANDLE wzsh_open_for_append(const wchar_t *path, int readable, DWORD disposition, DWORD attributes, HANDLE *writable);
+void wzsh_append_release(int fd);
+HANDLE wzsh_append_adopt(int fd);
+void wzsh_append_give_to_msys(wzsh_broker_req_hdr_t *hdr);
+void wzsh_append_give_to_shell(wzsh_broker_req_hdr_t *hdr, int is_self);
 
 /* --- 合成デバイス (shim_device.c) --- */
 #define WZSH_DEVICE_NOT_MINE (-2)

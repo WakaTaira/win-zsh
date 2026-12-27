@@ -13,6 +13,7 @@ import ctypes
 import ctypes.wintypes
 import dataclasses
 import json
+import msvcrt
 import os
 import re
 import shlex
@@ -1304,6 +1305,137 @@ def test_long_cwd_replaced_shell(exe: Path) -> None:
         script = "$OWN -fc 'print same'; mv $OWN $OWN.old; cp $OWN.old $OWN; $OWN -fc 'print other'; print $?"
         done = in_dir(own, folder, script, OWN=own.as_posix())
         check(done.stdout.split(), ["same", "127"])
+
+
+def test_append_to_msys(exe: Path) -> None:
+    """MSYS 製のプログラムの出力を >> で追記でき、zsh と Windows 製の出力とも順番どおりに並ぶこと。"""
+    script = """print hello > x; print old > o
+{ print a; command cat x; cmd.exe /c echo native; command cat x; print z } >> o
+sh -c 'cat x; cat missing 2>&1 | wc -l; echo err >&2' >> o 2>&1
+exec 4>>o; command cat x >&4; exec 4>&-
+print $(<o); rm o; print $? $(ls)"""
+    with work_dir() as work:
+        done = in_dir(exe, work, f"ls() {{ command ls }}; {script}")
+        words = "old a hello native hello z hello 1 err hello 0 x".split()
+        check(done.stdout.split(), words)
+        check(done.stderr, "")
+
+
+def test_append_through_nested_shell(exe: Path) -> None:
+    """追記の FD を受け継いだ子の zsh からも、FD 3 以降を含めて MSYS 製の出力を追記できること。"""
+    script = """print hello > x; print old > o
+$ZSH_EXE -fc 'print one; command cat x; $ZSH_EXE -fc "command cat x; print two"' >> o
+$ZSH_EXE -fc 'command cat x >&3; print three >&3' 3>> o; print $(<o)"""
+    with work_dir() as work:
+        done = in_dir(exe, work, script, ZSH_EXE=exe.as_posix())
+        check(done.stdout.split(), "old one hello hello two hello three".split())
+
+
+def test_append_handle_from_other_parent(exe: Path) -> None:
+    """親が追記専用のハンドルを標準出力に渡しても、MSYS 製の出力を追記できること。"""
+    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create.restype = ctypes.c_void_p
+    minimal, node_and_rust = 0x120104, 0x120114
+    for access in (minimal, node_and_rust):
+        check_append_from_parent(exe, create, access)
+
+
+def check_append_from_parent(exe: Path, create, access: int) -> None:
+    with work_dir() as work:
+        Path(work, "o").write_text("old\n")
+        Path(work, "x").write_text("hello\n")
+        handle = create(str(Path(work, "o")), access, 7, None, 3, 0x80, None)
+        with open(msvcrt.open_osfhandle(handle, os.O_APPEND), "w") as out:
+            path = f"{test_compat.find_msys_bin()};{os.environ['PATH']}"
+            script = "print one; command cat x; print two; command cat x"
+            subprocess.run(
+                [exe, "-fc", script],
+                cwd=work,
+                stdout=out,
+                stderr=out,
+                env={**os.environ, "PATH": path},
+                timeout=60,
+            )
+        check(Path(work, "o").read_text().split(), "old one hello two hello".split())
+
+
+def test_append_in_parallel(exe: Path) -> None:
+    """同じ >> を受け継いだ MSYS 製のプログラムが同時に書いても、行が消えず、混ざらないこと。"""
+    script = """for i in {1..2000}; do print 0123456789abcde; done > big
+for i in {1..6}; do command cat big & done >> o; wait
+lines=(${(f)"$(<o)"}); print $#lines ${(u)lines}"""
+    with work_dir() as work:
+        done = in_dir(exe, work, script)
+        check(done.stdout.split(), ["12000", "0123456789abcde"])
+
+
+def test_append_while_msys_writes(exe: Path) -> None:
+    """MSYS 製が書いている間に、zsh が書いたり別の MSYS 製を起動したりしても、行が消えないこと。"""
+    script = """{ sh -c 'for i in {1..5000}; do echo 0123456789abcde; done' & for i in {1..15000}; do print z; done; wait } >> o
+{ sh -c 'for i in {1..20000}; do echo 0123456789abcde; done' & repeat 15 command true; wait } >> p
+for f in o p; do lines=(${(f)"$(<$f)"}); print $#lines ${(ou)lines}; done"""
+    with work_dir() as work:
+        done = in_dir(exe, work, script)
+        check(
+            done.stdout.split(), "20000 0123456789abcde z 20000 0123456789abcde".split()
+        )
+
+
+def test_append_both_streams(exe: Path) -> None:
+    """標準出力と標準エラー出力を別々の >> で同じファイルへ向けても、順番どおりに残ること。"""
+    script = """print old > o; sh -c 'echo a; echo b >&2; echo c; echo d >&2' >> o 2>> o; print $(<o)"""
+    with work_dir() as work:
+        check(in_dir(exe, work, script).stdout.split(), "old a b c d".split())
+
+
+def test_append_to_foreign_shell(exe: Path) -> None:
+    """zsh.exe という名前の別のプログラムへ >> で渡しても、先頭を上書きさせないこと。"""
+    with work_dir() as work:
+        msys = Path(test_compat.find_msys_bin())
+        shutil.copy(msys / "bash.exe", Path(work, "zsh.exe"))
+        script = "print 0123456789 > o; ./zsh.exe -c 'echo new' >> o; print $(<o)"
+        check(in_dir(exe, work, script).stdout.split(), ["0123456789", "new"])
+
+
+def test_append_with_read_write_fd(exe: Path) -> None:
+    """同じファイルへの追記の FD が複数あり、権限が違っていても、子の zsh が先頭を上書きしないこと。"""
+    script = """zmodload zsh/system; print old > o; exec 4>>o; sysopen -rwa -u 5 o
+$ZSH_EXE -fc 'print new >&5; command echo msys >&5'; print $(<o)"""
+    with work_dir() as work:
+        done = in_dir(exe, work, script, ZSH_EXE=exe.as_posix())
+        check(done.stdout.split(), ["old", "new", "msys"])
+
+
+def test_append_after_truncation(exe: Path) -> None:
+    """追記の FD を開いたままファイルを切り詰めても、次の出力が先頭から始まること。"""
+    script = "exec 3>>o; repeat 2 command echo old >&3; : > o; command echo new >&3"
+    with work_dir() as work:
+        in_dir(exe, work, script)
+        check(Path(work, "o").read_bytes(), b"new\n")
+
+
+def test_append_beside_native(exe: Path) -> None:
+    """Windows 製のプログラムと MSYS 製のプログラムが同時に書いても、互いの行が消えないこと。"""
+    code = "import os\\nfor _ in range(5000): os.write(1, b'z\\\\n')"
+    script = f"""{{ sh -c 'for i in {{1..30000}}; do echo 0123456789abcde; done' & $PY -c $'{code.replace("'", chr(92) + "'")}'; wait }} >> o
+lines=(${{(f)"$(<o)"}}); print $#lines ${{(ou)lines}}"""
+    with work_dir() as work:
+        done = in_dir(exe, work, script)
+        check(done.stdout.split(), ["35000", "0123456789abcde", "z"])
+
+
+def test_append_only_permission(exe: Path) -> None:
+    """追記だけが許されたファイルへ、zsh の組み込みと Windows 製のプログラムが追記できること。"""
+    script = "print one >> o; print $?; cmd.exe /c echo two >> o; print $?; print x > o; print $?"
+    with work_dir() as work:
+        file = Path(work, "o")
+        file.write_text("old\n")
+        user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
+        subprocess.run(
+            ["icacls", file, "/deny", f"{user}:(WD)"], check=True, capture_output=True
+        )
+        check(in_dir(exe, work, script).stdout.split(), ["0", "0", "1"])
+        check(file.read_text().split(), ["old", "one", "two"])
 
 
 def test_long_glob_keeps_cwd(exe: Path) -> None:

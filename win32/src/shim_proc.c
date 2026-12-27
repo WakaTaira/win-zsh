@@ -1506,6 +1506,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     int built;
     int too_long_cwd = wzsh_cwd_is_too_long();
     uint32_t contained = 0;
+    int is_shell = 0;
     wzsh_env_extra_t extra = {0};
     if (is_batch) {
         if (too_long_cwd) return wzsh_refuse_long_cwd();
@@ -1516,7 +1517,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     } else {
         wcscpy(wexec_app, wapp);
         const wchar_t *leaf = wcsrchr(wapp, L'\\');
-        int is_shell = _wcsicmp(wapp, g_self_exe_w) == 0 || (leaf && _wcsicmp(leaf + 1, L"zsh.exe") == 0);
+        is_shell = _wcsicmp(wapp, g_self_exe_w) == 0 || (leaf && _wcsicmp(leaf + 1, L"zsh.exe") == 0);
         if (!is_shell && !reads_raw_cmdline(wapp)) kind = wzsh_classify_executable(wapp);
         wzsh_note_script_arg(wapp, argv);
         char **wrapped = NULL;
@@ -1544,6 +1545,8 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     wzsh_broker_req_hdr_t hdr;
     fill_spawn_request(&hdr, wexec_app);
     hdr.contained = contained;
+    if (is_shell) wzsh_append_give_to_shell(&hdr, _wcsicmp(wexec_app, g_self_exe_w) == 0);
+    else if (kind != WZSH_EXE_NATIVE) wzsh_append_give_to_msys(&hdr);
     wzsh_fd_type_t feed_type = g_fd_meta[0].type;
     HANDLE hFeedRead = NULL;
     HANDLE hFeed = wzsh_is_device_type(feed_type) ? wzsh_device_feed_create(&hFeedRead) : NULL;
