@@ -37,6 +37,9 @@ import windows_close
 import windows_trace
 import windows_watch
 from offscreen import ensure_offscreen
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+import shmdump  # noqa: E402
 from skips import skipped
 from peer import (
     Peer,
@@ -595,6 +598,321 @@ def test_disowned_jobs_survive_terminal_close(exe: Path) -> None:
         finally:
             for job in jobs:
                 terminate(job)
+            s.close()
+
+
+SESSION_LOOP = """
+trap 'print bye >> $LOG; exit' TERM
+print pid=$$ >> $LOG
+while :; do $PY -c 'print(1)' > $LOG.n; print tick >> $LOG; done
+"""
+
+
+def read_log(path: Path) -> str:
+    return path.read_text("utf-8") if path.exists() else ""
+
+
+def session_leader(log: Path) -> int:
+    """SESSION_LOOP が動き出すのを待ち、記録された PID を返す。"""
+    until(lambda: "tick" in read_log(log), "setsid したループが始まらない")
+    return int(re.search(r"pid=(\d+)", read_log(log))[1])
+
+
+def check_still_working(log: Path) -> None:
+    before = read_log(log).count("tick")
+    until(
+        lambda: read_log(log).count("tick") > before + 2,
+        "setsid したループがコマンドを起動できない",
+    )
+
+
+def test_setsid_survives_terminal_close(exe: Path) -> None:
+    """setsid で起動した zsh が、端末を閉じても動き続け、コマンドを起動でき、別の端末から止められること。"""
+    from conpty import K32, Session
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        prompt_log, script_log = Path(work, "prompt"), Path(work, "script")
+        exec_log = Path(work, "exec")
+        logs = (prompt_log, script_log, exec_log)
+        Path(work, "loop.zsh").write_text(SESSION_LOOP, "utf-8", newline="\n")
+        Path(work, "outer.zsh").write_text(
+            f"LOG={script_log.as_posix()} setsid $ZSH -f loop.zsh; print finished=$?",
+            "utf-8",
+            newline="\n",
+        )
+        # exec で setsid になった入れ子の zsh は、端末を閉じた通知を OS から直接受け取る
+        nested = f"LOG={exec_log.as_posix()} $ZSH -fc 'exec setsid $ZSH -f loop.zsh'"
+        Path(work, "nested.zsh").write_text(
+            nested + "; print finished=$?", "utf-8", newline="\n"
+        )
+        env = os.environ | {
+            "PY": Path(sys.executable).as_posix(),
+            "ZSH": exe.as_posix(),
+            "LOG": prompt_log.as_posix(),
+        }
+        s = Session(str(exe), ["-f", "-i"], env=env, cwd=work)
+        jobs = []
+        try:
+            s.wait(r"[%#]\s", 20)
+            # プロンプトからはすぐに戻り、背景のスクリプトの中では終わるまで待つ
+            s.send("setsid $ZSH -f loop.zsh; print returned=$?\r")
+            check(s.wait(r"returned=0", 20), True)
+            s.send("$ZSH -f outer.zsh &!\r")
+            s.send("$ZSH -f nested.zsh\r")
+            pids = [session_leader(log) for log in logs]
+            jobs = [identify(pid) for pid in pids]
+            check("finished=" in s.text(), False)
+            K32.ClosePseudoConsole(s._pc)
+            s._pc = None
+            check(s.exit_code() is None, False)
+            for log in logs:
+                check_still_working(log)
+            check(send(exe, "kill $1 $2 $3; print $?", *pids), "0")
+            until(lambda: not any(map(alive, jobs)), "別の端末から止められない")
+            for log in logs:
+                check(read_log(log).endswith("bye\n"), True)
+        finally:
+            for job in jobs:
+                terminate(job)
+            s.close()
+
+
+def test_setsid_survives_headless_kill(exe: Path) -> None:
+    """--headless の zsh が強制終了されると子孫も終わるが、setsid で始めたものは、待っている場合も残ること。"""
+    for option in ("-f", ""):
+        check_survives_headless_kill(exe, option)
+
+
+def check_survives_headless_kill(exe: Path, option: str) -> None:
+    with work_dir() as work:
+        log = Path(work, "log")
+        Path(work, "loop.zsh").write_text(SESSION_LOOP, "utf-8", newline="\n")
+        env = {"PY": Path(sys.executable).as_posix(), "ZSH": exe.as_posix()}
+        env |= {"LOG": log.as_posix()}
+        starter = subprocess.Popen(
+            [
+                str(exe),
+                "--headless",
+                "-fc",
+                f"setsid {option} $ZSH -f loop.zsh; sleep 60",
+            ],
+            cwd=work,
+            env=os.environ | env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+        )
+        job = None
+        try:
+            pid = session_leader(log)
+            job = identify(pid)
+            starter.kill()
+            starter.wait(10)
+            check_still_working(log)
+            check(send(exe, "kill $1; print $?", pid), "0")
+            until(lambda: not alive(job), "setsid したループが止まらない")
+        finally:
+            starter.kill()
+            if job:
+                terminate(job)
+
+
+def test_setsid_kill_takes_program_along(exe: Path) -> None:
+    """待っている setsid を kill -9 すると、新しいセッションで動くプログラムも残らないこと。"""
+    with work_dir() as work:
+        script = r"""cd $D; setsid $PY -c "$P" & p=$!; while [[ ! -s pid ]] sleep 0.05
+        kill -9 $p; wait $p; print $? $(<pid)"""
+        program = (
+            "import os,time;open('pid','w').write(str(os.getpid()));time.sleep(60)"
+        )
+        done = zsh(exe, "-fc", script, D=work, P=program)
+        code, pid = done.stdout.split()
+        check(code, "137")
+        until(lambda: identify(int(pid)) is None, "プログラムが残っている")
+
+
+def test_setsid_keeps_limits(exe: Path) -> None:
+    """ulimit の上限が、新しいセッションのプログラムにも効くこと。"""
+    script = """(ulimit -v 200000; setsid $PY -c 'bytearray(400 << 20)' 2>/dev/null; print $?)
+    (ulimit -v 200000; setsid $ZSH -fc "$PY -c 'bytearray(400 << 20)'" 2>/dev/null; print $?)
+    setsid $PY -c 'bytearray(400 << 20)'; print $?"""
+    done = zsh(exe, "-fc", script, ZSH=exe.as_posix())
+    check(done.stdout.split(), ["1", "1", "0"])
+
+
+def broker_of(pid: int) -> int:
+    """setsid で始めたセッションの Broker の PID を返す。"""
+    table = shmdump.open_table(pid)
+    try:
+        return table.broker_pid
+    finally:
+        shmdump.close_table(table)
+
+
+def test_setsid_without_brokers(exe: Path) -> None:
+    """どちらの Broker が強制終了されても、待っている setsid へのシグナルがコマンドに届くこと。"""
+    program = "import os,time;print(os.getpid(),flush=True);time.sleep(60)"
+    cases = (
+        (True, "KILL", ""),
+        (False, "TERM", ""),
+        # CPU 時間の上限があると、終了の待ち方が変わる
+        (False, "TERM", "ulimit -t 100; "),
+    )
+    for owner, sig, limit in cases:
+        with work_dir() as work:
+            script = (
+                limit
+                + r"""cd $D; setsid $PY -c "$P" > pid & print $! $$ > waiter
+            read x; $PY -c pass; kill -$1 $!; wait $!; print $?"""
+            )
+            starter = subprocess.Popen(
+                [str(exe), "-fc", script, "zsh", sig],
+                env=os.environ
+                | {"PY": Path(sys.executable).as_posix(), "D": work, "P": program},
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                creationflags=NO_WINDOW,
+            )
+            inner = None
+            try:
+                until(
+                    lambda: read_log(Path(work, "pid")).strip(),
+                    "プログラムが始まらない",
+                )
+                inner = identify(int(read_log(Path(work, "pid"))))
+                shell = int(read_log(Path(work, "waiter")).split()[1])
+                session = shell if owner else session_root_of(inner.pid)
+                broker = identify(broker_of(session))
+                check(terminate(broker), True)
+                until(lambda: not alive(broker), "Broker が終わらない")
+                out, _ = starter.communicate(b"\n", timeout=20)
+                check(out.split(), [b"137" if owner else b"143"])
+                until(lambda: not alive(inner), "プログラムが残っている")
+            finally:
+                starter.kill()
+                if inner:
+                    terminate(inner)
+
+
+def test_setsid_without_broker_in_shell(exe: Path) -> None:
+    """新しいセッションの zsh が外部コマンドを使わずに待っている間に Broker が落ちても、シグナルが届くこと。"""
+    with work_dir() as work:
+        body = """zmodload zsh/zselect; trap 'print term; exit 5' TERM; print $$ > leader
+        while :; do zselect -t 100; done"""
+        Path(work, "lead.zsh").write_text(body, "utf-8", newline="\n")
+        script = "cd $D; setsid $ZSH -f lead.zsh & read x; kill $!; wait $!; print $?"
+        starter = subprocess.Popen(
+            [str(exe), "-fc", script],
+            env=os.environ | {"ZSH": exe.as_posix(), "D": work},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            creationflags=NO_WINDOW,
+        )
+        leader = None
+        try:
+            log = Path(work, "leader")
+            until(lambda: read_log(log).endswith("\n"), "スクリプトが始まらない")
+            leader = identify(int(read_log(log)))
+            broker = identify(broker_of(leader.pid))
+            check(terminate(broker), True)
+            until(lambda: not alive(broker), "Broker が終わらない")
+            out, _ = starter.communicate(b"\n", timeout=20)
+            check(out.split(), [b"term", b"5"])
+        finally:
+            starter.kill()
+            if leader:
+                terminate(leader)
+
+
+def test_stopped_setsid_keeps_command(exe: Path) -> None:
+    """待っている setsid を STOP したままスクリプトが終わっても、コマンドに HUP が届かないこと。"""
+    with work_dir() as work:
+        script = r"""cd $D
+        setsid $ZSH -fc "trap 'print hup > r; exit' HUP; print up > up; sleep 1; print done > r" & p=$!
+        while [[ ! -s up ]] sleep 0.05; kill -STOP $p; sleep 0.1"""
+        zsh(exe, "-fc", script, D=work, ZSH=exe.as_posix())
+        result = Path(work, "r")
+        until(lambda: read_log(result).endswith("\n"), "コマンドが終わらない")
+        check(read_log(result), "done\n")
+
+
+def session_root_of(program: int) -> int:
+    """プログラムを動かしている、setsid の新しいセッションの代表の PID を返す。"""
+    for entry in shmdump.live_zsh():
+        if "--winzsh-session" not in (entry["CommandLine"] or ""):
+            continue
+        table = shmdump.open_table(entry["ProcessId"])
+        if not table:
+            continue
+        found = any(s.win32_exec_pid == program for s in shmdump.slots_of(table))
+        shmdump.close_table(table)
+        if found:
+            return entry["ProcessId"]
+    raise AssertionError("setsid のセッションが見つからない")
+
+
+def test_setsid_has_no_terminal_anywhere(exe: Path) -> None:
+    """間に別のプログラムを挟んだ zsh も、標準入出力を閉じて始めた zsh も、見えないコンソールで入力を待たないこと。"""
+    with work_dir() as work:
+        body = "{ : < /dev/tty } 2>/dev/null; print tty=$?"
+        Path(work, "t.zsh").write_text(body, "utf-8", newline="\n")
+        script = r"""cd $D; setsid cmd.exe /c "$ZSH -f t.zsh"
+        setsid $PY -c 'import subprocess,sys;subprocess.run(sys.argv[1:])' $ZSH -f t.zsh
+        cmd.exe /c "$ZSH -f t.zsh"
+        setsid $ZSH -fc '[[ -t 0 || -t 1 ]]; print tty=$? > r; read x; print eof=$? >> r' <&- >&-; print "$(<r)" """
+        script = script.replace("$ZSH -f t", "zsh.exe -f t")
+        done = zsh(
+            exe,
+            "-fc",
+            script,
+            D=work,
+            ZSH=exe.as_posix(),
+            PATH=f"{exe.parent};{os.environ['PATH']}",
+        )
+        check(done.stdout.split(), ["tty=1", "tty=1", "tty=0", "tty=1", "eof=1"])
+
+
+def test_setsid_has_no_terminal_after_leader(exe: Path) -> None:
+    """setsid で始めたプログラムが先に終わっても、残った子から起動した zsh が、見えないコンソールを端末とみなさないこと。"""
+    with work_dir() as work:
+        body = "{ : < /dev/tty } 2>/dev/null; print tty=$? > r"
+        Path(work, "t.zsh").write_text(body, "utf-8", newline="\n")
+        child = "import subprocess,sys,time;time.sleep(1);subprocess.run(sys.argv[1:])"
+        leader = "import subprocess,sys;subprocess.Popen([sys.executable,'-c',*sys.argv[1:]])"
+        script = 'cd $D; setsid $PY -c "$L" "$C" zsh.exe -f t.zsh; print $?'
+        path = f"{exe.parent};{os.environ['PATH']}"
+        done = zsh(exe, "-fc", script, D=work, L=leader, C=child, PATH=path)
+        check(done.stdout.split(), ["0"])
+        result = Path(work, "r")
+        until(lambda: result.exists() and read_log(result), "zsh が始まらない")
+        check(read_log(result), "tty=1\n")
+
+
+def test_setsid_passes_environment_as_is(exe: Path) -> None:
+    """unset した HOME などが、setsid の先で復活しないこと。"""
+    show = "import os;print([os.environ.get(n) for n in ('HOME','TERM','USER')])"
+    script = 'unset HOME TERM USER LOGNAME; $PY -c "$S"; setsid $PY -c "$S"'
+    done = zsh(exe, "-fc", script, S=show)
+    direct, through = done.stdout.splitlines()
+    check(through, direct)
+
+
+def test_setsid_from_terminal_has_no_console(exe: Path) -> None:
+    """端末につながった標準入出力は新しいセッションに渡らず、入力は EOF になり、待ち続けないこと。"""
+    from conpty import Session
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        body = "read x; print eof=$? > r; [[ -t 0 || -t 1 || -t 2 ]]; print tty=$? >> r"
+        Path(work, "body.zsh").write_text(body, "utf-8", newline="\n")
+        env = os.environ | {"ZSH": exe.as_posix()}
+        s = Session(str(exe), ["-f", "-i"], env=env, cwd=work)
+        try:
+            s.wait(r"[%#]\s", 20)
+            s.send("setsid -w $ZSH -f body.zsh; print waited=$?; print r=$(<r)\r")
+            check(s.wait(r"r=eof=1\s+tty=1", 20), True)
+            check("waited=0" in s.text(), True)
+        finally:
             s.close()
 
 

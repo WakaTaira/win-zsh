@@ -118,6 +118,8 @@ static BOOL handle_termination(DWORD ctrl_type) {
     if (!is_superseded_wrapper()) {
         if (g_my_slot) g_my_slot->hangup_delivered = 1;
         wzsh_hangup_forward(ctrl_type, g_my_pgid);
+        /* 待っている setsid が受け取ると、端末から切り離したはずのコマンドへ取り次いでしまう */
+        if (g_my_slot && g_my_slot->awaits_session) return TRUE;
         wzsh_post_signal_to_self(wzsh_hangup_signal(ctrl_type, g_my_slot));
         wzsh_interrupt_pipe_write(g_my_pid);
     }
@@ -795,6 +797,15 @@ static int list_stopped_groups(DWORD groups[WZSH_MAX_PROCS]) {
     return count;
 }
 
+/* pgid が、別のセッションのコマンドを待つ setsid だけのグループか */
+static int is_waiting_setsid_group(DWORD pgid) {
+    wzsh_shm_lock();
+    const wzsh_proc_slot_t *s = wzsh_shm_find_proc(pgid);
+    int waiting = s && s->pgid == pgid && s->awaits_session;
+    wzsh_shm_unlock();
+    return waiting;
+}
+
 /*
  * 終了するときに呼ぶ。停止したまま残るジョブは、再開させる者がいなくなる。
  * POSIX のカーネルが孤立したプロセスグループにするのと同じく、SIGHUP と SIGCONT を 1 回ずつ送る。
@@ -805,10 +816,11 @@ void wzsh_hangup_stopped_children(void) {
     int count = list_stopped_groups(groups);
     for (int i = 0; i < count; i++) {
         if (groups[i] == g_my_pgid) {
-            wzsh_signal_group_others(SIGHUP);
-            wzsh_signal_group_others(SIGCONT);
+            wzsh_signal_group_others(SIGHUP, 0);
+            wzsh_signal_group_others(SIGCONT, 0);
         } else {
-            wzsh_signal_session_group(groups[i], SIGHUP);
+            /* setsid が受け取ると、止まっていないコマンドへ取り次いでしまう。再開だけさせて、待つ役目に戻す */
+            if (!is_waiting_setsid_group(groups[i])) wzsh_signal_session_group(groups[i], SIGHUP);
             wzsh_signal_session_group(groups[i], SIGCONT);
         }
     }

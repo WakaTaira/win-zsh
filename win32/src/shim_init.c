@@ -439,8 +439,8 @@ static HANDLE create_unique_shm(wchar_t *name, size_t cap) {
     return NULL;
 }
 
-/* 自身をルートとする新しいセッションを作成し、Broker を起動する */
-static int create_session(void) {
+/* 自身をルートとする新しいセッションを作成し、Broker を起動する。start は setsid で始めた場合の内容 (無ければ NULL) */
+static int create_session(const wzsh_session_start_t *start) {
     wchar_t shm_name[128];
     HANDLE hMap = create_unique_shm(shm_name, 128);
     if (!hMap) return -1;
@@ -462,6 +462,8 @@ static int create_session(void) {
     wcsncpy(mapped->shm_name, shm_name, 127);
     _snwprintf(mapped->broker_pipe, 128, L"\\\\.\\pipe\\winzsh-broker-%lu-%llu",
                (unsigned long)g_my_pid, (unsigned long long)GetTickCount64());
+    mapped->no_ctty = start || wzsh_session_has_hidden_console();
+    if (start) mapped->owner_handle = start->owner;
     mapped->magic = WZSH_SHM_MAGIC;
 
     g_shm_handle = hMap;
@@ -469,7 +471,9 @@ static int create_session(void) {
     g_my_slot = wzsh_shm_alloc_proc(g_my_pid, 1, g_my_pid);
 
     if (g_my_slot) g_my_slot->starter_pid = g_real_pid;
-    return wzsh_broker_create();
+    if (wzsh_broker_create() != 0) return -1;
+    if (start) wzsh_broker_keep_alive();
+    return 0;
 }
 
 /* Windows のセミコロン区切り PATH を zsh 用のコロン区切り＋スラッシュ正規化へ変換する */
@@ -673,7 +677,9 @@ int wzsh_runtime_init(int *argc, char ***argv) {
     }
     wzsh_priority_init();
     rebuild_utf8_args(argc, argv);
-    wzsh_console_init(argc, *argv);
+    wzsh_session_start_t start;
+    int starts_session = wzsh_session_take_option(argc, *argv, &start);
+    wzsh_console_init(argc, *argv, starts_session && start.program);
     wzsh_env_init();
     wzsh_time_init();
     wzsh_stat_init();
@@ -695,20 +701,25 @@ int wzsh_runtime_init(int *argc, char ***argv) {
     wzsh_trace_init();
     wzsh_fd_init_stdio();
 
-    int is_nested = join_parent_session();
-    if (!is_nested && create_session() != 0) {
+    int is_nested = !starts_session && join_parent_session();
+    if (!is_nested && create_session(starts_session ? &start : NULL) != 0) {
         fprintf(stderr, "win-zsh: failed to initialize session shared memory / broker\n");
         ExitProcess(1);
     }
+    if (starts_session) wzsh_session_adopt(&start);
+    if (g_shm->no_ctty) g_ctty = WZSH_CTTY_NONE;
     if (is_nested) wzsh_pty_adopt();
     /* セッション名は execve() 時に環境ブロックへ直接書き込むため、シェルの環境変数としては見せない */
     wzsh_unsetenv("WINZSH_SHM_NAME");
 
     wzsh_signal_init_process();
     wzsh_term_init();
-    normalize_initial_env(is_nested);
+    /* 別のプログラムに置き換わる場合は、受け取った環境変数をそのまま渡す。シバンの解決に使う PATH だけは直す */
+    if (starts_session && start.program) normalize_path_env();
+    else normalize_initial_env(is_nested || starts_session);
     normalize_argv0(argc, argv);
     WZSH_TRACE("start", "ppid=%lu pgid=%lu win32_pid=%lu nested=%d", (unsigned long)g_my_ppid, (unsigned long)g_my_pgid,
                (unsigned long)g_real_pid, is_nested);
+    if (starts_session && start.program) wzsh_session_run_program(&start, *argv);
     return 0;
 }

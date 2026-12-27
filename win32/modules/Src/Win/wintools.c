@@ -15,6 +15,7 @@ static struct builtin bintab[] = {
     TOOL("pgrep", bin_pgrep),
     TOOL("pidof", bin_pidof),
     TOOL("pkill", bin_pgrep),
+    TOOL("setsid", bin_setsid),
     TOOL("stty", bin_stty),
     TOOL("tee", bin_tee),
     TOOL("timeout", bin_timeout),
@@ -200,8 +201,8 @@ tool_quote_words(char **words)
 
 /* このモジュールの小道具で、無効にされていないものか */
 /**/
-static int
-is_own_tool(const char *name)
+int
+tool_is_own(const char *name)
 {
     Builtin bn = (Builtin)builtintab->getnode(builtintab, name);
     size_t i;
@@ -223,7 +224,7 @@ tool_command_text(char **words)
 {
     char *path, **copy = arrdup(words);
 
-    if (!is_own_tool(*words) && (path = findcmd(*words, 1, 0))) {
+    if (!tool_is_own(*words) && (path = findcmd(*words, 1, 0))) {
 	copy[0] = path;
 	return tool_quote_words(copy);
     }
@@ -241,6 +242,10 @@ tool_run_text(char *text, int exiting, char *context)
     execstring(text, 1, exiting, context);
     return lastval;
 }
+
+/* 次に実行する小道具を、fork せずにこのプロセスで動かす。小道具の終わりが、このプロセスの終わりになる場合に限り立てる */
+/**/
+int tool_runs_in_place;
 
 /* 自分がまだ fork されていない、起動されたままの zsh であるか */
 /**/
@@ -278,7 +283,11 @@ wzsh_tool_needs_process(void *builtin, void *args)
     LinkNode node;
     char **argv, **out;
 
-    if (func == bin_tee || func == bin_timeout)
+    if (tool_runs_in_place) {
+	tool_runs_in_place = 0;
+	return 0;
+    }
+    if (func == bin_tee || func == bin_timeout || func == bin_setsid)
 	return 1;
     if (func != bin_flock || !list || !(node = firstnode(list)))
 	return 0;

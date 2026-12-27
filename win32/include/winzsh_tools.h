@@ -29,11 +29,31 @@ typedef struct {
 int wzsh_list_processes(int what, wzsh_process_t **out);
 void wzsh_free_processes(wzsh_process_t *list, int count);
 
-/* 自分と同じプロセスグループに属する、自分以外の zsh プロセスとその外部プログラムへシグナルを送る */
-void wzsh_signal_group_others(int sig);
+/* 自分と同じプロセスグループに属する、自分以外の zsh プロセスとその外部プログラムへシグナルを送る。
+ * child は、呼び出し元が既に送った子の PID (無ければ 0) で、重ねて送らない。child があれば、グループが違っても、
+ * 別のセッションのコマンドを待っている自分の子孫の setsid を含める */
+void wzsh_signal_group_others(int sig, int child);
 
 /* pid と、その子孫のうち自分と同じプロセスグループに属するものへシグナルを送る */
 void wzsh_signal_with_descendants(int pid, int sig);
+
+/* --- 独立したセッションの開始 (shim_session.c) --- */
+typedef struct {
+    int pid;                    /* 新しいセッションの代表。kill() で合図を送れる */
+    void *process;
+} wzsh_session_t;
+
+/*
+ * 端末から切り離した新しいセッションで program を実行する。program が NULL なら、argv を渡した zsh を動かす。
+ * owned が真なら、呼び出し元のプロセスが強制終了されたときに、新しいセッションの代表も終わらせる。
+ * その場合は、先に wzsh_session_mark_waiting() を呼んでおくこと。
+ */
+int wzsh_session_start(const char *program, char *const argv[], int owned, wzsh_session_t *out);
+void wzsh_session_release_fds(void);        /* 待つ間、パイプの相手を妨げないよう、自分の FD をすべて閉じる */
+void wzsh_session_mark_waiting(void);       /* 自分を、待つプロセスとして記録する。シグナルの設定を変える前に呼ぶ */
+int wzsh_session_signal(const wzsh_session_t *session, int sig);     /* kill() と同じ。起動の途中なら EAGAIN で失敗する */
+int wzsh_session_poll(const wzsh_session_t *session, int *code);     /* 終わっていれば 1 を返し、終了コードを置く */
+int wzsh_is_own_program_path(const char *path);
 
 /* --- 端末 --- */
 int wzsh_tty_is_console(int fd);

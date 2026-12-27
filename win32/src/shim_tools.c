@@ -213,14 +213,25 @@ int wzsh_list_processes(int what, wzsh_process_t **out) {
     return used;
 }
 
-void wzsh_signal_group_others(int sig) {
+/* s が、自分の子孫のうち、別のセッションのコマンドを待つ setsid か（ロック保持前提） */
+static int is_my_waiting_setsid(const wzsh_proc_slot_t *s) {
+    if (!s->awaits_session) return 0;
+    for (int depth = 0; s && depth < WZSH_MAX_PROCS; depth++) {
+        if (s->ppid == g_my_pid) return 1;
+        s = s->ppid > 1 ? wzsh_shm_find_proc(s->ppid) : NULL;
+    }
+    return 0;
+}
+
+void wzsh_signal_group_others(int sig, int child) {
     DWORD targets[WZSH_MAX_PROCS];
     int count = 0;
     if (!g_shm) return;
     wzsh_shm_lock();
     for (int i = 0; i < g_shm->procs_used; i++) {
         const wzsh_proc_slot_t *s = &g_shm->procs[i];
-        if (!s->in_use || s->pgid != g_my_pgid || s->pid == g_my_pid) continue;
+        if (!s->in_use || s->pid == g_my_pid || s->pid == (DWORD)child) continue;
+        if (s->pgid != g_my_pgid && !(child && is_my_waiting_setsid(s))) continue;
         if (s->state == WZSH_PROC_RUNNING || s->state == WZSH_PROC_STOPPED) targets[count++] = s->pid;
     }
     wzsh_shm_unlock();
@@ -234,7 +245,8 @@ static int list_descendants(DWORD pid, DWORD found[WZSH_MAX_PROCS]) {
     for (int next = 0; ; parent = found[next++]) {
         for (int i = 0; i < g_shm->procs_used && count < WZSH_MAX_PROCS; i++) {
             const wzsh_proc_slot_t *s = &g_shm->procs[i];
-            if (s->ppid == parent && s->pid != parent && s->pgid == g_my_pgid && wzsh_slot_is_alive(s)) found[count++] = s->pid;
+            int included = s->pgid == g_my_pgid || s->awaits_session;
+            if (s->ppid == parent && s->pid != parent && included && wzsh_slot_is_alive(s)) found[count++] = s->pid;
         }
         if (next == count) return count;
     }

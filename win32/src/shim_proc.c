@@ -128,6 +128,10 @@ static int posix_exit_byte(DWORD ec) {
     return (ec != 0 && (ec & 0xff) == 0) ? 1 : (int)(ec & 0xff);
 }
 
+int wzsh_exit_code_to_byte(DWORD exit_code) {
+    return posix_exit_byte(exit_code);
+}
+
 /* スロットを終了状態へ遷移させる。既に終了が記録されていれば何もせず 0 を返す（ロック保持前提） */
 static int mark_slot_exited(wzsh_proc_slot_t *slot, DWORD exit_code) {
     if (slot->state == WZSH_PROC_EXITED || slot->state == WZSH_PROC_SIGNALED) return 0;
@@ -1291,6 +1295,15 @@ static void resume_spawned(const spawned_t *s) {
 }
 
 /*
+ * 起動した側と寿命を共にしないプロセスの Job の識別子。exec ラッパの識別子 (実在の PID) とも、先に起動したものとも
+ * 重ならない値にする。同じ値だと、登録し直すときに先の Job が閉じる。PID は 4 の倍数であるため、4 で割っても重ならない。
+ */
+static DWORD next_helper_job_key(void) {
+    static unsigned s_serial;
+    return WZSH_HELPER_JOB_KEY | (((g_real_pid / 4) << 8 | (s_serial++ & 0xff)) & ~WZSH_HELPER_JOB_KEY);
+}
+
+/*
  * 互換層の補助プロセス (zsh.exe --winzsh-...) を、標準入出力だけを渡して起動する。
  * 端末の Ctrl-C の対象にも、ジョブ制御の対象にもしない。失敗時は NULL と errno を返す。
  */
@@ -1308,12 +1321,7 @@ HANDLE wzsh_spawn_helper(wchar_t *cmdline, HANDLE hIn, HANDLE hOut) {
     if (hdr && env_blk && !refused) {
         hdr->op = WZSH_BROKER_REQ_SPAWN;
         hdr->requester_pid = g_real_pid;
-        /*
-         * exec ラッパの識別子 (実在の PID) とも、先に起動した補助プロセスとも重ならない値にする。
-         * 同じ値だと、登録し直すときに先の Job が閉じる。PID は 4 の倍数であるため、4 で割っても重ならない。
-         */
-        static unsigned s_serial;
-        hdr->job_key = WZSH_HELPER_JOB_KEY | (((g_real_pid / 4) << 8 | (s_serial++ & 0xff)) & ~WZSH_HELPER_JOB_KEY);
+        hdr->job_key = next_helper_job_key();
         hdr->new_group = 1;
         hdr->h_stdin = (uint64_t)(uintptr_t)hIn;
         hdr->h_stdout = (uint64_t)(uintptr_t)hOut;
@@ -1328,6 +1336,21 @@ HANDLE wzsh_spawn_helper(wchar_t *cmdline, HANDLE hIn, HANDLE hOut) {
     free(hdr);
     errno = saved;
     return spawned.process;
+}
+
+/*
+ * パイプの相手に EOF / SIGPIPE が即座に伝わるよう、待つ側の FD をすべて閉じる。例外は次の 2 つである。
+ * クリップボードを使う場合は、終了後の反映とその失敗の報告に要る FD を残す。
+ * ソケットは、外部プログラムが最後の持ち主として終了すると接続が RST で切れるため、
+ * プログラムの終了まで持ち続け、自身の終了処理 (wzsh_socket_close_all) で閉じる。
+ */
+void wzsh_close_fds_while_waiting(void) {
+    int keep_stderr = wzsh_clipboard_has_writer() || wzsh_clipboard_has_args();
+    for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
+        if (wzsh_clipboard_is_writer(fd) || (fd == 2 && keep_stderr)) continue;
+        int keep = g_fd_meta[fd].type == WZSH_FD_SOCKET && !g_fd_meta[fd].cloexec;
+        if (g_fd_meta[fd].type != WZSH_FD_NONE && !keep) wzsh_close(fd);
+    }
 }
 
 /*
@@ -1361,18 +1384,7 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawn
     }
 
     wzsh_lock_keep_for_exec();
-    /*
-     * パイプの相手に EOF / SIGPIPE が即座に伝わるよう、ラッパ側の FD をすべて閉じる。例外は次の 2 つである。
-     * クリップボードを使う場合は、終了後の反映とその失敗の報告に要る FD を残す。
-     * ソケットは、外部プログラムが最後の持ち主として終了すると接続が RST で切れるため、
-     * プログラムの終了まで持ち続け、自身の終了処理 (wzsh_socket_close_all) で閉じる。
-     */
-    int keep_stderr = wzsh_clipboard_has_writer() || wzsh_clipboard_has_args();
-    for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
-        if (wzsh_clipboard_is_writer(fd) || (fd == 2 && keep_stderr)) continue;
-        int keep = g_fd_meta[fd].type == WZSH_FD_SOCKET && !g_fd_meta[fd].cloexec;
-        if (g_fd_meta[fd].type != WZSH_FD_NONE && !keep) wzsh_close(fd);
-    }
+    wzsh_close_fds_while_waiting();
 
     wzsh_stack_release_unused();
     resume_spawned(spawned);
@@ -1438,6 +1450,65 @@ static void fill_spawn_request(wzsh_broker_req_hdr_t *hdr, const wchar_t *app) {
         hdr->extra_fds[hdr->extra_handle_count] = fd;
         hdr->extra_handles[hdr->extra_handle_count++] = hv;
     }
+}
+
+/*
+ * 起動要求の中の、コンソールを指すハンドルを NUL に替える。新しいセッションからは、元の端末を使えない。
+ * 閉じてある標準入出力も同じにする。空けておくと、新しい zsh が見えないコンソールを開いて使ってしまう。
+ */
+static void replace_console_handles(wzsh_broker_req_hdr_t *hdr, HANDLE null) {
+    uint64_t *std[] = { &hdr->h_stdin, &hdr->h_stdout, &hdr->h_stderr };
+    for (int i = 0; i < 3 + (int)hdr->extra_handle_count; i++) {
+        uint64_t *h = i < 3 ? std[i] : &hdr->extra_handles[i - 3];
+        int closed = i < 3 && !*h;
+        if (closed || *h == WZSH_CONSOLE_IN_SENTINEL || *h == WZSH_CONSOLE_OUT_SENTINEL) *h = (uint64_t)(uintptr_t)null;
+    }
+}
+
+/*
+ * 自分と同じ zsh.exe を argv で起動し、端末からも今のセッションからも切り離して走らせる。
+ * 失敗時は NULL と errno を返す。
+ */
+HANDLE wzsh_spawn_session(char *const argv[], DWORD *pid) {
+    wzsh_broker_req_hdr_t hdr;
+    wstr_t cmdline = {0};
+    wzsh_env_extra_t extra = {0};
+    spawned_t spawned = {0};
+    uint32_t env_wchars = 0;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    if (build_pe_cmdline(&cmdline, g_self_exe_w, argv, 1, WZSH_EXE_NATIVE) != 0 || cmdline.len >= WZSH_CMDLINE_MAX) {
+        free(cmdline.buf);
+        errno = E2BIG;
+        return NULL;
+    }
+    HANDLE null = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              OPEN_EXISTING, 0, NULL);
+    if (null == INVALID_HANDLE_VALUE) {
+        wzsh_win32_err_to_errno(GetLastError());
+        free(cmdline.buf);
+        return NULL;
+    }
+    wzsh_stdio_flush_before_fork();
+    fill_spawn_request(&hdr, g_self_exe_w);
+    replace_console_handles(&hdr, null);
+    wzsh_append_give_to_shell(&hdr, 1);
+    hdr.new_session = 1;
+    hdr.job_key = next_helper_job_key();
+    wchar_t *long_cwd = wzsh_choose_spawn_cwd(hdr.cwd, MAX_PATH);
+    extra.handoff_cwd = long_cwd;
+    wchar_t *env_blk = wzsh_build_env_block(environ, &extra, &env_wchars);
+    free(long_cwd);
+    hdr.cmdline_len = (uint32_t)cmdline.len;
+    hdr.env_wchars = env_wchars;
+    if (request_spawn(&hdr, cmdline.buf, env_blk, &spawned) == 0) resume_spawned(&spawned);
+    int saved = errno;
+    if (spawned.job) CloseHandle(spawned.job);
+    CloseHandle(null);
+    free(env_blk);
+    free(cmdline.buf);
+    errno = saved;
+    *pid = spawned.pid;
+    return spawned.process;
 }
 
 /* PowerShell スクリプトを起動するためのシバン相当の行を作る。PowerShell 7 が無ければ付属の 5.1 を使う */

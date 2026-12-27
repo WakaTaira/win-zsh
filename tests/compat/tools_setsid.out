@@ -1,0 +1,35 @@
+out
+rc=3
+rc=127
+rc=1
+rc=1
+a b|it's||*|q"r|b\|日本語|rc=0
+first
+second
+sooner 0
+later
+wait 7
+long 8
+in
+captured
+line
+HERE
+A=1
+a
+b
+c
+tty 1
+nested 1
+bye
+term 4
+hup
+usr
+usr1 0
+native 143
+kill 137
+ignored
+stop
+script 6 arg
+nested 124
+stop
+option 6 --headless

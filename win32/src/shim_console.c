@@ -95,9 +95,12 @@ static int take_headless_option(int *argc, char **argv) {
     return 1;
 }
 
-/* 起動時のコンソールを用意する。標準入出力の登録と Broker の起動より前に呼ぶこと */
-void wzsh_console_init(int *argc, char **argv) {
-    int headless = take_headless_option(argc, argv);
+/*
+ * 起動時のコンソールを用意する。標準入出力の登録と Broker の起動より前に呼ぶこと。
+ * is_program が真なら、argv は setsid で実行する別のプログラムのものであり、--headless を読み取らない。
+ */
+void wzsh_console_init(int *argc, char **argv, int is_program) {
+    int headless = !is_program && take_headless_option(argc, argv);
     int allocated = wzsh_console_attach(headless);
     if (!headless) return;
     if (allocated) use_null_stdin();

@@ -10,6 +10,7 @@ HOME と ZDOTDIR は build/interactive に隔離し、利用者の設定・履�
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import re
 import shutil
@@ -543,6 +544,32 @@ def test_ctrl_c_stops_tools(s: Session) -> None:
         if time.time() - began > 5:
             raise AssertionError("Ctrl-C からプロンプトまでに 5 秒以上かかった")
         run(s, "print rc=$pipestatus[1]", r"rc=130")
+
+
+def interrupt_when_started(s: Session, line: str) -> None:
+    """line を実行し、コマンドが started に書いたら Ctrl-C を押す。setsid のコマンドの出力は端末に出ないためである。"""
+    started = AREA / "work" / "started"
+    started.write_bytes(b"")
+    s.mark()
+    s.send(line + "\r")
+    until(lambda: started.stat().st_size > 0, f"{line}: コマンドが始まらない")
+    s.mark()
+    s.send("\x03")
+    expect(s, r"PROMPT> ")
+
+
+def test_ctrl_c_ends_loop_of_nested_timeout(s: Session) -> None:
+    """timeout の中の timeout や setsid を繰り返すループが、Ctrl-C 1 回で終わること。"""
+    python = Path(sys.executable).as_posix()
+    code = "import time; print(8, flush=True); time.sleep(20)"
+    outers = ("timeout 60", "timeout --foreground 60")
+    for outer, inner in itertools.product(outers, ("timeout 50", "setsid")):
+        command = f"{outer} {inner} {python} -c '{code}' > started"
+        interrupt_when_started(
+            s, f"for i in 1 2 3; do print it$i; {command}; done; print en${{:-d}}"
+        )
+        if s.wait(r"it2|end", 1):
+            raise AssertionError(f"{outer} {inner}: Ctrl-C の後もループが続いた")
 
 
 def test_ctrl_c_lets_program_under_timeout_clean_up(s: Session) -> None:

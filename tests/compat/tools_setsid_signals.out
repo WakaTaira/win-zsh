@@ -1,0 +1,51 @@
+got ALRM
+9
+got PIPE
+9
+got VTALRM
+9
+got PROF
+9
+got USR2
+9
+got INT
+9
+got QUIT
+9
+got URG
+9
+got TSTP
+9
+got TTIN
+9
+got TTOU
+9
+got ABRT
+9
+got TRAP
+9
+got SEGV
+9
+not interrupted
+ignored 0
+early 9
+early 9
+early 9
+early 9
+early 9
+done
+usr.term
+usr.term
+usr.term
+usr.term
+terms 1
+terms 1
+terms 1
+terms 1
+got
+3
+got
+3
+143
+left
+expired 124

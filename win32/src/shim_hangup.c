@@ -62,7 +62,7 @@ void wzsh_hangup_forward(DWORD ctrl_type, DWORD own_pgid) {
 /* 通知を受け取るはずの代表や入れ子の zsh のうち、受け損ねたものか。後始末の trap から後で起動したものは除く */
 static int is_missed_shell(const wzsh_proc_slot_t *s, DWORD fg) {
     (void)fg;
-    return s->starter_pid && !s->hangup_delivered && s->birth_seq - g_shm->hangup_seq <= 0;
+    return s->starter_pid && !s->awaits_session && !s->hangup_delivered && s->birth_seq - g_shm->hangup_seq <= 0;
 }
 
 /* このプロセスがつながっている端末の本体 (conhost) を開く。端末が無ければ NULL を返す */

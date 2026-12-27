@@ -57,6 +57,7 @@ class Slot(C.Structure):
         ("ctty_read", C.c_uint64),
         ("ctty_write", C.c_uint64),
         ("hangup_delivered", W.LONG),
+        ("awaits_session", W.LONG),
     ]
 
 
@@ -66,7 +67,7 @@ class SpawnRequest(C.Structure):
     _fields_ = [
         ("ids", W.DWORD * 6),
         ("limits", C.c_uint64 * 2),
-        ("flags", C.c_uint32 * 2),
+        ("flags", C.c_uint32 * 3),
         ("stdio", C.c_uint64 * 3),
         ("extra_handle_count", C.c_uint32),
         ("extra_handles", C.c_uint64 * 64),
@@ -119,6 +120,8 @@ class Shm(C.Structure):
         ("broker_start_time", C.c_uint64),
         ("broker_starter", W.LONG),
         ("broker_wanted", W.LONG),
+        ("no_ctty", W.LONG),
+        ("owner_handle", C.c_uint64),
         ("console_closing", W.LONG),
         ("termination_forwarded", W.LONG),
         ("hangup_seq", W.LONG),

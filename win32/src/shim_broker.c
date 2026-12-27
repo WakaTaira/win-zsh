@@ -292,6 +292,22 @@ static DWORD last_spawn_error(void) {
     return get_status && get_status() == process_is_terminating ? ERROR_PROCESS_ABORTED : err;
 }
 
+static BOOL create_process(const wzsh_broker_req_hdr_t *hdr, wchar_t *cmdline, wchar_t *env_block, BOOL inherit,
+                           DWORD flags, STARTUPINFOW *si, PROCESS_INFORMATION *pi) {
+    const wchar_t *app = hdr->app_path[0] ? hdr->app_path : NULL;
+    const wchar_t *cwd = hdr->cwd[0] ? hdr->cwd : NULL;
+    void *env = env_block && hdr->env_wchars > 0 ? env_block : NULL;
+    if (hdr->new_session) {
+        flags |= CREATE_NO_WINDOW;
+        /* --headless や端末の Job から抜ける。許されていない Job の中では、その Job と寿命を共にする */
+        if (CreateProcessW(app, cmdline, NULL, NULL, inherit, flags | CREATE_BREAKAWAY_FROM_JOB, env, cwd, si, pi)) {
+            return TRUE;
+        }
+        if (GetLastError() != ERROR_ACCESS_DENIED) return FALSE;
+    }
+    return CreateProcessW(app, cmdline, NULL, NULL, inherit, flags, env, cwd, si, pi);
+}
+
 /* 単一の SPAWN 要求を処理して外部 Win32 プロセスを起動する */
 static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
                                  wchar_t *cmdline, wchar_t *env_block,
@@ -330,6 +346,14 @@ static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
         add_unique_handle(hList, &hCount, WZSH_BROKER_MAX_HANDLES + 4, hEx);
     }
 
+    wchar_t title[WZSH_SESSION_TITLE_CHARS] = L"";
+    if (hdr->new_session) {
+        HANDLE hOwner = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, hdr->requester_pid);
+        if (hOwner) toClose[closeCount++] = hOwner;
+        add_unique_handle(hList, &hCount, WZSH_BROKER_MAX_HANDLES + 4, hOwner);
+        _snwprintf(title, WZSH_SESSION_TITLE_CHARS - 1, WZSH_SESSION_TITLE L"%llx", (unsigned long long)(uintptr_t)hOwner);
+    }
+
     SIZE_T attrSize = 0;
     InitializeProcThreadAttributeList(NULL, 2, 0, &attrSize);
     LPPROC_THREAD_ATTRIBUTE_LIST attrList =
@@ -350,6 +374,7 @@ static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
     ZeroMemory(&pi, sizeof(pi));
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    if (title[0]) si.StartupInfo.lpTitle = title;
     si.StartupInfo.hStdInput  = hIn;
     si.StartupInfo.hStdOutput = hOut;
     si.StartupInfo.hStdError  = hErr;
@@ -368,16 +393,7 @@ static void handle_spawn_request(const wzsh_broker_req_hdr_t *hdr,
     if (s_console_lost) flags |= CREATE_NO_WINDOW;
     /* 指定された制限を課せない場合は、制限の無いまま走らせずに失敗させる */
     BOOL unlimited = !hdr->cpu_limit_100ns && !hdr->memory_limit;
-    BOOL ok = (hJob || unlimited) && CreateProcessW(
-        hdr->app_path[0] ? hdr->app_path : NULL,
-        cmdline,
-        NULL, NULL,
-        hCount > 0 ? TRUE : FALSE,
-        flags,
-        (env_block && hdr->env_wchars > 0) ? env_block : NULL,
-        hdr->cwd[0] ? hdr->cwd : NULL,
-        &si.StartupInfo, &pi
-    );
+    BOOL ok = (hJob || unlimited) && create_process(hdr, cmdline, env_block, hCount > 0, flags, &si.StartupInfo, &pi);
 
     if (!ok) {
         resp->win32_err = last_spawn_error();
@@ -580,6 +596,7 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
 
     take_over_programs();
     wzsh_hangup_watch_console();
+    wzsh_session_broker_init();
 
     /* 既に別の Broker が待ち受けていれば、二重に動かないよう失敗させる */
     HANDLE hPipe = create_broker_pipe_instance(pipe_name, FILE_FLAG_FIRST_PIPE_INSTANCE);

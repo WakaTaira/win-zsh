@@ -184,6 +184,7 @@ typedef struct {
     volatile uint64_t ctty_read;    /* 上記の擬似端末のスレーブ側 */
     volatile uint64_t ctty_write;
     volatile LONG hangup_delivered; /* 終了を求める通知を受け取った */
+    volatile LONG awaits_session;   /* 別のセッションで動くコマンドを待つ setsid。グループは異なるが、timeout の対象に含める */
 } wzsh_proc_slot_t;
 
 /* zpty 用の擬似端末 (shim_pty.c) */
@@ -218,6 +219,8 @@ typedef struct {
     volatile uint64_t broker_start_time;    /* broker_pid の生成時刻。PID の再利用を見分ける */
     volatile LONG broker_starter;   /* Broker を起動し直している zsh の実 PID (0 = なし) */
     volatile LONG broker_wanted;    /* 自分では起動できない zsh が、起動し直しを求めている */
+    volatile LONG no_ctty;          /* setsid で始めたセッション。見えないコンソールを制御端末とみなさない */
+    uint64_t owner_handle;          /* このセッションを待っている setsid のハンドル (無ければ 0)。代表のプロセスの中で有効な値 */
     volatile LONG console_closing;  /* 端末が閉じられた、または閉じられようとしている */
     volatile LONG termination_forwarded; /* 終了を求める通知を、fork した子へ伝え終えた */
     volatile LONG hangup_seq;       /* 上記の時点の fifo_seq。それより後に生まれた zsh には伝えない */
@@ -266,6 +269,7 @@ typedef struct {
     uint64_t memory_limit;          /* プロセスごとのコミット量の上限 (0 = 無制限) */
     uint32_t contained;             /* 中のプロセスが Job から抜け出すことを禁じる */
     uint32_t console_lost;          /* 要求元が、端末が閉じられたことを既に知っている */
+    uint32_t new_session;           /* 見えない新しいコンソールを持たせ、要求元の Job からも切り離す (shim_session.c) */
     uint64_t h_stdin;
     uint64_t h_stdout;
     uint64_t h_stderr;
@@ -406,6 +410,7 @@ HANDLE wzsh_broker_connect(void);
 void wzsh_broker_wait_lost(void);
 void wzsh_broker_answer_request(void);
 void wzsh_broker_wait_child(HANDLE child);
+void wzsh_broker_keep_alive(void);
 BOOL wzsh_read_exact(HANDLE hPipe, void *dst, DWORD bytes);
 void wzsh_logins_broker_serve(HANDLE hPipe);
 
@@ -452,6 +457,25 @@ int wzsh_was_refused(const char *path, char *const argv[]);
 void wzsh_remember_own_image(void);
 int wzsh_follow_scoop_shim(char *path, size_t cap);
 
+/* --- setsid で始める独立したセッション (shim_session.c) --- */
+#define WZSH_SESSION_OPTION "--winzsh-session"
+typedef struct {
+    uint64_t ignored_sigs;
+    uint64_t owner;                 /* 待っている setsid のプロセスのハンドル。無ければ 0 */
+    struct rlimit rlimits[RLIM_NLIMITS];
+    const char *program;            /* 実行するプログラム。NULL なら、この zsh 自身が残りの引数で動く */
+} wzsh_session_start_t;
+int wzsh_session_take_option(int *argc, char **argv, wzsh_session_start_t *out);
+void wzsh_session_adopt(const wzsh_session_start_t *start);
+void wzsh_session_run_program(const wzsh_session_start_t *start, char **argv);
+int wzsh_exit_code_to_byte(DWORD exit_code);
+HANDLE wzsh_spawn_session(char *const argv[], DWORD *pid);
+void wzsh_close_fds_while_waiting(void);
+#define WZSH_SESSION_TITLE L"winzsh-hidden-session "     /* 見えないコンソールの作成時のタイトルの先頭 */
+enum { WZSH_SESSION_TITLE_CHARS = 64 };
+int wzsh_session_has_hidden_console(void);
+void wzsh_session_broker_init(void);
+
 /* --- 引数の /dev/fd/N (shim_fd_arg.c) --- */
 int wzsh_translate_fd_arg(const char *arg, wzsh_exe_kind_t kind, int use_backslash, wchar_t **out);
 void wzsh_note_script_arg(const wchar_t *wapp, char *const argv[]);
@@ -459,7 +483,7 @@ void wzsh_finish_fd_args(void);
 
 /* --- 起動時のコンソール (shim_console.c) --- */
 int wzsh_console_attach(int headless);
-void wzsh_console_init(int *argc, char **argv);
+void wzsh_console_init(int *argc, char **argv, int is_program);
 void wzsh_console_release_descendants(void);
 
 void wzsh_fd_init_stdio(void);

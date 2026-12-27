@@ -226,3 +226,25 @@ void wzsh_broker_wait_child(HANDLE child) {
         if (g_shm->broker_wanted) wzsh_broker_answer_request();
     }
 }
+
+static DWORD WINAPI watch_broker(LPVOID param) {
+    enum { RETRY_MS = 100 };
+    (void)param;
+    for (;;) {
+        HANDLE broker = OpenProcess(SYNCHRONIZE, FALSE, g_shm->broker_pid);
+        if (broker && is_broker_alive()) WaitForSingleObject(broker, INFINITE);
+        if (broker) CloseHandle(broker);
+        if (!is_broker_alive()) ask_for_restart();
+        Sleep(RETRY_MS);
+    }
+    return 0;
+}
+
+/*
+ * setsid で始めたセッションの代表が呼ぶ。外からのシグナルは Broker が受け取るため、外部コマンドを起動しない間も、
+ * 落ちた Broker を起動し直す。起動するのは主スレッドで、このスレッドは求めるだけである。
+ */
+void wzsh_broker_keep_alive(void) {
+    HANDLE thread = CreateThread(NULL, 65536, watch_broker, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread) CloseHandle(thread);
+}
