@@ -22,7 +22,7 @@ Windows 対応の本体は `win32/` の互換層（shim）にあり、本家ソ�
 ## ビルドに必要なもの
 
 - Windows 10 / 11（64bit / x86_64。手元での動作確認は Windows 11 Build 26300。Windows Server 2025 と 2022 では自動検査を行う。Windows 10 の実機では未確認）
-  - ARM64 の Windows では使えません。x64 版を動かすと、サブシェルや `$(...)` がエラーも出さずに空の結果になります
+  - ARM64 の Windows では使えません。起動すると、理由を表示して終了します。代わりに WSL を使ってください。v5.9.3-windows.3 以前は終了せず、サブシェルや `$(...)` が空の結果になるため、ARM64 では使わないでください
 - MinGW-w64 GCC（`x86_64-w64-mingw32-gcc`。動作確認は GCC 15.2.0）
 - CMake 3.20 以降
 - Ninja
@@ -245,6 +245,21 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
   - 渡された長いパスを開けるかどうかは、プログラムによります（`git` は `core.longpaths=true` の設定が必要です）。
 - **未対応モジュール**: 外部 C ライブラリに依存する一部のモジュール（`zsh/curses`、`zsh/db/gdbm`）は除外しています。
 
+## ウイルス対策ソフトに止められたとき
+
+win-zsh は、`fork()` のために自分のプロセスを複製し、`kill -INT` などのために相手のプロセスの中でスレッドを動かします。どちらもマルウェアが使う手口と似ており、`zsh.exe` にはコード署名も無いため、ウイルス対策ソフトや Windows のスマート アプリ コントロールに止められることがあります。リリースする zip は、作るときに Microsoft Defender で検査しています。
+
+1. zip の SHA256 が、[Releases](https://github.com/WakaTaira/win-zsh/releases) に表示されている値と同じか確かめてください。違う場合は使わずに削除してください。
+
+   ```powershell
+   Get-FileHash .\win-zsh-5.9.3-windows.3-x64.zip -Algorithm SHA256
+   ```
+
+2. 同じなら、検出名とウイルス対策ソフトの名前を [Issues](https://github.com/WakaTaira/win-zsh/issues) で知らせてください。Defender の場合は、[Microsoft の窓口](https://www.microsoft.com/en-us/wdsi/filesubmission)へ誤検知として送ることもできます。
+3. 除外を設定する場合は、`zsh.exe` 1 つだけを指定してください。フォルダやドライブ全体を除外すると、そこに置かれた別のファイルも検査されなくなります。
+
+配布版を使わずに、ソースからビルドすることもできます。
+
 ## 配布物の作成
 
 検査に合格したビルドから、リリースに添付する zip を作ります。版名は `<本家の版>-windows.<番号>`、タグはその先頭に `v` を付けたものです。
@@ -253,7 +268,7 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
 pwsh scripts/package.ps1 -Version 5.9.3-windows.3
 ```
 
-zip には、本家 `zsh` と PCRE2 のライセンス（`LICENSE-zsh`、`LICENSE-pcre2`）も入ります。作る前に `zsh.exe` で `zsh/pcre` を読み込めることを確かめ、読み込めなければ中止します。
+zip には、本家 `zsh` と PCRE2 のライセンス（`LICENSE-zsh`、`LICENSE-pcre2`）も入ります。作る前に `zsh.exe` で `zsh/pcre` を読み込めることを確かめ、読み込めなければ中止します。できた zip は Microsoft Defender で検査し、脅威が見つかれば削除して中止します。
 
 ## 詳しい文書
 

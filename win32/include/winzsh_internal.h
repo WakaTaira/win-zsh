@@ -229,6 +229,7 @@ typedef struct {
     volatile LONG hangup_seq;       /* 上記の時点の fifo_seq。それより後に生まれた zsh には伝えない */
     volatile DWORD early_exit_pgid; /* Ctrl-C が配られる前に、それで終わった外部プログラムのグループ (無ければ 0) */
     uint64_t early_exit_at;         /* 上記を記録した時刻 (GetTickCount64) */
+    volatile LONG fork_works;       /* fork した子が、一度でも初期化を終えた */
     volatile LONG64 last_interrupt; /* 最後に端末の Ctrl-C が届いた時刻 (GetTickCount64) */
     volatile int console_tio_ready; /* console_tio を初期化済み */
     struct termios console_tio;     /* コンソールの端末設定。同じ端末を使う全 zsh プロセスが共有する */

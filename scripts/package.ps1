@@ -40,5 +40,17 @@ $left = Get-ChildItem $functions -File -Recurse | Select-String -Pattern "releas
 if ($left) { throw "GPL のファイルが含まれている: $($left.Path -join ', ')" }
 
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+# プロセスの複製などがマルウェアと似ているため、誤検知されるものを気付かずに配布しない
+$defender = Join-Path $env:ProgramFiles "Windows Defender\MpCmdRun.exe"
+$report = if (Test-Path $defender) { & $defender -Scan -ScanType 3 -File $zip -DisableRemediation }
+if ($report -match "found no threats") {
+    Write-Host "Microsoft Defender: 脅威なし"
+} elseif ($LASTEXITCODE -eq 2 -and $report -match "Threat") {
+    Remove-Item -Force $zip
+    throw "Microsoft Defender が脅威を検出した:`n$($report -join "`n")"
+} else {
+    Write-Warning "Microsoft Defender で検査できなかった:`n$($report -join "`n")"
+}
+
 Write-Host "作成した: $zip"
 Write-Host "SHA256: $((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())"

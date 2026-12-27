@@ -642,10 +642,29 @@ static void ignore_invalid_parameter(const wchar_t *expr, const wchar_t *func, c
     (void)expr; (void)func; (void)file; (void)line; (void)reserved;
 }
 
+/*
+ * x64 版を ARM64 の Windows でエミュレーションして動かしているか判定する。
+ * この環境では fork した子が必ず異常終了し、$(...) の結果が空のまま続きのコマンドへ渡ってしまう。
+ */
+static int is_emulated_on_arm64(void) {
+#ifdef _M_ARM64
+    return 0;
+#else
+    USHORT process_machine, native_machine;
+    if (!IsWow64Process2(GetCurrentProcess(), &process_machine, &native_machine)) return 0;
+    return native_machine == IMAGE_FILE_MACHINE_ARM64;
+#endif
+}
+
 /* main() の先頭で呼び出される初期化ルーチン。Broker モード時はその場で終了する */
 int wzsh_runtime_init(int *argc, char ***argv) {
     SetUnhandledExceptionFilter(wzsh_crash_diag_filter);
     _set_invalid_parameter_handler(ignore_invalid_parameter);
+    if (is_emulated_on_arm64()) {
+        fprintf(stderr, "win-zsh: Windows on ARM64 is not supported: fork() does not work under x64 emulation. "
+                        "Use zsh in WSL instead.\n");
+        ExitProcess(1);
+    }
     if (load_ntdll_functions() != 0) {
         fprintf(stderr, "win-zsh: failed to resolve required ntdll APIs\n");
         ExitProcess(1);

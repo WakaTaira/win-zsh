@@ -141,6 +141,25 @@ static int mark_slot_exited(wzsh_proc_slot_t *slot, DWORD exit_code) {
     return 1;
 }
 
+/*
+ * この環境で fork が使えないと分かったときは、理由を示して終わる。
+ * 続けると、$(...) の結果が空のまま次のコマンドへ渡り、誤ったファイルを消すなどの事故になる。
+ * 判断の根拠は、子が初期化を終えずに例外で落ち、かつセッションで一度も fork に成功していないことである。
+ * 一度でも成功していれば、個別の異常とみなして通常の終了と同じに扱う。
+ */
+static void die_if_fork_is_broken(DWORD exit_code) {
+    static int is_dying;
+    /* NTSTATUS のエラーに限る。外から終了コード -1 で止められたものは含めない */
+    int crashed = exit_code >= 0xC0000000U && exit_code < 0xD0000000U && exit_code != EXIT_BY_CONSOLE_EVENT;
+    if (is_dying || g_shm->fork_works || !crashed) return;
+    is_dying = 1;   /* 下の書き込みと終了処理の中からも、子の回収が呼ばれる */
+    char msg[160];
+    int len = snprintf(msg, sizeof(msg), "win-zsh: fork() does not work on this version of Windows "
+                       "(the child crashed with 0x%08lX). Exiting.\n", (unsigned long)exit_code);
+    wzsh_write(2, msg, (size_t)len);
+    wzsh_exit_unflushed(1);
+}
+
 /* 終了済み直接子プロセスをノンブロッキングで検査し共有メモリの状態を確定させる */
 void wzsh_reap_direct_children_nonblocking(void) {
     if (!g_shm) return;
@@ -150,6 +169,7 @@ void wzsh_reap_direct_children_nonblocking(void) {
         DWORD ec = 0;
         GetExitCodeProcess(g_children[i].hProcess, &ec);
         DWORD cpid = g_children[i].pid;
+        die_if_fork_is_broken(ec);
 
         wzsh_console_settle_exit_reason(ec);
         wzsh_shm_lock();
@@ -337,6 +357,7 @@ pid_t wzsh_fork(void) {
         init_forked_child(parent_pid, parent_real_pid, birth_floor);
         wzsh_signal_reset_after_fork();
         wzsh_stdio_init_forked_child();
+        if (g_shm) g_shm->fork_works = 1;
         WZSH_TRACE("forked", "parent=%lu", (unsigned long)parent_pid);
         return 0;
     }

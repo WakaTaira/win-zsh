@@ -129,6 +129,7 @@ class Shm(C.Structure):
         ("hangup_seq", W.LONG),
         ("early_exit_pgid", W.DWORD),
         ("early_exit_at", C.c_uint64),
+        ("fork_works", W.LONG),
         ("last_interrupt", C.c_int64),
         ("console_tio_ready", C.c_int),
         ("console_tio", Termios),

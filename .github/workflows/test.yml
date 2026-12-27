@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    # 非公開の API を使っているため、変更が無くても週に 1 度、更新された Windows のイメージで確かめる
+    - cron: "23 18 * * 0"
 
 permissions:
   contents: read
@@ -54,6 +57,13 @@ jobs:
       - name: ビルド
         run: ./scripts/build.ps1
 
+      - if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zsh-exe
+          path: build/bin/zsh.exe
+          retention-days: 1
+
       - name: 検査
         run: ./scripts/test.ps1
         env:
@@ -68,3 +78,24 @@ jobs:
             build/ztst/T_*/log.txt
             build/headless/
           retention-days: 7
+
+  # ARM64 では fork が動かない。続きを実行せずに、エラーで終わることを確かめる
+  arm64:
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zsh-exe
+
+      - name: 起動時に止まることの確認
+        shell: pwsh
+        run: |
+          $out = ./zsh.exe -fc 'print start; x=$(print sub); print end' 2> err.txt
+          $code = $LASTEXITCODE
+          $err = Get-Content -Raw err.txt
+          "exit=$code out=$out err=$err"
+          if ($code -ne 1 -or $out -or $err -notmatch 'ARM64 is not supported') { exit 1 }
+          exit 0
