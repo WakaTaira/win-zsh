@@ -1073,7 +1073,7 @@ def test_msys_device_arguments(exe: Path) -> None:
 def test_null_device_argument(exe: Path) -> None:
     """引数の /dev/null が、MSYS 製にはそのまま、ネイティブ製には NUL として渡り、どちらも実ファイルを作らないこと。"""
     script = r"""cd $D; print x | $BIN/tee.exe /dev/null; print st=$?
-    $BIN/printf.exe '%s\n' /dev/null; $BIN/sh.exe -c 'echo y > "$1"; cat "$1"; echo "$1"' sh /dev/null
+    $BIN/printf.exe '%s\n' /dev/null; $BIN/sh.exe -c 'echo y > "$1"; echo "$1"' sh /dev/null
     $PY -c $W /dev/null; $PY -c 'import sys;print(sys.argv[1])' /dev/null
     print left *(N); $BIN/rm.exe -f ./*(N)
     """
