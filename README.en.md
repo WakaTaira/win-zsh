@@ -51,7 +51,7 @@ win-zsh clones its own process to implement `fork()`, and starts a thread in oth
 1. Check that the SHA256 of the zip matches the value shown on the [Releases](https://github.com/WakaTaira/win-zsh/releases) page. If it does not, delete the file.
 
    ```powershell
-   Get-FileHash .\win-zsh-5.9.3-windows.3-x64.zip -Algorithm SHA256
+   Get-FileHash .\win-zsh-5.9.3-windows.4-x64.zip -Algorithm SHA256
    ```
 
 2. If it matches, please [open an issue](https://github.com/WakaTaira/win-zsh/issues) with the detection name and the name of your antivirus software. For Microsoft Defender, you can also report a false positive to [Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission).
