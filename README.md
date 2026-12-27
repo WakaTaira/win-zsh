@@ -1,5 +1,7 @@
 # win-zsh
 
+[English](README.en.md)
+
 本家 `zsh`（基準版 5.9.3）を、`cygwin1.dll`・`msys-2.0.dll`・WSL を介さず、Win32 API と Windows NT ネイティブ API（`ntdll.dll`）だけで Windows 上で動作させるネイティブ移植です。Windows Terminal などの ConPTY 端末上で動作します。
 
 Windows 対応の本体は `win32/` の互換層（shim）にあり、本家ソースへの変更は `patches/` のパッチ列として分離・管理しています。

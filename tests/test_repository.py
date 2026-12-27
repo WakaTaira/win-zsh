@@ -41,6 +41,16 @@ def test_patch_count() -> None:
     check(re.findall(r"パッチ (\d+) 本の合計", read("UPSTREAM.md")), [count])
 
 
+def test_readme_versions() -> None:
+    """2 つの README に書いた本家の版・必要なツールの版・配布物の名前が、一致すること。"""
+    pattern = r"zsh`?\S* ?\S*?(5\.9\.\d+)|CMake (\d[\d.]+)|Python (\d[\d.]+)|(win-zsh-\S+\.zip)"
+    found = [
+        {"".join(m).rstrip(".") for m in re.findall(pattern, read(name))}
+        for name in ("README.md", "README.en.md")
+    ]
+    check(sorted(found[1] - found[0]), [])
+
+
 def new_fstring_syntax(source: str) -> list[int]:
     """Python 3.12 で初めて許された、式の中にバックスラッシュのある f-string の行番号を返す。"""
     parts = [
