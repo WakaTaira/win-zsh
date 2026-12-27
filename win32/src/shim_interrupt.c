@@ -330,6 +330,16 @@ int wzsh_exits_by_interrupt(const wzsh_proc_slot_t *slot) {
     return (slot->pending_sigs & SIGINT_BIT) && !((slot->ignored_sigs | slot->caught_sigs) & SIGINT_BIT);
 }
 
+long wzsh_count_interrupts(void) {
+    return g_shm ? g_shm->interrupts : 0;
+}
+
+int wzsh_interrupted_by_terminal(long *seen) {
+    if (!g_shm || g_shm->interrupts == *seen || g_shm->interrupted_pgid != g_my_pgid) return 0;
+    *seen = g_shm->interrupts;
+    return 1;
+}
+
 /* fork を始めた時点の Ctrl-C の回数。子にも写し取られる */
 static LONG s_interrupts_at_fork;
 /* fork した時点の、親のグループ */

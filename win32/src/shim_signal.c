@@ -107,6 +107,16 @@ int wzsh_console_forget_ctrl_handler(void) {
     return unusable;
 }
 
+/* 自分への通知を記録する。先に終わる対話シェルが、同じ HUP を送り終えていれば 1 を返す (is_repeated_hangup) */
+static int note_hangup(int sig) {
+    if (!g_my_slot) return 0;
+    wzsh_shm_lock();
+    int received = sig == SIGHUP && g_my_slot->hangup_delivered >= WZSH_HANGUP_HUP;
+    if (!received) g_my_slot->hangup_delivered = sig == SIGHUP ? WZSH_HANGUP_HUP : WZSH_HANGUP_TERM;
+    wzsh_shm_unlock();
+    return received;
+}
+
 /*
  * 端末のクローズ・ログオフ・シャットダウンを処理する。ハンドラが戻ると即座に強制終了されるため、
  * メインスレッドが trap や履歴の保存を終えるまで待つ。OS が待つのは 5 秒までである。
@@ -116,11 +126,12 @@ static BOOL handle_termination(DWORD ctrl_type) {
     if (ctrl_type == CTRL_CLOSE_EVENT) InterlockedExchange(&g_shm->console_closing, 1);
     InterlockedExchange(&s_terminating, 1);
     if (!is_superseded_wrapper()) {
-        if (g_my_slot) g_my_slot->hangup_delivered = 1;
+        int sig = wzsh_hangup_signal(ctrl_type, g_my_slot);
+        int received = note_hangup(sig);
         wzsh_hangup_forward(ctrl_type, g_my_pgid);
         /* 待っている setsid が受け取ると、端末から切り離したはずのコマンドへ取り次いでしまう */
         if (g_my_slot && g_my_slot->awaits_session) return TRUE;
-        wzsh_post_signal_to_self(wzsh_hangup_signal(ctrl_type, g_my_slot));
+        if (!received) wzsh_post_signal_to_self(sig);
         wzsh_interrupt_pipe_write(g_my_pid);
     }
     Sleep(4000);
@@ -757,17 +768,34 @@ int wzsh_kill(pid_t pid, int sig) {
     return rc;
 }
 
+/*
+ * 端末が閉じられた対話シェルは、終わる前に自分のジョブへも HUP を送る。相手が同じ通知を既に受け取っていれば、
+ * trap が 2 回動かないよう、その 1 回に限って省く。省くべきなら 1 を返す（ロック保持前提）
+ */
+static int is_repeated_hangup(wzsh_proc_slot_t *s, int sig) {
+    int notified = g_my_slot && g_my_slot->hangup_delivered != WZSH_HANGUP_NONE;
+    /* 自分のグループへは、trap の中から送り直すことがある (kill -HUP 0) */
+    if (sig != SIGHUP || !notified || s->pgid == g_my_pgid || !wzsh_slot_is_shell(s)) return 0;
+    if (s->hangup_delivered < WZSH_HANGUP_HUP) {
+        s->hangup_delivered = WZSH_HANGUP_HUP;
+        return 0;
+    }
+    if (s->hangup_delivered != WZSH_HANGUP_HUP) return 0;
+    s->hangup_delivered = WZSH_HANGUP_HUP_REPEATED;
+    return 1;
+}
+
 /* プロセス表にあるプロセスグループの全員へ配送する。該当者が居なければ 0 を返す。Broker の中でも動く */
 int wzsh_signal_session_group(DWORD pgid, int sig) {
     if (!g_shm) return 0;
     DWORD targets[WZSH_MAX_PROCS];
-    int count = 0;
+    int count = 0, found = 0;
     wzsh_shm_lock();
     for (int i = 0; i < g_shm->procs_used; i++) {
         wzsh_proc_slot_t *s = &g_shm->procs[i];
-        if (wzsh_slot_is_alive(s) && s->pgid == pgid && !wzsh_shm_drop_stale_slot(s)) {
-            targets[count++] = s->pid;
-        }
+        if (!wzsh_slot_is_alive(s) || s->pgid != pgid || wzsh_shm_drop_stale_slot(s)) continue;
+        found = 1;
+        if (!is_repeated_hangup(s, sig)) targets[count++] = s->pid;
     }
     wzsh_shm_unlock();
 
@@ -782,7 +810,7 @@ int wzsh_signal_session_group(DWORD pgid, int sig) {
     if (self_hit) {
         wzsh_signal_session_process(g_my_pid, sig);
     }
-    return count > 0;
+    return found;
 }
 
 /*

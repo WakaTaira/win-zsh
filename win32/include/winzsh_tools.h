@@ -33,6 +33,16 @@ void wzsh_free_processes(wzsh_process_t *list, int count);
  * child は、呼び出し元が既に送った子の PID (無ければ 0) で、重ねて送らない。child があれば、グループが違っても、
  * 別のセッションのコマンドを待っている自分の子孫の setsid を含める */
 void wzsh_signal_group_others(int sig, int child);
+/* 端末の Ctrl-C を配った回数を返す */
+long wzsh_count_interrupts(void);
+/* *seen を数えた後に、端末の Ctrl-C が自分のグループへ配られたか。1 回の Ctrl-C につき 1 度だけ真を返す */
+int wzsh_interrupted_by_terminal(long *seen);
+
+/*
+ * 端末の Ctrl-C を、それが届かない相手へ取り次ぐ。別のグループで待つ setsid と、Ctrl-C を無視して動く外部プログラムが
+ * 当たる。相手は、whole が真なら子 child を含む自分の子孫、偽なら child だけである。
+ */
+void wzsh_relay_terminal_interrupt(int child, int whole);
 
 /* pid と、その子孫のうち自分と同じプロセスグループに属するものへシグナルを送る */
 void wzsh_signal_with_descendants(int pid, int sig);

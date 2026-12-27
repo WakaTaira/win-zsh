@@ -30,9 +30,9 @@ static void post_to(DWORD ctrl_type, int (*matches)(const wzsh_proc_slot_t *slot
     for (int i = 0; i < g_shm->procs_used; i++) {
         wzsh_proc_slot_t *s = &g_shm->procs[i];
         if (!wzsh_slot_is_alive(s) || !matches(s, fg)) continue;
-        uint64_t bit = SIGBIT(wzsh_hangup_signal(ctrl_type, s));
-        if (!(s->ignored_sigs & bit)) s->pending_sigs |= bit;
-        s->hangup_delivered = 1;
+        int sig = wzsh_hangup_signal(ctrl_type, s);
+        if (!(s->ignored_sigs & SIGBIT(sig))) s->pending_sigs |= SIGBIT(sig);
+        s->hangup_delivered = sig == SIGHUP ? WZSH_HANGUP_HUP : WZSH_HANGUP_TERM;
         targets[count++] = s->pid;
     }
     wzsh_shm_unlock();

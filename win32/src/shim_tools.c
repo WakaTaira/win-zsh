@@ -213,14 +213,18 @@ int wzsh_list_processes(int what, wzsh_process_t **out) {
     return used;
 }
 
-/* s が、自分の子孫のうち、別のセッションのコマンドを待つ setsid か（ロック保持前提） */
-static int is_my_waiting_setsid(const wzsh_proc_slot_t *s) {
-    if (!s->awaits_session) return 0;
+/* s が自分の子孫か（ロック保持前提） */
+static int is_my_descendant(const wzsh_proc_slot_t *s) {
     for (int depth = 0; s && depth < WZSH_MAX_PROCS; depth++) {
         if (s->ppid == g_my_pid) return 1;
         s = s->ppid > 1 ? wzsh_shm_find_proc(s->ppid) : NULL;
     }
     return 0;
+}
+
+/* s が、自分の子孫のうち、別のセッションのコマンドを待つ setsid か（ロック保持前提） */
+static int is_my_waiting_setsid(const wzsh_proc_slot_t *s) {
+    return s->awaits_session && is_my_descendant(s);
 }
 
 void wzsh_signal_group_others(int sig, int child) {
@@ -236,6 +240,26 @@ void wzsh_signal_group_others(int sig, int child) {
     }
     wzsh_shm_unlock();
     for (int i = 0; i < count; i++) wzsh_kill((pid_t)targets[i], sig);
+}
+
+/* 自分のグループへ配られた端末の Ctrl-C が、s には届かないか（ロック保持前提） */
+static int misses_terminal_interrupt(const wzsh_proc_slot_t *s) {
+    if (s->pgid != g_my_pgid) return s->awaits_session;
+    return !wzsh_slot_is_shell(s) && s->exec_ignores_interrupt;
+}
+
+void wzsh_relay_terminal_interrupt(int child, int whole) {
+    DWORD targets[WZSH_MAX_PROCS];
+    int count = 0;
+    if (!g_shm) return;
+    wzsh_shm_lock();
+    for (int i = 0; i < g_shm->procs_used; i++) {
+        const wzsh_proc_slot_t *s = &g_shm->procs[i];
+        if (!wzsh_slot_is_alive(s) || !misses_terminal_interrupt(s)) continue;
+        if (s->pid == (DWORD)child || (whole && is_my_descendant(s))) targets[count++] = s->pid;
+    }
+    wzsh_shm_unlock();
+    for (int i = 0; i < count; i++) wzsh_signal_session_process(targets[i], SIGINT);
 }
 
 /* 自分と同じグループにいる pid の子孫を、親が先になる順で found へ並べ、その数を返す（ロック保持前提） */

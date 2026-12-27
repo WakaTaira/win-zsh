@@ -608,6 +608,25 @@ def test_handled_ctrl_c_keeps_status_under_timeout(s: Session) -> None:
         run(s, "print rc=$?", r"rc=5")
 
 
+def test_ctrl_c_reaches_program_ignoring_console(s: Session) -> None:
+    """入力が端末でない Git Bash 製のプログラムも、timeout の下で Ctrl-C により終わること。"""
+    for command in ("sleep 30 | timeout 60 sleep 40", "timeout 60 sleep 40 </dev/null"):
+        s.mark()
+        s.send(f"{command}\r")
+        time.sleep(1)
+        s.send("\x03")
+        expect(s, r"PROMPT> ", 5)
+        run(s, "print rc=$?", r"rc=130")
+
+
+def test_ctrl_c_reaches_stopped_program_under_timeout(s: Session) -> None:
+    """timeout の下で止まっているプログラムも、Ctrl-C で再開して終わること。"""
+    enter(s, "timeout 60 zsh -fc 'print ${:-8}; kill -STOP $$'", r"\n8")
+    time.sleep(0.3)
+    s.send("\x03")
+    expect(s, r"PROMPT> ", 5)
+
+
 def test_ctrl_c_lets_program_under_timeout_clean_up(s: Session) -> None:
     """スクリプトの timeout の下で、入れ子の zsh が起動したプログラムが、Ctrl-C を自分で受けて後始末できること。"""
     python = Path(sys.executable).as_posix()

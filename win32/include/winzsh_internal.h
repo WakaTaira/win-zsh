@@ -146,6 +146,14 @@ typedef enum {
     WZSH_PROC_SIGNALED = 4
 } wzsh_proc_state_t;
 
+/* 端末のクローズ・ログオフ・シャットダウンの通知を、どこまで受け取ったか */
+enum {
+    WZSH_HANGUP_NONE,           /* 受け取っていない */
+    WZSH_HANGUP_TERM,           /* HUP 以外のシグナルとして受け取った */
+    WZSH_HANGUP_HUP,            /* HUP として受け取った */
+    WZSH_HANGUP_HUP_REPEATED    /* 対話シェルが重ねて送った HUP を、1 回省いた */
+};
+
 typedef struct {
     volatile LONG in_use;
     DWORD pid;
@@ -184,7 +192,7 @@ typedef struct {
     volatile DWORD ctty_holder;     /* 次の 2 つのハンドルを持つプロセスの実 PID。exec を重ねると pid とは異なる */
     volatile uint64_t ctty_read;    /* 上記の擬似端末のスレーブ側 */
     volatile uint64_t ctty_write;
-    volatile LONG hangup_delivered; /* 終了を求める通知を受け取った */
+    volatile LONG hangup_delivered; /* 終了を求める通知を受け取ったか (WZSH_HANGUP_*) */
     volatile uint64_t held_sigs;    /* 停止中の外部プログラムへ届いたシグナル。再開したときに届ける */
     volatile int notified_sig;      /* 外部プログラムへ制御イベントとして届けた、最後のシグナル (無ければ 0) */
     volatile LONG awaits_session;   /* 別のセッションで動くコマンドを待つ setsid。グループは異なるが、timeout の対象に含める */

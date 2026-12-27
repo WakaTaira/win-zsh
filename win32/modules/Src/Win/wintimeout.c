@@ -142,10 +142,13 @@ timeout_announce(const struct timeout_request *r, const char *command, int sig)
 		 sig ? getsigname(SIGIDX(sig)) : "0", command);
 }
 
-/* コマンドの終了を待つ。期限が来たらシグナルを送り、*timed_out を真にする。戻り値は waitpid() の状態 */
+/*
+ * コマンドの終了を待つ。期限が来たらシグナルを送り、*timed_out を真にする。戻り値は waitpid() の状態。
+ * interrupts は、コマンドを起動する前に数えた端末の Ctrl-C の回数である。
+ */
 /**/
 static int
-timeout_wait(const struct timeout_request *r, pid_t pid, const char *command, int *timed_out)
+timeout_wait(const struct timeout_request *r, pid_t pid, const char *command, long interrupts, int *timed_out)
 {
     double deadline = r->limit > 0 ? tool_now() + r->limit : 0;
     int status = 0, sig = r->sig;
@@ -155,12 +158,21 @@ timeout_wait(const struct timeout_request *r, pid_t pid, const char *command, in
 	if (got < 0 && errno != EINTR)
 	    return TIMEOUT_FAILED << 8;
 	if (received_signal) {
-	    /* 端末の Ctrl-C はグループの全員に届いている。外部プログラムへ重ねて送ると、後始末の前に強制終了してしまう */
-	    if (r->shared_group && received_signal == SIGINT)
-		kill(pid, SIGINT);
-	    else
-		timeout_send(r, pid, received_signal);
+	    /*
+	     * 端末の Ctrl-C はグループの全員に届いている。重ねて送ると、コマンドの後始末や trap の途中に
+	     * 2 回目が割り込み、終了コードが変わったり、後始末が打ち切られたりする。届かない相手にだけ取り次ぐ
+	     */
+	    int got_signal = received_signal, by_terminal;
 	    received_signal = 0;
+	    by_terminal = wzsh_interrupted_by_terminal(&interrupts);
+	    if (got_signal != SIGINT || !by_terminal)
+		timeout_send(r, pid, got_signal);
+	    else {
+		wzsh_relay_terminal_interrupt(pid, !r->foreground && !r->shared_group);
+		/* 停止中のプロセスにも処理させる。パイプラインの中では、仲間と一緒に止めたものを勝手に動かさない */
+		if (!r->shared_group)
+		    timeout_send_one(r, pid, SIGCONT);
+	    }
 	}
 	if (deadline > 0 && tool_now() >= deadline) {
 	    *timed_out = 1;
@@ -212,6 +224,7 @@ timeout_supervise(struct timeout_request *r, char **words)
     struct sigaction catch, saved[FORWARDED_COUNT];
     char *text = tool_command_text(words);
     pid_t pid, group = getpgrp();
+    long interrupts;
     int i, status, timed_out = 0;
 
     if (!text) {
@@ -224,6 +237,7 @@ timeout_supervise(struct timeout_request *r, char **words)
     if (!r->foreground && !r->shared_group)
 	setpgid(0, 0);
     child_block();
+    interrupts = wzsh_count_interrupts();
     if ((pid = timeout_spawn(r->nam, words, text)) < 0) {
 	zwarnnam(r->nam, "fork failed: %e", errno);
 	child_unblock();
@@ -237,7 +251,7 @@ timeout_supervise(struct timeout_request *r, char **words)
 	if (saved[i].sa_handler != SIG_IGN)
 	    sigaction(forwarded[i], &catch, NULL);
     }
-    status = timeout_wait(r, pid, unmeta(*words), &timed_out);
+    status = timeout_wait(r, pid, unmeta(*words), interrupts, &timed_out);
     for (i = 0; i < FORWARDED_COUNT; i++)
 	sigaction(forwarded[i], &saved[i], NULL);
     child_unblock();

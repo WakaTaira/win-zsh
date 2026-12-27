@@ -27,9 +27,11 @@ from peer import (
 
 CTRL_LOGOFF, CTRL_SHUTDOWN = 5, 6
 DETACHED_PROCESS = 0x8
-# trap の中で外部プログラムも動かし、後始末に使える時間があることを確かめる
+# trap の中で外部プログラムも動かし、後始末に使える時間があることを確かめる。
+# 起動の直後は Broker の準備が済んでいないため、外部プログラムを 1 度動かしてから始める
 TRAPS = """
 zmodload zsh/system
+sleep 0
 for s in HUP TERM; do
     trap "print $NAME $s >> \\$LOG; \\$PY -c 'print(\\"$NAME external\\")' >> \\$LOG; exit" $s
 done
