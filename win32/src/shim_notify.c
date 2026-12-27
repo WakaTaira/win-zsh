@@ -146,8 +146,8 @@ static void unblock_msys(const target_t *t) {
     if (count_switches(t->main_thread) == t->switches) CancelSynchronousIo(t->main_thread);
 }
 
-/* kill.exe の終了を待つ。送れなかった相手は終わらせる */
-static void finish_msys_kill(target_t *t, ULONGLONG deadline) {
+/* kill.exe の終了を待つ。送れれば 1 を返す */
+static int wait_msys_kill(target_t *t, ULONGLONG deadline) {
     DWORD code = 1;
     ULONGLONG now = GetTickCount64();
     if (WaitForSingleObject(t->msys_kill, now < deadline ? (DWORD)(deadline - now) : 0) == WAIT_OBJECT_0) {
@@ -155,10 +155,23 @@ static void finish_msys_kill(target_t *t, ULONGLONG deadline) {
     } else {
         TerminateProcess(t->msys_kill, 1);
     }
-    if (code != 0) TerminateProcess(t->process, EXIT_BY_CONSOLE_EVENT);
-    else unblock_msys(t);
     CloseHandle(t->msys_kill);
     t->msys_kill = NULL;
+    return code == 0;
+}
+
+/* シグナルが届いたことを見届ける。fork された直後の相手はまだ受け取れないため、少し待って送り直す。届かなければ終わらせる */
+static void finish_msys_kill(target_t *t, int sig, ULONGLONG deadline) {
+    enum { RETRIES = 3, RETRY_MS = 30 };
+    wchar_t path[WZSH_PATH_CHARS];
+    int sent = wait_msys_kill(t, deadline);
+    for (int i = 0; !sent && i < RETRIES && WaitForSingleObject(t->process, RETRY_MS) == WAIT_TIMEOUT; i++) {
+        if (!find_msys_kill(t->process, path, WZSH_PATH_CHARS)) break;
+        t->msys_kill = start_msys_kill(path, t->process, sig);
+        sent = t->msys_kill && wait_msys_kill(t, deadline);
+    }
+    if (sent) unblock_msys(t);
+    else TerminateProcess(t->process, EXIT_BY_CONSOLE_EVENT);
 }
 
 /* グループを分けて起動した相手は Ctrl-C を無視する。届ける間だけ受け付けるようにする */
@@ -179,15 +192,29 @@ static void block_interrupt(const target_t *t) {
 }
 
 /*
+ * 相手が main() の前であるか。ほかのプログラムが起動した子 (is_child) であれば、動き出すのを少し待つ。MSYS は、
+ * fork の途中の子が終わると警告を出してやり直すため、すぐに終わらせると、親の後始末の出力に混ざってしまう。
+ */
+static int has_not_started(HANDLE process, uint64_t peb, int is_child) {
+    enum { START_LIMIT_MS = 100 };
+    ULONGLONG deadline = GetTickCount64() + START_LIMIT_MS;
+    while (wzsh_is_initializing(process, peb)) {
+        if (!is_child || GetTickCount64() >= deadline) return 1;
+        Sleep(1);
+    }
+    return 0;
+}
+
+/*
  * 相手 1 つへ通知を始める。通知を渡せない相手は、その場で終わらせる。
  * main() の前の相手には失うものが無い。cmd.exe は後始末を書く手段を持たず、バッチファイルでは Ctrl-C を受けると
  * 「終了しますか」と端末に尋ねて待ち続けるため、INT では直接終わらせる。
  */
-static void start_notifying(target_t *t, int sig) {
+static void start_notifying(target_t *t, int sig, int is_child) {
     wchar_t msys_kill[WZSH_PATH_CHARS];
     LPTHREAD_START_ROUTINE routine = ctrl_routine();
     uint64_t peb = wzsh_peb_address(t->process);
-    int direct = !peb || wzsh_is_initializing(t->process, peb) || (sig == SIGINT && is_image(t->process, L"cmd.exe"));
+    int direct = !peb || has_not_started(t->process, peb, is_child) || (sig == SIGINT && is_image(t->process, L"cmd.exe"));
     if (!direct && find_msys_kill(t->process, msys_kill, WZSH_PATH_CHARS)) {
         t->is_msys = 1;
         t->main_thread = open_main_thread(t->process);
@@ -331,14 +358,14 @@ static void block_interrupts(const targets_t *t) {
 /* 全員へ届ける。t の所有権を受け取る */
 static void notify_targets(targets_t *t, int sig) {
     if (sig == SIGINT) AcquireSRWLockExclusive(&s_unblocking);
-    for (DWORD i = 0; i < t->count; i++) start_notifying(&t->items[i], sig);
+    for (DWORD i = 0; i < t->count; i++) start_notifying(&t->items[i], sig, i > 0);
     if (sig == SIGINT) {
         block_interrupts(t);
         ReleaseSRWLockExclusive(&s_unblocking);
     }
     ULONGLONG deadline = GetTickCount64() + MSYS_KILL_LIMIT_MS;
     for (DWORD i = 0; i < t->count; i++) {
-        if (t->items[i].msys_kill) finish_msys_kill(&t->items[i], deadline);
+        if (t->items[i].msys_kill) finish_msys_kill(&t->items[i], sig, deadline);
     }
     HANDLE watcher = NULL;
     if (sig != SIGINT) {

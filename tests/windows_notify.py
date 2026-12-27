@@ -204,6 +204,24 @@ $BASH_EXE -c 'trap "echo trap; exit 5" TERM; read x < $0' <(sleep 5) 2>/dev/null
     check(out, ["rc=0 1"] * 6 + ["trap", "rc=5"])
 
 
+def test_msys_forking(exe: Path) -> None:
+    """Git Bash が子を次々に起動している最中の TERM でも、fork の失敗の警告が出ずに trap が動くこと。"""
+    root = find_git()
+    if not root:
+        print("SKIP test_msys_forking: Git for Windows が無い")
+        return
+    script = r"""
+for i in {1..30}; do
+    $BASH_EXE -c 'PATH=/usr/bin; trap "echo T; exit 7" TERM; while :; do /usr/bin/true; done' > out 2>&1 &
+    sleep $(( 0.25 + i % 7 * 0.013 )); kill -TERM $!; wait $!
+    [[ $? == 7 && $(<out) == T ]] || { print bad; cat out }
+done
+print done
+"""
+    bash = (root / "usr/bin/bash.exe").as_posix()
+    check(run(exe, script, BASH_EXE=bash), ["done"])
+
+
 def test_default_action(exe: Path) -> None:
     """ハンドラの無い相手は、送ったシグナルで終わったことになること。32 ビットの相手と cmd.exe も含む。"""
     script = """
