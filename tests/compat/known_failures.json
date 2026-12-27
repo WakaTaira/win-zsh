@@ -1,5 +1,4 @@
 {
-  "daemon_native_cleanup": "外部プログラムへの INT が即座の強制終了になる (#1)",
   "io_mkfifo": "ファイルとしての FIFO を作れない (#5)",
   "io_mkfifo_tokens": "ファイルとしての FIFO を作れない (#5)",
   "path_trailing_names": "末尾のピリオドと空白は Windows が取り除く (#8)",

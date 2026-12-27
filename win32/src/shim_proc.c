@@ -389,6 +389,7 @@ static void publish_exit(DWORD exit_code) {
         slot->stime_100ns = stm;
         if (!slot->term_sig && wzsh_exits_by_interrupt(slot)) slot->term_sig = SIGINT;
         mark_slot_exited(slot, exit_code);
+        wzsh_interrupt_note_early_exit(slot);
         wzsh_proc_slot_t *parent = wzsh_shm_find_proc(slot->ppid);
         if (parent && slot->ppid > 1) {
             parent->pending_sigs |= (1ULL << SIGCHLD);
@@ -1354,6 +1355,21 @@ void wzsh_close_fds_while_waiting(void) {
 }
 
 /*
+ * 外部プログラムを終わらせたシグナルを記録し、終了コードに反映して返す。limit_sig は、資源制限を超えたときのシグナルである。
+ * 制御イベントによる終了コードはどれも同じであるため、最後に届けたシグナルで終わったものとする。
+ */
+static DWORD settle_program_exit(wzsh_proc_slot_t *slot, DWORD exit_code, int limit_sig) {
+    int sig = limit_sig;
+    if (!g_shm) return sig ? 128 + (DWORD)sig : exit_code;
+    wzsh_shm_lock();
+    int known = slot && slot->pid == g_my_pid;
+    if (!sig && known && !slot->term_sig && exit_code == EXIT_BY_CONSOLE_EVENT) sig = slot->notified_sig;
+    if (sig && known) slot->term_sig = sig;
+    wzsh_shm_unlock();
+    return sig ? 128 + (DWORD)sig : exit_code;
+}
+
+/*
  * 外部プロセスを走らせ、その終了をもって自身も終了する (Win32 には exec が無いため、
  * クローンされた zsh 自身がラッパとして残り、PID と終了状態を代表する)。
  */
@@ -1369,6 +1385,8 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawn
         slot->exec_job = (uint64_t)(uintptr_t)spawned->job;
         slot->exec_new_group = (int)hdr->new_group;
         slot->interrupted_at = 0;
+        slot->held_sigs = 0;
+        slot->notified_sig = 0;
         slot->exec_is_shell = 0;
         slot->caught_sigs = 0;
         /* 入力待ちの間に動いたトラップからの exec では、待ち終えた記録が付かない */
@@ -1396,12 +1414,7 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawn
     DWORD exit_code = 0;
     GetExitCodeProcess(hChild, &exit_code);
     WZSH_TRACE("exec-end", "win32_pid=%lu win32_code=0x%lx", (unsigned long)GetProcessId(hChild), (unsigned long)exit_code);
-    if (limit_sig) {
-        exit_code = 128 + (DWORD)limit_sig;
-        wzsh_shm_lock();
-        if (slot && slot->pid == g_my_pid) slot->term_sig = limit_sig;
-        wzsh_shm_unlock();
-    }
+    exit_code = settle_program_exit(slot, exit_code, limit_sig);
     if (!hWhole || !add_job_times(hWhole, &s_children_utime, &s_children_stime)) {
         add_process_times(hChild, &s_children_utime, &s_children_stime);
     }

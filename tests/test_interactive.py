@@ -191,6 +191,28 @@ def test_ctrl_c_with_traps(s: Session) -> None:
     expect(s, r"CAUGHT.*" + PROMPT, 3)
 
 
+def test_ctrl_c_with_resumed_job(s: Session) -> None:
+    """止めてから bg で再開したプログラムが Ctrl-C で終わっても、前面への次の Ctrl-C が捨てられないこと。"""
+    for _ in range(2):
+        enter(s, "ping -n 60 127.0.0.1 >/dev/null; print woke", "ping")
+        time.sleep(1)
+        s.mark()
+        s.send("\x1a")
+        expect(s, "suspended.*" + PROMPT)
+        run(s, "bg >/dev/null; print resumed", r"\nresumed")
+        enter(
+            s,
+            "(n=0; trap '(( n++ ))' INT; print RE''ADY; typeset -F SECONDS; "
+            "stop=$(( SECONDS + 1.5 )); while (( SECONDS < stop )) { : }; print count=$n)",
+            "READY",
+        )
+        time.sleep(0.3)
+        s.send("\x03")
+        time.sleep(0.1)
+        s.send("\x03")
+        expect(s, r"\ncount=2\b.*" + PROMPT)
+
+
 def test_handled_ctrl_c_keeps_status(s: Session) -> None:
     """Ctrl-C を自分で処理して終わるプログラムの終了コードが、起動した直後でも、そのまま伝わること。"""
     script = AREA / "handled.py"

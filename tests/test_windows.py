@@ -34,6 +34,7 @@ import windows_broker
 import windows_build
 import windows_clipboard
 import windows_close
+import windows_notify
 import windows_trace
 import windows_watch
 from offscreen import ensure_offscreen
@@ -973,6 +974,11 @@ def run_script(module: ModuleType, exe: Path) -> None:
 def test_folder_watch(exe: Path) -> None:
     """zsh/win/watch (tests/windows_watch.py)。"""
     run_script(windows_watch, exe)
+
+
+def test_program_signals(exe: Path) -> None:
+    """外部プログラムへの INT・HUP・TERM (tests/windows_notify.py)。"""
+    run_script(windows_notify, exe)
 
 
 def test_trace_log(exe: Path) -> None:

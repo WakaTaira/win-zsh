@@ -6,6 +6,8 @@
  */
 #include "winzsh_socket_rpc.h"
 
+int g_is_broker = 0;
+
 #define WZSH_CONSOLE_IN_SENTINEL  0xFFFFFFFFFFFFFFFEULL
 #define WZSH_CONSOLE_OUT_SENTINEL 0xFFFFFFFFFFFFFFFFULL
 
@@ -31,6 +33,7 @@ static DWORD WINAPI sentinel_watcher_thread(LPVOID param) {
     }
     CloseHandle(hSentRead);
     wzsh_follow_drain();
+    wzsh_notify_drain();
     ExitProcess(0);
     return 0;
 }
@@ -189,8 +192,31 @@ static DWORD suspend_or_resume_job(HANDLE hJob, BOOL suspend) {
     return 0;
 }
 
+/* key の Job を複製して返す。無ければ NULL を返す */
+static HANDLE duplicate_job(DWORD key) {
+    HANDLE job = NULL;
+    EnterCriticalSection(&s_jobs_lock);
+    for (int i = 0; i < s_jobs_cap && !job; i++) {
+        if (!s_jobs[i].hJob || s_jobs[i].key != key) continue;
+        DuplicateHandle(GetCurrentProcess(), s_jobs[i].hJob, GetCurrentProcess(), &job, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    }
+    LeaveCriticalSection(&s_jobs_lock);
+    return job;
+}
+
+/* key の Job の全員へ制御イベントを届ける。相手のハンドラを待つことがあるため、登録表のロックは握らない */
+static DWORD notify_registered_job(DWORD key, int sig) {
+    HANDLE job = duplicate_job(key);
+    if (!job) return ERROR_NOT_FOUND;
+    DWORD err = wzsh_notify_job(job, sig);
+    CloseHandle(job);
+    return err;
+}
+
 /* key の Job に属する全プロセスへ一時停止・再開・強制終了を適用する */
 static DWORD apply_job_operation(DWORD key, uint32_t op, int sig) {
+    if (op == WZSH_BROKER_REQ_NOTIFY) return notify_registered_job(key, sig);
+    if (op == WZSH_BROKER_REQ_NOTIFY_PID) return wzsh_notify_process(key, sig);
     DWORD err = ERROR_NOT_FOUND;
     EnterCriticalSection(&s_jobs_lock);
     for (int i = 0; i < s_jobs_cap; i++) {
@@ -572,6 +598,7 @@ static void take_over_programs(void) {
 
 /* Spawn Broker メインループ */
 int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
+    g_is_broker = 1;
     /*
      * 「Ctrl-C を無視する」設定は起動したコマンドへ継承されるため、親から受け継いでいても解除する。
      * 解除した瞬間の Ctrl-C で終了しないよう、自分のハンドラを先に登録する。
@@ -615,7 +642,7 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
     return 1;
 }
 
-/* Broker へ Job 単位の制御操作 (KILL/SUSPEND/RESUME) を要求する */
+/* Broker へ Job 単位の制御操作 (KILL/SUSPEND/RESUME/NOTIFY) を要求する */
 int wzsh_broker_call_job_op(uint32_t op, DWORD job_key, int sig) {
     HANDLE hPipe = wzsh_broker_connect();
     if (hPipe == INVALID_HANDLE_VALUE) return -1;

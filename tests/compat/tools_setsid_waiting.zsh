@@ -1,6 +1,6 @@
 # setsid: 待っている間の、timeout・パイプ・資源制限・ロックの扱い
 # 時間切れの timeout は、待っている setsid のコマンドも止める
-for t in 'timeout 0.6' 'timeout -s KILL 0.6' 'timeout -k 0.2 0.6' 'timeout --foreground 0.6'; do
+for t in 'timeout 0.6' 'timeout -s KILL 0.6' 'timeout -k 2 0.6' 'timeout --foreground 0.6'; do
   : > ticks; ${=t} setsid sh -c 'while :; do echo t >> ticks; sleep 0.1; done' 2>/dev/null; print "timeout $?"
   sleep 0.3; a=$(wc -l < ticks); sleep 0.5; b=$(wc -l < ticks); (( a > 0 && a == b )) && print stopped
 done

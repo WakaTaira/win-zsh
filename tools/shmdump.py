@@ -57,6 +57,8 @@ class Slot(C.Structure):
         ("ctty_read", C.c_uint64),
         ("ctty_write", C.c_uint64),
         ("hangup_delivered", W.LONG),
+        ("held", C.c_uint64),
+        ("notified_sig", C.c_int),
         ("awaits_session", W.LONG),
     ]
 
@@ -125,6 +127,8 @@ class Shm(C.Structure):
         ("console_closing", W.LONG),
         ("termination_forwarded", W.LONG),
         ("hangup_seq", W.LONG),
+        ("early_exit_pgid", W.DWORD),
+        ("early_exit_at", C.c_uint64),
         ("last_interrupt", C.c_int64),
         ("console_tio_ready", C.c_int),
         ("console_tio", Termios),

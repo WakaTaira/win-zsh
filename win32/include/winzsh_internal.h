@@ -184,6 +184,8 @@ typedef struct {
     volatile uint64_t ctty_read;    /* 上記の擬似端末のスレーブ側 */
     volatile uint64_t ctty_write;
     volatile LONG hangup_delivered; /* 終了を求める通知を受け取った */
+    volatile uint64_t held_sigs;    /* 停止中の外部プログラムへ届いたシグナル。再開したときに届ける */
+    volatile int notified_sig;      /* 外部プログラムへ制御イベントとして届けた、最後のシグナル (無ければ 0) */
     volatile LONG awaits_session;   /* 別のセッションで動くコマンドを待つ setsid。グループは異なるが、timeout の対象に含める */
 } wzsh_proc_slot_t;
 
@@ -224,6 +226,8 @@ typedef struct {
     volatile LONG console_closing;  /* 端末が閉じられた、または閉じられようとしている */
     volatile LONG termination_forwarded; /* 終了を求める通知を、fork した子へ伝え終えた */
     volatile LONG hangup_seq;       /* 上記の時点の fifo_seq。それより後に生まれた zsh には伝えない */
+    volatile DWORD early_exit_pgid; /* Ctrl-C が配られる前に、それで終わった外部プログラムのグループ (無ければ 0) */
+    uint64_t early_exit_at;         /* 上記を記録した時刻 (GetTickCount64) */
     volatile LONG64 last_interrupt; /* 最後に端末の Ctrl-C が届いた時刻 (GetTickCount64) */
     volatile int console_tio_ready; /* console_tio を初期化済み */
     struct termios console_tio;     /* コンソールの端末設定。同じ端末を使う全 zsh プロセスが共有する */
@@ -254,6 +258,8 @@ typedef enum {
     WZSH_BROKER_REQ_KILL    = 2,
     WZSH_BROKER_REQ_SUSPEND = 3,
     WZSH_BROKER_REQ_RESUME  = 4,
+    WZSH_BROKER_REQ_NOTIFY  = 6,    /* Job の全員へ、シグナルに当たる制御イベントを届ける (shim_notify.c) */
+    WZSH_BROKER_REQ_NOTIFY_PID = 7, /* 同じことを、job_key に入れた PID のプロセス 1 つへ行う */
     WZSH_BROKER_REQ_LOGINS  = 5,    /* 応答は shim_logins.c が送る */
     WZSH_BROKER_REQ_SOCKET  = 64    /* 続けて wzsh_socket_req_t を送る (winzsh_socket_rpc.h) */
 } wzsh_broker_op_t;
@@ -313,6 +319,7 @@ extern wzsh_proc_slot_t *g_my_slot;
 extern DWORD g_my_ppid;
 extern DWORD g_my_pgid;
 extern int g_is_forked_child;
+extern int g_is_broker;             /* Spawn Broker として動いている */
 extern wchar_t g_self_exe_w[MAX_PATH];
 extern char g_self_exe_posix[MAX_PATH * 3];
 extern char g_share_functions_posix[MAX_PATH * 3];
@@ -346,6 +353,7 @@ int wzsh_slot_is_shell(const wzsh_proc_slot_t *s);
 void wzsh_forward_console_interrupt(uint64_t pressed_at);
 void wzsh_interrupt_note_program_end(HANDLE child, HANDLE job, const wchar_t *path);
 int wzsh_exits_by_interrupt(const wzsh_proc_slot_t *slot);
+void wzsh_interrupt_note_early_exit(const wzsh_proc_slot_t *slot);
 void wzsh_interrupt_before_fork(void);
 void wzsh_interrupt_share_with_child(wzsh_proc_slot_t *child);
 void wzsh_interrupt_init_forked_child(void);
@@ -400,6 +408,15 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val);
 int wzsh_broker_call_job_op(uint32_t op, DWORD job_key, int sig);
 int wzsh_is_shell_path(const wchar_t *path);
 
+/* --- 外部プログラムへの INT・HUP・TERM (shim_notify.c) --- */
+int wzsh_signal_is_notifiable(int sig);
+DWORD wzsh_notify_process(DWORD pid, int sig);
+DWORD wzsh_notify_job(HANDLE job, int sig);
+int wzsh_read_remote(HANDLE process, uint64_t address, void *out, SIZE_T size);
+int wzsh_is_initializing(HANDLE process, uint64_t peb);
+uint64_t wzsh_peb_address(HANDLE process);
+uint64_t wzsh_console_flags_address(HANDLE process, uint64_t peb);
+
 #define EXIT_BY_CONSOLE_EVENT 0xC000013AU   /* STATUS_CONTROL_C_EXIT。Ctrl-C と、端末が閉じられたことによる終了 */
 void wzsh_console_settle_exit_reason(DWORD exit_code);
 
@@ -432,6 +449,7 @@ void wzsh_hangup_stopped_children(void);
 /* --- 強制終了された exec ラッパの後始末 (shim_follow.c) --- */
 void wzsh_follow_wrapper(HANDLE wrapper, HANDLE child, DWORD job_key, int child_is_shell);
 void wzsh_follow_drain(void);
+void wzsh_notify_drain(void);
 
 /* --- 起動先の種類 (shim_msys.c) --- */
 typedef enum {

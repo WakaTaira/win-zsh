@@ -539,10 +539,10 @@ static void suspend_or_resume_win32_pid(DWORD target_pid, int do_suspend) {
     CloseHandle(hProc);
 }
 
-static void terminate_win32_pid(DWORD target_pid, int sig) {
+static void terminate_win32_pid(DWORD target_pid, UINT code) {
     HANDLE hProc = wzsh_open_process(PROCESS_TERMINATE, target_pid);
     if (!hProc) return;
-    TerminateProcess(hProc, 128 + (UINT)sig);
+    TerminateProcess(hProc, code);
     CloseHandle(hProc);
 }
 
@@ -562,7 +562,9 @@ static int signal_native_process(DWORD target_pid, int sig) {
     } else if (alive && sig == SIGCONT) {
         g_NtResumeProcess(hProc);
     } else if (alive && sig != 0 && !(DEFAULT_IGNORED_SIGS & SIGBIT(sig))) {
-        TerminateProcess(hProc, 128 + (UINT)sig);
+        /* ハンドルを開いている間は、PID が別のプロセスを指すことはない */
+        int notified = wzsh_signal_is_notifiable(sig) && wzsh_broker_call_job_op(WZSH_BROKER_REQ_NOTIFY_PID, target_pid, sig) == 0;
+        if (!notified) TerminateProcess(hProc, 128 + (UINT)sig);
     }
     CloseHandle(hProc);
     if (!alive) errno = ESRCH;
@@ -574,6 +576,7 @@ typedef struct {
     int self_stop;          /* 自分自身を停止する */
     uint32_t job_op;        /* 外部プログラムの Job への操作 (0 = なし) */
     DWORD exec_pid;         /* 上記の対象実 PID */
+    uint64_t held_sigs;     /* 停止中に届いていて、再開した後に届けるシグナル */
     DWORD notify_parent;    /* SIGCHLD を知らせる親 */
     int notify_target;      /* 対象のシグナルイベントを起こす */
 } signal_effect_t;
@@ -619,11 +622,30 @@ static void continue_slot(wzsh_proc_slot_t *slot, signal_effect_t *fx) {
             slot->suspended_pid = 0;
         } else if (!wzsh_slot_is_shell(slot)) {
             fx->job_op = WZSH_BROKER_REQ_RESUME;
+            fx->held_sigs = slot->held_sigs;
+            slot->held_sigs = 0;
         }
         flag_parent(slot, fx);
     }
     if (slot->caught_sigs & SIGBIT(SIGCONT)) slot->pending_sigs |= SIGBIT(SIGCONT);
     fx->notify_target = 1;
+}
+
+/*
+ * 外部プログラムを終わらせるシグナルを適用する（ロック保持前提）。INT・HUP・TERM は、相手が後始末をしたり、
+ * 無視したりできる。何のシグナルで終わったかは、終わった時点で終了コードから決める (settle_program_exit)。
+ */
+static void signal_program(wzsh_proc_slot_t *slot, int sig, signal_effect_t *fx) {
+    if (DEFAULT_IGNORED_SIGS & SIGBIT(sig)) return;
+    if (slot->state == WZSH_PROC_STOPPED && sig != SIGKILL) {
+        slot->held_sigs |= SIGBIT(sig);
+    } else if (wzsh_signal_is_notifiable(sig)) {
+        slot->notified_sig = sig;
+        fx->job_op = WZSH_BROKER_REQ_NOTIFY;
+    } else {
+        slot->term_sig = sig;
+        fx->job_op = WZSH_BROKER_REQ_KILL;
+    }
 }
 
 /* シグナルの作用を共有メモリへ反映し、残りの操作を fx へ書き出す（ロック保持前提） */
@@ -636,13 +658,11 @@ static void apply_signal_to_slot(wzsh_proc_slot_t *slot, int sig, signal_effect_
     } else if (is_stop_signal(sig) && !(slot->caught_sigs & SIGBIT(sig))) {
         stop_slot(slot, sig, fx);
     } else if (!wzsh_slot_is_shell(slot)) {
-        if (DEFAULT_IGNORED_SIGS & SIGBIT(sig)) return;
-        slot->term_sig = sig;
-        fx->job_op = WZSH_BROKER_REQ_KILL;
+        signal_program(slot, sig, fx);
     } else if (sig == SIGKILL) {
         slot->term_sig = SIGKILL;
         if (slot->pid != g_my_pid) {
-            terminate_win32_pid(slot->exec_is_shell ? slot->win32_exec_pid : slot->pid, sig);
+            terminate_win32_pid(slot->exec_is_shell ? slot->win32_exec_pid : slot->pid, 128 + SIGKILL);
         }
     } else {
         slot->pending_sigs |= SIGBIT(sig);
@@ -654,7 +674,9 @@ static void apply_signal_to_slot(wzsh_proc_slot_t *slot, int sig, signal_effect_
 static void apply_job_effect(DWORD job_key, const signal_effect_t *fx, int sig) {
     if (wzsh_broker_call_job_op(fx->job_op, job_key, sig) == 0) return;
     if (fx->job_op == WZSH_BROKER_REQ_KILL) {
-        terminate_win32_pid(fx->exec_pid, sig);
+        terminate_win32_pid(fx->exec_pid, 128 + (UINT)sig);
+    } else if (fx->job_op == WZSH_BROKER_REQ_NOTIFY) {
+        terminate_win32_pid(fx->exec_pid, EXIT_BY_CONSOLE_EVENT);
     } else {
         suspend_or_resume_win32_pid(fx->exec_pid, fx->job_op == WZSH_BROKER_REQ_SUSPEND);
     }
@@ -675,6 +697,9 @@ int wzsh_signal_session_process(DWORD target_pid, int sig) {
     if (!slot) return 0;
 
     if (fx.job_op) apply_job_effect(target_pid, &fx, sig);
+    for (int held = 1; held < NSIG; held++) {
+        if (fx.held_sigs & SIGBIT(held)) wzsh_signal_session_process(target_pid, held);
+    }
     if (fx.notify_target) {
         wzsh_notify_pid_event(target_pid);
         if (target_pid != g_my_pid) wzsh_interrupt_pipe_write(target_pid);

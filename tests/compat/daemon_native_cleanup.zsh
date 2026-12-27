@@ -10,7 +10,8 @@ P
 PY=${commands[python]:-${commands[python3]}}
 [[ -n $PY ]] || { print nopython; exit }
 setopt monitor
-$PY s.py & p=$!
+# ジョブの番号の表示を捨てる
+{ $PY s.py & } >/dev/null; p=$!
 while [[ ! -e up ]]; do sleep 0.05; done; sleep 0.3
 kill -INT $p; wait $p; print rc=$?
 [[ -e clean ]] && cat clean || print NOT-CLEANED
