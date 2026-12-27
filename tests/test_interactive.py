@@ -590,6 +590,23 @@ def test_read_timeout_with_partial_line(s: Session) -> None:
     expect(s, r"\ngot=日本語.*" + PROMPT)
 
 
+def test_typing_while_line_is_handed_over(s: Session) -> None:
+    """打ちかけの行を子から次に読む側へ渡している最中に打っても、文字の順序が変わらないこと。"""
+    keys = "abcdefghijklmnopqrstuvwxyz" * 3
+    for _ in range(12):
+        s.mark()
+        s.send(
+            "print go; repeat 8 ( read -t 0.05 x ); print rea''dy; read y; print -r -- got=$y.\r"
+        )
+        expect(s, r"\ngo")
+        for key in keys:
+            s.send(key)
+            time.sleep(0.004)
+        expect(s, "ready")
+        s.send("\r")
+        expect(s, rf"got={keys}\..*" + PROMPT)
+
+
 LEFT, RIGHT, HOME, END, DELETE = "\x1b[D", "\x1b[C", "\x1b[H", "\x1b[F", "\x1b[3~"
 LINE_EDITS = {
     "a日😀b\x7f\x7f\x7fz": "az",

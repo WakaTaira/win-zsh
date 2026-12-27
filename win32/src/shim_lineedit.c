@@ -521,23 +521,14 @@ static void erase_echo(void) {
 
 /*
  * 打ちかけの行を端末へ返す。fork や終了の前に呼び、子や親のシェル、外部プログラムが続きを受け取れるようにする。
- * 表示も消し、次に読む側が表示し直す。まだ読んでいない入力より前へ入れるため、いったん全部を取り出す。
+ * 表示も消し、次に読む側が表示し直す。
  */
 void wzsh_lineedit_return_input(void) {
-    DWORD queued = 0, got = 0;
     if (s_len == 0) return;
-    HANDLE hIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                             NULL, OPEN_EXISTING, 0, NULL);
-    if (hIn == INVALID_HANDLE_VALUE) return;
-    GetNumberOfConsoleInputEvents(hIn, &queued);
-    INPUT_RECORD *records = (INPUT_RECORD *)malloc((s_len * 2 + queued) * sizeof(INPUT_RECORD));
-    if (records) {
-        if (s_echo) erase_echo();
-        DWORD n = line_to_records(records);
-        if (queued) wzsh_read_console_nowait(hIn, records + n, queued, &got);
-        wzsh_write_console_input(records, n + got);
-        free(records);
-        s_len = s_cur = 0;
-    }
-    CloseHandle(hIn);
+    INPUT_RECORD *records = (INPUT_RECORD *)malloc(s_len * 2 * sizeof(INPUT_RECORD));
+    if (!records) return;
+    if (s_echo) erase_echo();
+    wzsh_prepend_console_input(records, line_to_records(records));
+    free(records);
+    s_len = s_cur = 0;
 }

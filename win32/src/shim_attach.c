@@ -80,12 +80,20 @@ void wzsh_attach_console_of(DWORD parent_real_pid) {
     enter_console(candidates, 2);
 }
 
-static BOOL write_to_current_console(const INPUT_RECORD *records, DWORD count) {
+typedef BOOL (WINAPI *write_input_t)(HANDLE, const INPUT_RECORD *, DWORD, DWORD *);
+
+/*
+ * まだ読まれていない入力より前へ書き込む。WriteConsoleInputVDMW は、conhost の中で 1 度に先頭へ差し込む。
+ * 読み取ってから並べ直して書く方法では、その間に届いたキーが前に残り、順序が入れ替わる。
+ */
+static BOOL prepend_to_current_console(const INPUT_RECORD *records, DWORD count) {
     DWORD written = 0;
+    write_input_t prepend = (write_input_t)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "WriteConsoleInputVDMW");
+    if (!prepend) prepend = WriteConsoleInputW;
     HANDLE input = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                NULL, OPEN_EXISTING, 0, NULL);
     if (input == INVALID_HANDLE_VALUE) return FALSE;
-    BOOL ok = WriteConsoleInputW(input, records, count, &written);
+    BOOL ok = prepend(input, records, count, &written);
     DWORD error = GetLastError();
     CloseHandle(input);
     SetLastError(error);
@@ -93,12 +101,12 @@ static BOOL write_to_current_console(const INPUT_RECORD *records, DWORD count) {
 }
 
 /*
- * 入力をコンソールへ書き戻す。conhost は、接続の時点で開けなかったプロセスには入力の書き込みを許さない。
+ * 入力をコンソールの先頭へ書き戻す。conhost は、接続の時点で開けなかったプロセスには入力の書き込みを許さない。
  * 断られた場合は、書く間だけ、開ける状態で接続し直す。
  */
-void wzsh_write_console_input(const INPUT_RECORD *records, DWORD count) {
+void wzsh_prepend_console_input(const INPUT_RECORD *records, DWORD count) {
     DWORD peers[MAX_PEERS];
-    if (write_to_current_console(records, count) || GetLastError() != ERROR_ACCESS_DENIED) return;
+    if (prepend_to_current_console(records, count) || GetLastError() != ERROR_ACCESS_DENIED) return;
     if (!g_closed || !g_is_forked_child) return;
     DWORD found = GetConsoleProcessList(peers, MAX_PEERS);
     if (found < 2 || found > MAX_PEERS) {       /* 自分だけなら読む相手がいない。多すぎると一覧は返らない */
@@ -108,7 +116,7 @@ void wzsh_write_console_input(const INPUT_RECORD *records, DWORD count) {
     if (!found) return;
     leave_console();
     if (attach_to_first(peers, found)) {
-        write_to_current_console(records, count);
+        prepend_to_current_console(records, count);
         FreeConsole();
     }
     enter_console(peers, found);

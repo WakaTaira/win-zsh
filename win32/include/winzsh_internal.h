@@ -93,7 +93,7 @@ void wzsh_clone_release_stale_locks(void);
 /* fork した子のコンソールへの接続 (shim_attach.c) */
 void wzsh_attach_init(void);
 void wzsh_attach_console_of(DWORD parent_real_pid);
-void wzsh_write_console_input(const INPUT_RECORD *records, DWORD count);
+void wzsh_prepend_console_input(const INPUT_RECORD *records, DWORD count);
 HANDLE wzsh_open_process(DWORD access, DWORD pid);
 
 /* --- ファイルディスクリプタ・メタデータ --- */
