@@ -116,8 +116,10 @@ while zfswatch -u $fd -t 1; do print -r -- "$reply"; done
 
 def test_special_names(exe: Path) -> None:
     """Windows で使えない文字を含む名前を、元の名前で受け取れること。"""
+    # PATH にある mkdir は、Windows 製だとこの名前のフォルダを作れない
     script = """
-mkdir w/dir:1; zfswatch -w 1 -r -v fd w w/dir:1; print x > 'w/a?b:c'; print y > 'w/dir:1/e*'; zfswatch -u $fd
+zmodload -F zsh/files b:zf_mkdir
+zf_mkdir w/dir:1; zfswatch -w 1 -r -v fd w w/dir:1; print x > 'w/a?b:c'; print y > 'w/dir:1/e*'; zfswatch -u $fd
 print -rl -- ${(ou)${(M)reply:#w/*}}
 """
     check(run(exe, script), ["w/a?b:c", "w/dir:1/e*"])
