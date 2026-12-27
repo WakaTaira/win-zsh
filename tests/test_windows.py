@@ -1070,6 +1070,20 @@ def test_msys_device_arguments(exe: Path) -> None:
         check(os.listdir(work), [])
 
 
+def test_null_device_argument(exe: Path) -> None:
+    """引数の /dev/null が、MSYS 製にはそのまま、ネイティブ製には NUL として渡り、どちらも実ファイルを作らないこと。"""
+    script = r"""cd $D; print x | $BIN/tee.exe /dev/null; print st=$?
+    $BIN/printf.exe '%s\n' /dev/null; $BIN/sh.exe -c 'echo y > "$1"; cat "$1"; echo "$1"' sh /dev/null
+    $PY -c $W /dev/null; $PY -c 'import sys;print(sys.argv[1])' /dev/null
+    print left *(N); $BIN/rm.exe -f ./*(N)
+    """
+    with work_dir() as work:
+        msys = test_compat.find_msys_bin().as_posix()
+        done = zsh(exe, "-fc", script, D=work, BIN=msys, W=WRITE_ARG)
+        expected = "x st=0 /dev/null /dev/null NUL left"
+        check((done.stdout.split(), done.stderr), (expected.split(), ""))
+
+
 def test_stopped_job_ends_with_shell(exe: Path) -> None:
     """止めた子を残して終わると、同じグループの子も、再開して終わること。"""
     script = "ping -n 30 127.0.0.1 >/dev/null & sleep 0.5; kill -STOP $!; print $!"

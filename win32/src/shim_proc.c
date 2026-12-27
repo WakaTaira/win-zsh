@@ -1120,11 +1120,12 @@ static void backslash_procsubst_paths(wchar_t *arg) {
 }
 
 /*
- * 外部 Win32 プログラム向けに、win-zsh だけが理解できる仮想パス引数 (/tmp/..., /dev/null, /dev/fd/N) を実パスへ変換する。
+ * 外部プログラム向けに、相手が理解できない仮想パス引数 (/tmp/..., /dev/null, /dev/fd/N) を実パスへ変換する。
+ * MSYS 製は自前の /dev/null を持ち、NUL を渡すと同じ名前の普通のファイルを作るため、/dev/null は変換しない。
  * 戻り値は free() で解放する。
  */
 static wchar_t *translate_arg(const char *arg, int is_shell, wzsh_exe_kind_t kind, int use_backslash) {
-    int is_null = strcmp(arg, "/dev/null") == 0;
+    int is_null = kind == WZSH_EXE_NATIVE && strcmp(arg, "/dev/null") == 0;
     int is_tmp = strcmp(arg, "/tmp") == 0 || strncmp(arg, "/tmp/", 5) == 0;
     if (is_shell) return wzsh_utf8_dup_wide(arg);
     wchar_t *fd_name;

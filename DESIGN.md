@@ -329,7 +329,7 @@ win-zsh/
 | `/c/...` 〜 `/z/...` | 実在するドライブの `C:/...` 〜 `Z:/...` |
 | `~`、`$HOME` | 環境変数 `HOME`。未設定時は `USERPROFILE`（ネスト起動で意図的に `unset` された場合を除く） |
 | `/tmp` | `%TEMP%`（`GetTempPathW`）。外部プログラムへの引数も `/tmp` または `/tmp/...` なら実パスへ変換する |
-| `/dev/null` | `NUL`。外部プログラムへの引数も、引数全体が `/dev/null` なら `NUL` に置き換える |
+| `/dev/null` | `NUL`。ネイティブ製プログラムへの引数も、引数全体が `/dev/null` なら `NUL` に置き換える。MSYS 製は `NUL` を普通のファイル名とみなすため、そのまま渡す |
 | `/dev/tty` | コンソール（`CONIN$` / `CONOUT$`）、または制御端末となっている `zpty` スレーブ |
 | `/dev/stdin`、`/dev/stdout`、`/dev/stderr`、`/dev/fd/N` | 該当する FD の複製（リダイレクト・条件式・外部プログラムの引数で使用可能。引数は全体が一致する場合） |
 | なし（`/dev/clipboard`、`/dev/clipboard/{text,png,html,files,formats}`） | Windows のクリップボード。リダイレクトと、外部プログラムの標準入出力・引数で使える |
