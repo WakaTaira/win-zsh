@@ -167,22 +167,27 @@ def test_ctrl_c_right_after_start(s: Session) -> None:
 def test_ctrl_c_with_traps(s: Session) -> None:
     """繰り返しの最中の Ctrl-C で、無視・捕捉・中断のそれぞれの指定が守られること。捕捉は 1 回押すごとに 1 度だけ動く。"""
     body = "C:/Windows/System32/cmd.exe /c exit"
-    cases = [
-        ("trap '' INT", "end=0"),
-        ("n=0; trap '(( n++ ))' INT", "end=10"),
-    ]
-    for trap, result in cases:
-        run(s, f"{trap}; print set", r"\nset")
-        s.mark()
-        # 回数で区切ると、速い PC では押し終わる前に終わってしまう
-        s.send(
-            "typeset -F SECONDS; stop=$((SECONDS + 4)); "
-            f"while (( SECONDS < stop )) {{ {body} }}; print end=$((n))\r"
-        )
-        for i in range(10):
-            time.sleep(0.21 + i * 0.007)
-            s.send("\x03")
-        expect(s, rf"\n{result}\b.*{PROMPT}", 20)
+    # 回数で区切ると、速い PC では押し終わる前に終わってしまう
+    loop = f"typeset -F SECONDS; stop=$((SECONDS + 4)); while (( SECONDS < stop )) {{ {body} }}; print end=$((n))\r"
+    run(s, "trap '' INT; print set", r"\nset")
+    s.mark()
+    s.send(loop)
+    for i in range(10):
+        time.sleep(0.21 + i * 0.007)
+        s.send("\x03")
+    expect(s, rf"\nend=0\b.*{PROMPT}", 20)
+
+    run(s, "n=0; trap '(( n++ )); print HIT$n.' INT; print set", r"\nset")
+    s.mark()
+    s.send(loop.replace("+ 4", "+ 8"))
+    time.sleep(0.3)
+    for i in range(10):
+        time.sleep(i * 0.02)
+        s.send("\x03")
+        # 処理される前に次を押すと 1 回にまとまるため、trap が動くのを待ってから押す
+        expect(s, rf"HIT{i + 1}\.", 5)
+    expect(s, rf"\nend=10\b.*{PROMPT}", 20)
+
     run(s, "trap 'print CAUGHT; return 1' INT; print set", r"\nset")
     s.mark()
     s.send(f"while :; do {body}; done\r")
