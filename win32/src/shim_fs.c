@@ -483,6 +483,13 @@ static void mark_unix_socket(const wchar_t *wpath, struct wzsh_stat *buf) {
     if ((int)reparse_tag_of(wpath) == TAG_AF_UNIX) buf->st_mode = S_IFSOCK | (buf->st_mode & 0777);
 }
 
+/* mkfifo で作った FIFO の目印であれば、st_mode と大きさに反映する */
+static void mark_fifo(const wchar_t *wpath, struct wzsh_stat *buf) {
+    if (!S_ISREG(buf->st_mode) || !wzsh_may_be_fifo_size((uint64_t)buf->st_size) || !wzsh_is_fifo_file(wpath)) return;
+    buf->st_mode = S_IFIFO | (buf->st_mode & 0666);
+    buf->st_size = 0;
+}
+
 /* リンク先が無い、またはたどれないことを表すエラーか */
 static int is_broken_link_error(DWORD err) {
     return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_CANT_RESOLVE_FILENAME ||
@@ -511,6 +518,7 @@ static int stat_without_open(wchar_t *wpath, size_t cap, int want_exec, struct w
     }
     if (found == WZSH_NAME_FOUND) {
         fill_stat_from_info(&info, want_exec ? wpath : NULL, 0, buf);
+        mark_fifo(wpath, buf);
         *rc = 0;
     }
     return found != WZSH_NAME_UNKNOWN;
@@ -602,6 +610,7 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
             if (len > 0) buf->st_size = len;
             else mark_unix_socket(wpath, buf);
         }
+        if (rc == 0) mark_fifo(wpath, buf);
         return rc;
     }
 

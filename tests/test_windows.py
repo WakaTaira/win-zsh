@@ -34,6 +34,7 @@ import windows_broker
 import windows_build
 import windows_clipboard
 import windows_close
+import windows_mkfifo
 import windows_notify
 import windows_trace
 import windows_watch
@@ -979,6 +980,11 @@ def test_folder_watch(exe: Path) -> None:
 def test_program_signals(exe: Path) -> None:
     """外部プログラムへの INT・HUP・TERM (tests/windows_notify.py)。"""
     run_script(windows_notify, exe)
+
+
+def test_fifo_files(exe: Path) -> None:
+    """mkfifo で作る FIFO (tests/windows_mkfifo.py)。"""
+    run_script(windows_mkfifo, exe)
 
 
 def test_trace_log(exe: Path) -> None:

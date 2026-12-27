@@ -12,6 +12,7 @@
 
 static struct builtin bintab[] = {
     TOOL("flock", bin_flock),
+    TOOL("mkfifo", bin_mkfifo),
     TOOL("pgrep", bin_pgrep),
     TOOL("pidof", bin_pidof),
     TOOL("pkill", bin_pgrep),

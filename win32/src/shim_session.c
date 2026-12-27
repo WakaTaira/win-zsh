@@ -96,7 +96,7 @@ int wzsh_session_signal(const wzsh_session_t *session, int sig) {
 void wzsh_session_release_fds(void) {
     /* コマンドに置き換わったのと同じく、flock のロックは終わるまで持ち続ける */
     wzsh_lock_keep_for_exec();
-    wzsh_close_fds_while_waiting();
+    wzsh_close_fds_while_waiting(1);
 }
 
 void wzsh_session_mark_waiting(void) {

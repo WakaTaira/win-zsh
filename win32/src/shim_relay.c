@@ -165,7 +165,7 @@ int wzsh_relay_start(const wchar_t *shm_name) {
 /* --- 送り手 (fork した子の中でも動くよう、パイプとファイルの操作だけで行う) --- */
 
 /* 接続先のパイプを作ったのが自分と同じ利用者 (または同じ権限の管理者) であるか */
-static int is_trusted_server(HANDLE pipe) {
+int wzsh_is_trusted_server(HANDLE pipe) {
     BYTE sd[512];
     DWORD need = 0;
     PSID owner = NULL;
@@ -227,7 +227,7 @@ static ask_result_t ask_broker(const wchar_t *leaf, const relay_request_t *req) 
     ask_result_t result = ASK_NO_ANSWER;
     relay_reply_t reply;
     DWORD n = 0;
-    if (!is_trusted_server(pipe)) {
+    if (!wzsh_is_trusted_server(pipe)) {
         result = ASK_DENIED;
     } else if (WriteFile(pipe, req, sizeof(*req), &n, NULL) && read_reply(pipe, &reply, deadline)) {
         result = reply.result == RELAY_DELIVERED ? ASK_DELIVERED

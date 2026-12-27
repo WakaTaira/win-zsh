@@ -93,7 +93,7 @@ static ssize_t socket_write_step(FILE *fp, int fd, const void *buf, size_t n) {
 static ssize_t write_step(FILE *fp, const void *buf, size_t n) {
     int fd = _fileno(fp);
     if (g_fd_meta[fd].type == WZSH_FD_SOCKET) return socket_write_step(fp, fd, buf, n);
-    ssize_t done = wzsh_pipe_write_once(fd, wzsh_fd_get_handle(fd), buf, n);
+    ssize_t done = wzsh_pipe_write_once(fd, wzsh_fd_write_handle(fd), buf, n);
     if (done < 0) {
         int err = errno;
         discard_buffer(fp);

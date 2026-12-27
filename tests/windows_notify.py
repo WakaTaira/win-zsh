@@ -179,14 +179,15 @@ cmd /c "rmdir link"
 
 
 def test_msys_blocked_on_pipe(exe: Path) -> None:
-    """`<(...)` の読み取りで止まった Git Bash 製も、TERM・HUP・INT で終わり、trap が動くこと。"""
+    """`<(...)` や引数の FIFO の読み取りで止まった Git Bash 製も、TERM・HUP・INT で終わり、trap が動くこと。"""
     root = find_git()
     if not root:
         print("SKIP test_msys_blocked_on_pipe: Git for Windows が無い")
         return
     script = r"""
+mkfifo p
 for s c in INT 130 HUP 129 TERM 143; do
-    for cmd in '$CAT <(sleep 5)'; do
+    for cmd in '$CAT <(sleep 5)' '$CAT p'; do
         eval "$cmd &"; sleep 0.7; t=$EPOCHREALTIME; kill -$s $!; wait $!
         print rc=$(( $? - c )) $(( EPOCHREALTIME - t < 3 ))
     done
@@ -200,7 +201,7 @@ $BASH_EXE -c 'trap "echo trap; exit 5" TERM; read x < $0' <(sleep 5) 2>/dev/null
         CAT=(bin_dir / "cat.exe").as_posix(),
         BASH_EXE=(bin_dir / "bash.exe").as_posix(),
     )
-    check(out, ["rc=0 1"] * 3 + ["trap", "rc=5"])
+    check(out, ["rc=0 1"] * 6 + ["trap", "rc=5"])
 
 
 def test_default_action(exe: Path) -> None:

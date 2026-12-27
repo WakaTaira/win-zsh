@@ -34,6 +34,7 @@ static DWORD WINAPI sentinel_watcher_thread(LPVOID param) {
     CloseHandle(hSentRead);
     wzsh_follow_drain();
     wzsh_notify_drain();
+    wzsh_fifo_host_drain();
     ExitProcess(0);
     return 0;
 }
@@ -534,7 +535,8 @@ static DWORD WINAPI serve_client_thread(LPVOID param) {
             if (hdr.console_lost) leave_console();
             receive_spawn_request(hPipe, &hdr, &resp, &hProcess);
         } else {
-            resp.win32_err = apply_job_operation(hdr.job_key, hdr.op, hdr.sig);
+            resp.win32_err = hdr.op == WZSH_BROKER_REQ_FIFO_HOST ? wzsh_fifo_host_start(hdr.app_path)
+                                                                 : apply_job_operation(hdr.job_key, hdr.op, hdr.sig);
         }
         /* 要求元は応答を待っているため、ここで開けば PID が別のプロセスを指すことはない */
         HANDLE hWrapper = hProcess ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
@@ -642,22 +644,34 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
     return 1;
 }
 
-/* Broker へ Job 単位の制御操作 (KILL/SUSPEND/RESUME/NOTIFY) を要求する */
-int wzsh_broker_call_job_op(uint32_t op, DWORD job_key, int sig) {
-    HANDLE hPipe = wzsh_broker_connect();
-    if (hPipe == INVALID_HANDLE_VALUE) return -1;
-
-    wzsh_broker_req_hdr_t hdr;
-    ZeroMemory(&hdr, sizeof(hdr));
-    hdr.op = op;
-    hdr.requester_pid = g_real_pid;
-    hdr.job_key = job_key;
-    hdr.sig = sig;
-
+/* 続きのやり取りが無い要求を Broker へ送る */
+static int call_simple(wzsh_broker_req_hdr_t *hdr) {
     DWORD w = 0, r = 0;
     wzsh_broker_resp_t resp = {0};
-    BOOL ok = WriteFile(hPipe, &hdr, sizeof(hdr), &w, NULL) &&
+    HANDLE hPipe = wzsh_broker_connect();
+    if (hPipe == INVALID_HANDLE_VALUE) return -1;
+    hdr->requester_pid = g_real_pid;
+    BOOL ok = WriteFile(hPipe, hdr, sizeof(*hdr), &w, NULL) &&
               ReadFile(hPipe, &resp, sizeof(resp), &r, NULL) && r == sizeof(resp);
     CloseHandle(hPipe);
     return (ok && resp.win32_err == 0) ? 0 : -1;
+}
+
+/* Broker へ Job 単位の制御操作 (KILL/SUSPEND/RESUME/NOTIFY) を要求する */
+int wzsh_broker_call_job_op(uint32_t op, DWORD job_key, int sig) {
+    wzsh_broker_req_hdr_t hdr;
+    ZeroMemory(&hdr, sizeof(hdr));
+    hdr.op = op;
+    hdr.job_key = job_key;
+    hdr.sig = sig;
+    return call_simple(&hdr);
+}
+
+/* 自分の Broker に、name で待ち受ける FIFO の世話を引き受けさせる */
+int wzsh_broker_call_fifo_host(const wchar_t *name) {
+    wzsh_broker_req_hdr_t hdr;
+    ZeroMemory(&hdr, sizeof(hdr));
+    hdr.op = WZSH_BROKER_REQ_FIFO_HOST;
+    wcsncpy(hdr.app_path, name, WZSH_PATH_CHARS - 1);
+    return call_simple(&hdr);
 }

@@ -861,7 +861,7 @@ static uint64_t encode_fd_for_broker(int fd) {
     if (g_fd_meta[fd].type == WZSH_FD_CONSOLE_OUT) {
         return WZSH_CONSOLE_OUT_SENTINEL;
     }
-    HANDLE h = wzsh_fd_get_handle(fd);
+    HANDLE h = fd == 1 || fd == 2 ? wzsh_fd_write_handle(fd) : wzsh_fd_get_handle(fd);
     if (!h || h == INVALID_HANDLE_VALUE) return 0;
     return (uint64_t)(uintptr_t)h;
 }
@@ -1340,16 +1340,18 @@ HANDLE wzsh_spawn_helper(wchar_t *cmdline, HANDLE hIn, HANDLE hOut) {
 }
 
 /*
- * パイプの相手に EOF / SIGPIPE が即座に伝わるよう、待つ側の FD をすべて閉じる。例外は次の 2 つである。
+ * パイプの相手に EOF / SIGPIPE が即座に伝わるよう、待つ側の FD をすべて閉じる。例外は次の 3 つである。
  * クリップボードを使う場合は、終了後の反映とその失敗の報告に要る FD を残す。
  * ソケットは、外部プログラムが最後の持ち主として終了すると接続が RST で切れるため、
  * プログラムの終了まで持ち続け、自身の終了処理 (wzsh_socket_close_all) で閉じる。
+ * 両用で開いた FIFO (cmd <>p) は、外部プログラムへ片方の端しか渡せない。もう片方を代わりに持ち続けないと、
+ * 書き手がまだ来ていないのに、読み取りが終わりになる。子の zsh (runs_shell) には両端が渡る。
  */
-void wzsh_close_fds_while_waiting(void) {
+void wzsh_close_fds_while_waiting(int runs_shell) {
     int keep_stderr = wzsh_clipboard_has_writer() || wzsh_clipboard_has_args();
     for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
         if (wzsh_clipboard_is_writer(fd) || (fd == 2 && keep_stderr)) continue;
-        int keep = g_fd_meta[fd].type == WZSH_FD_SOCKET && !g_fd_meta[fd].cloexec;
+        int keep = (g_fd_meta[fd].type == WZSH_FD_SOCKET || (g_fd_meta[fd].fifo_write && !runs_shell)) && !g_fd_meta[fd].cloexec;
         if (g_fd_meta[fd].type != WZSH_FD_NONE && !keep) wzsh_close(fd);
     }
 }
@@ -1402,7 +1404,7 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawn
     }
 
     wzsh_lock_keep_for_exec();
-    wzsh_close_fds_while_waiting();
+    wzsh_close_fds_while_waiting(_wcsicmp(hdr->app_path, g_self_exe_w) == 0);
 
     wzsh_stack_release_unused();
     resume_spawned(spawned);
@@ -1649,6 +1651,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     wchar_t *long_cwd = wzsh_choose_spawn_cwd(hdr.cwd, MAX_PATH);
     int to_self = _wcsicmp(hdr.app_path, g_self_exe_w) == 0;
     if (to_self) extra.handoff_cwd = long_cwd;
+    if (to_self) wzsh_fifo_give_write_ends(&hdr);
     wchar_t *env_blk = wzsh_build_env_block(envp ? envp : environ, &extra, &env_wchars);
     free(long_cwd);
     hdr.cmdline_len = (uint32_t)cmdline.len;

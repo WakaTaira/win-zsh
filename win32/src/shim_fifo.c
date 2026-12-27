@@ -1,5 +1,5 @@
 /*
- * shim_fifo.c - mkfifo() とプロセス置換 <(...) / >(...) を Windows の名前付きパイプで実現する
+ * shim_fifo.c - プロセス置換 <(...) / >(...) を Windows の名前付きパイプで実現する
  *
  * Windows の名前付きパイプは「作った側が接続を待ち、開いた側が接続する」非対称な仕組みであり、
  * 1 インスタンスにつき 1 回しか開けない。一方、FIFO を受け取るプログラムの多くは、本来の読み書きの前に
@@ -97,10 +97,11 @@ static int create_servers(pending_fifo_t *f, const wchar_t *name) {
     return 0;
 }
 
-/* mkfifo() 実装 */
+/* mkfifo() 実装。zsh がプロセス置換のために作るもの以外は、ファイルとして作る (shim_mkfifo.c) */
 int wzsh_mkfifo(const char *path, mode_t mode) {
     (void)mode;
     if (!path) { errno = EINVAL; return -1; }
+    if (!is_pipe_path(path)) return wzsh_create_fifo_file(path);
 
     pending_fifo_t *f = NULL;
     for (int i = 0; i < FIFO_MAX && !f; i++) {
@@ -109,11 +110,7 @@ int wzsh_mkfifo(const char *path, mode_t mode) {
     if (!f) { errno = ENFILE; return -1; }
 
     wchar_t name[128];
-    if (is_pipe_path(path)) {
-        pipe_path_to_wide(path, name);
-    } else {
-        _snwprintf(name, 128, L"\\\\.\\pipe\\winzsh-fifo-%lu-%ld", (unsigned long)g_my_pid, (long)next_seq());
-    }
+    pipe_path_to_wide(path, name);
     if (create_servers(f, name) != 0) return -1;
 
     f->in_use = 1;

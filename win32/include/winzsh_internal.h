@@ -125,6 +125,7 @@ typedef struct {
     int is_watch;                   /* フォルダの監視結果が届くパイプ (shim_watch.c) */
     HANDLE clip_commit;             /* クリップボードへの書き込みを担う補助プロセス (shim_clipboard.c) */
     HANDLE append_writable;         /* 追記の FD で、MSYS 製と子の zsh へ渡す書き込み可能なハンドル (shim_append.c) */
+    HANDLE fifo_write;              /* 読み書き両用で開いた FIFO の書き込み側。FD 自身は読み取り側を指す (shim_mkfifo.c) */
 } wzsh_fd_meta_t;
 
 extern wzsh_fd_meta_t g_fd_meta[WZSH_MAX_FDS];
@@ -260,6 +261,7 @@ typedef enum {
     WZSH_BROKER_REQ_RESUME  = 4,
     WZSH_BROKER_REQ_NOTIFY  = 6,    /* Job の全員へ、シグナルに当たる制御イベントを届ける (shim_notify.c) */
     WZSH_BROKER_REQ_NOTIFY_PID = 7, /* 同じことを、job_key に入れた PID のプロセス 1 つへ行う */
+    WZSH_BROKER_REQ_FIFO_HOST = 8,  /* app_path に入れた名前の FIFO の世話を始める (shim_mkfifo.c) */
     WZSH_BROKER_REQ_LOGINS  = 5,    /* 応答は shim_logins.c が送る */
     WZSH_BROKER_REQ_SOCKET  = 64    /* 続けて wzsh_socket_req_t を送る (winzsh_socket_rpc.h) */
 } wzsh_broker_op_t;
@@ -408,6 +410,16 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val);
 int wzsh_broker_call_job_op(uint32_t op, DWORD job_key, int sig);
 int wzsh_is_shell_path(const wchar_t *path);
 
+/* --- ファイルとしての FIFO (shim_mkfifo.c) --- */
+int wzsh_may_be_fifo_size(uint64_t size);
+int wzsh_is_fifo_file(const wchar_t *path);
+int wzsh_create_fifo_file(const char *path);
+int wzsh_open_fifo_file(const wchar_t *path, int flags, int cloexec);
+void wzsh_fifo_release(int fd);
+HANDLE wzsh_fd_write_handle(int fd);
+DWORD wzsh_fifo_host_start(const wchar_t *name);
+int wzsh_broker_call_fifo_host(const wchar_t *name);
+
 /* --- 外部プログラムへの INT・HUP・TERM (shim_notify.c) --- */
 int wzsh_signal_is_notifiable(int sig);
 DWORD wzsh_notify_process(DWORD pid, int sig);
@@ -450,6 +462,10 @@ void wzsh_hangup_stopped_children(void);
 void wzsh_follow_wrapper(HANDLE wrapper, HANDLE child, DWORD job_key, int child_is_shell);
 void wzsh_follow_drain(void);
 void wzsh_notify_drain(void);
+void wzsh_fifo_host_drain(void);
+void wzsh_fifo_adopt_write_ends(void);
+void wzsh_fifo_give_write_ends(wzsh_broker_req_hdr_t *hdr);
+int wzsh_is_trusted_server(HANDLE pipe);
 
 /* --- 起動先の種類 (shim_msys.c) --- */
 typedef enum {
@@ -488,7 +504,7 @@ void wzsh_session_adopt(const wzsh_session_start_t *start);
 void wzsh_session_run_program(const wzsh_session_start_t *start, char **argv);
 int wzsh_exit_code_to_byte(DWORD exit_code);
 HANDLE wzsh_spawn_session(char *const argv[], DWORD *pid);
-void wzsh_close_fds_while_waiting(void);
+void wzsh_close_fds_while_waiting(int runs_shell);
 #define WZSH_SESSION_TITLE L"winzsh-hidden-session "     /* 見えないコンソールの作成時のタイトルの先頭 */
 enum { WZSH_SESSION_TITLE_CHARS = 64 };
 int wzsh_session_has_hidden_console(void);

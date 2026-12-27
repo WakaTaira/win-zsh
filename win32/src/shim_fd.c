@@ -137,6 +137,7 @@ void wzsh_fd_init_stdio(void) {
     for (int fd = 3; fd < WZSH_MAX_FDS; fd++) {
         if (_get_osfhandle(fd) != -1) register_inherited_fd(fd);
     }
+    wzsh_fifo_adopt_write_ends();
 }
 
 /* コンソールに接続された FD を 1 つでも保持しているか判定する */
@@ -298,6 +299,7 @@ int wzsh_dup2(int oldfd, int newfd) {
         return -1;
     }
     wzsh_append_release(newfd);
+    wzsh_fifo_release(newfd);
     copy_fd_meta(oldfd, newfd, 0);
     if (newfd <= 2) retarget_tty_direction(newfd);
     if (newfd == 0) SetStdHandle(STD_INPUT_HANDLE, wzsh_fd_get_handle(0));
@@ -322,6 +324,7 @@ int wzsh_close(int fd) {
     HANDLE clip = wzsh_clipboard_before_close(fd);
     wzsh_socket_on_close(fd);
     wzsh_append_release(fd);
+    wzsh_fifo_release(fd);
     ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
     int rc = _close(fd);
     WZSH_TRACE("close", "fd=%d", fd);
@@ -506,6 +509,12 @@ static int open_path(const char *pathname, int flags) {
     DWORD fattr = FILE_ATTRIBUTE_NORMAL;
     if (flags & O_NOFOLLOW) fattr |= FILE_FLAG_OPEN_REPARSE_POINT;
 
+    /* 目印の中身を消さないよう、切り詰めて開くときは先に確かめる */
+    if (flags & O_TRUNC) {
+        int fifo = wzsh_open_fifo_file(wpath, flags, cloexec);
+        if (fifo != WZSH_FIFO_NOT_MINE) return fifo;
+    }
+
     HANDLE writable = NULL;
     HANDLE hFile = appends ? wzsh_open_for_append(wpath, acc == O_RDWR, disp, fattr, &writable)
                            : CreateFileW(wpath, desired, share, &sa, disp, fattr, NULL);
@@ -523,6 +532,13 @@ static int open_path(const char *pathname, int flags) {
             wzsh_win32_err_to_errno(err);
             return -1;
         }
+    }
+
+    LARGE_INTEGER size;
+    if (GetFileSizeEx(hFile, &size) && wzsh_may_be_fifo_size((uint64_t)size.QuadPart) && wzsh_is_fifo_file(wpath)) {
+        CloseHandle(hFile);
+        if (writable) CloseHandle(writable);
+        return wzsh_open_fifo_file(wpath, flags, cloexec);
     }
 
     int crt_flags = _O_BINARY;
@@ -652,6 +668,11 @@ ssize_t wzsh_read(int fd, void *buf, size_t count) {
     return (ssize_t)got;
 }
 
+/* 書き込みに使うハンドルを返す。読み書き両用で開いた FIFO だけは、読み取りとは別のハンドルになる */
+HANDLE wzsh_fd_write_handle(int fd) {
+    return g_fd_meta[fd].fifo_write ? g_fd_meta[fd].fifo_write : wzsh_fd_get_handle(fd);
+}
+
 ssize_t wzsh_write(int fd, const void *buf, size_t count) {
     if (fd < 0 || fd >= WZSH_MAX_FDS || (!buf && count > 0)) {
         errno = (fd < 0 || fd >= WZSH_MAX_FDS) ? EBADF : EFAULT;
@@ -678,7 +699,7 @@ ssize_t wzsh_write(int fd, const void *buf, size_t count) {
     }
 
     if (t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER) {
-        ssize_t done = wzsh_pipe_write(fd, h, buf, count);
+        ssize_t done = wzsh_pipe_write(fd, wzsh_fd_write_handle(fd), buf, count);
         if (done < 0 && errno == EPIPE) {
             wzsh_raise(SIGPIPE);
             errno = EPIPE;
@@ -1147,6 +1168,7 @@ int wzsh_fclose(FILE *fp) {
     int rc = (fclose)(fp);
     if (known) {
         wzsh_append_release(fd);
+    wzsh_fifo_release(fd);
         ZeroMemory(&g_fd_meta[fd], sizeof(g_fd_meta[fd]));
     }
     wzsh_clipboard_after_close(clip);

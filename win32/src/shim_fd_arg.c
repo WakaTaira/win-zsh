@@ -23,6 +23,8 @@ static relay_t s_relays[RELAY_MAX];
 static int s_relay_count;
 static wchar_t *s_copies[RELAY_MAX];    /* 終了後に消す一時ファイル */
 static int s_copy_count;
+static const char *s_fifo_args[RELAY_MAX];  /* 代わりに開いて中継する引数 */
+static int s_fifo_arg_count;
 static const char *s_script_arg;        /* 一時ファイルに写してから渡すべき引数 */
 
 /* 引数全体が FD の名前であればその番号を、そうでなければ -1 を返す */
@@ -166,9 +168,12 @@ static int scan_short_options(int k, const char *letters) {
     return 0;
 }
 
+static void note_fifo_args(const wchar_t *wapp, char *const argv[]);
+
 /* 起動先が上の処理系であれば、台本の位置にある引数を記録する */
 void wzsh_note_script_arg(const wchar_t *wapp, char *const argv[]) {
     s_script_arg = NULL;
+    note_fifo_args(wapp, argv);
     int k = find_interpreter(wapp);
     for (int i = 1; k >= 0 && argv[0] && argv[i]; i++) {
         const char *a = argv[i];
@@ -234,7 +239,8 @@ static void relay_from_client(int fd, HANDLE client) {
     }
 }
 
-static void __attribute__((noreturn)) run_relay(const char *path, int fd, int to_client) {
+/* fifo が NULL でなければ、相手が読み始めてからその FIFO を開き、fd の代わりに使う */
+static void __attribute__((noreturn)) run_relay(const char *path, int fd, int to_client, const char *fifo) {
     static const int defaults[] = { SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGPIPE, SIGTSTP, SIGCHLD };
     for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) wzsh_signal(defaults[i], SIG_DFL);
     for (int i = 0; i < WZSH_MAX_FDS; i++) {
@@ -243,6 +249,9 @@ static void __attribute__((noreturn)) run_relay(const char *path, int fd, int to
     int server = wzsh_fifo_open_server(path, to_client ? O_WRONLY : O_RDONLY, 1);
     if (server < 0) wzsh_exit(1);
     HANDLE client = wzsh_fd_get_handle(server);
+    while (fifo && (fd = wzsh_open(fifo, O_RDONLY | O_CLOEXEC)) < 0) {
+        if (errno != EINTR) wzsh_exit(1);
+    }
     if (to_client) relay_to_client(fd, client);
     else relay_from_client(fd, client);
     wzsh_exit(0);
@@ -255,16 +264,129 @@ static int is_readable_side(int fd) {
     return acc == O_RDONLY;
 }
 
-/* 中継役を起動し、相手が開く名前を返す。起動できなければ errno を設定して NULL を返す */
-static wchar_t *start_relay(int fd) {
+/*
+ * 引数で受け取ったファイルを先頭から読むだけのプログラム。mkfifo で作った FIFO を引数に渡したとき、代わりに開いて
+ * 中継する対象になる。rm や mv は FIFO そのものを扱うため、読むことが確かなプログラムに限る。
+ * 検索語や出力先が FIFO と同じ名前のこともあるため、読むファイルの位置にある引数だけを対象にする。
+ */
+typedef struct {
+    const wchar_t *names;       /* 空白で区切った名前。前後にも空白を置く */
+    const char *takes_value;    /* 次の引数を値として取る短いオプション */
+    const char *reads_value;    /* そのうち、値が読むファイルであるもの */
+    const char *gives_script;   /* 検索語や台本を与えるオプション。空でなければ、無いときは最初の引数がそれに当たる */
+    int max_files;              /* 読むファイルの数の上限。後ろに出力先が続くもの (0 = 無い) */
+} reader_t;
+
+static const reader_t s_readers[] = {
+    { L" grep egrep fgrep ", "efmABCdD", "f", "ef", 0 },
+    { L" rg ", "efmABCgtTjMrE", "f", "ef", 0 },
+    { L" sed ", "efl", "f", "ef", 0 },
+    { L" awk gawk ", "vFfeil", "f", "fe", 0 },
+    { L" jq ", "fL", "f", "f", 0 },
+    { L" sort ", "koStT", "", "", 0 },
+    { L" head tail ", "ncs", "", "", 0 },
+    { L" cut ", "dfcb", "", "", 0 },
+    { L" uniq ", "fsw", "", "", 1 },
+    { L" xxd ", "clsogn", "", "", 1 },
+    { L" cat tac wc nl paste join comm cmp diff less more od hexdump base64 md5sum sha1sum sha256sum bat ", "", "", "", 0 },
+};
+
+static const reader_t *find_reader(const wchar_t *wapp) {
+    wchar_t key[32];
+    const wchar_t *leaf = wcsrchr(wapp, L'\\');
+    leaf = leaf ? leaf + 1 : wapp;
+    const wchar_t *dot = wcsrchr(leaf, L'.');
+    size_t len = dot ? (size_t)(dot - leaf) : wcslen(leaf);
+    if (len + 3 > sizeof(key) / sizeof(key[0])) return NULL;
+    _snwprintf(key, sizeof(key) / sizeof(key[0]), L" %.*ls ", (int)len, leaf);
+    _wcslwr(key);
+    for (size_t i = 0; i < sizeof(s_readers) / sizeof(s_readers[0]); i++) {
+        if (wcsstr(s_readers[i].names, key)) return &s_readers[i];
+    }
+    return NULL;
+}
+
+/* 引数が FIFO の目印であれば、中継の対象として覚える */
+static void note_if_fifo(const char *arg) {
+    wchar_t wpath[WZSH_PATH_CHARS];
+    int dev_fd = -1;
+    if (s_fifo_arg_count < RELAY_MAX && arg[0] &&
+        wzsh_path_to_win32(arg, wpath, WZSH_PATH_CHARS, &dev_fd) == WZSH_PATH_NORMAL && wzsh_is_fifo_file(wpath)) {
+        s_fifo_args[s_fifo_arg_count++] = arg;
+    }
+}
+
+/* 短いオプションの並びを読む。次の引数を値として取るなら、そのオプションの文字を返す。無ければ 0 を返す */
+static char scan_reader_options(const reader_t *r, const char *letters, int *has_script) {
+    for (const char *p = letters; *p; p++) {
+        if (strchr(r->gives_script, *p)) *has_script = 1;
+        if (strchr(r->takes_value, *p)) return p[1] ? 0 : *p;
+    }
+    return 0;
+}
+
+/* 長いオプションを読み、値として読み飛ばす引数の数を返す */
+static int scan_long_option(const reader_t *r, const char *arg, int *has_script) {
+    static const char *const scripts[] = { "--regexp", "--expression", "--file", "--from-file" };
+    if (strncmp(arg, "--arg", 5) == 0 || strcmp(arg, "--slurpfile") == 0 || strcmp(arg, "--rawfile") == 0) return 2;
+    for (size_t i = 0; *r->gives_script && i < sizeof(scripts) / sizeof(scripts[0]); i++) {
+        size_t len = strlen(scripts[i]);
+        if (strncmp(arg, scripts[i], len) != 0 || (arg[len] && arg[len] != '=')) continue;
+        *has_script = 1;
+        return arg[len] == '\0';
+    }
+    return 0;
+}
+
+/* 検索語や台本を与えるオプションがあるか */
+static int has_script_option(const reader_t *r, char *const argv[]) {
+    int found = 0;
+    for (int i = 1; argv[i] && strcmp(argv[i], "--") != 0; i++) {
+        if (argv[i][0] != '-') continue;
+        if (argv[i][1] == '-') scan_long_option(r, argv[i], &found);
+        else scan_reader_options(r, argv[i] + 1, &found);
+    }
+    return found;
+}
+
+/* 起動先が読むだけのプログラムであれば、読むファイルの位置にある FIFO を覚える */
+static void note_fifo_args(const wchar_t *wapp, char *const argv[]) {
+    const reader_t *r = find_reader(wapp);
+    int only_files = 0, files = 0, unused = 0;
+    s_fifo_arg_count = 0;
+    if (!r || !argv[0]) return;
+    int awaits_script = *r->gives_script && !has_script_option(r, argv);
+    for (int i = 1; argv[i]; i++) {
+        const char *a = argv[i];
+        if (only_files || a[0] != '-' || !a[1]) {
+            if (awaits_script) awaits_script = 0;
+            else if (!r->max_files || files++ < r->max_files) note_if_fifo(a);
+        } else if (strcmp(a, "--") == 0) {
+            only_files = 1;
+        } else {
+            char option = a[1] == '-' ? 0 : scan_reader_options(r, a + 1, &unused);
+            int skip = a[1] == '-' ? scan_long_option(r, a, &unused) : option != 0;
+            while (skip-- > 0 && argv[i + 1]) i++;
+            if (option && argv[i] != a && strchr(r->reads_value, option)) note_if_fifo(argv[i]);
+        }
+    }
+}
+
+static int is_noted_fifo(const char *arg) {
+    for (int i = 0; i < s_fifo_arg_count; i++) if (s_fifo_args[i] == arg) return 1;
+    return 0;
+}
+
+/* 中継役を起動し、相手が開く名前を返す。起動できなければ errno を設定して NULL を返す。fifo は run_relay と同じ */
+static wchar_t *start_relay(int fd, const char *fifo) {
     if (s_relay_count >= RELAY_MAX) { errno = EMFILE; return NULL; }
     char path[128];
     snprintf(path, sizeof(path), "%s", wzsh_alloc_namedpipe_path());
     if (wzsh_mkfifo(path, 0600) != 0) return NULL;
-    int to_client = is_readable_side(fd);
+    int to_client = fifo || is_readable_side(fd);
     pid_t pid = wzsh_fork();
     if (pid < 0) return NULL;
-    if (pid == 0) run_relay(path, fd, to_client);
+    if (pid == 0) run_relay(path, fd, to_client, fifo);
     s_relays[s_relay_count].pid = pid;
     s_relays[s_relay_count++].to_client = to_client;
     wchar_t *name = wzsh_utf8_dup_wide(path);
@@ -293,6 +415,10 @@ int wzsh_translate_fd_arg(const char *arg, wzsh_exe_kind_t kind, int use_backsla
         *out = copy_procsubst_script(arg);
         return *out ? 0 : -1;
     }
+    if (is_noted_fifo(arg)) {
+        *out = start_relay(-1, arg);
+        return *out ? 0 : -1;
+    }
     int fd = parse_fd_name(arg);
     if (fd < 0 || g_fd_meta[fd].type == WZSH_FD_NONE || g_fd_meta[fd].cloexec) return 0;
     if (msys_can_open(fd, kind)) return 0;
@@ -313,7 +439,7 @@ int wzsh_translate_fd_arg(const char *arg, wzsh_exe_kind_t kind, int use_backsla
         *out = deleted ? make_copy(fd) : name_of_file(wzsh_fd_get_handle(fd), use_backslash);
         break;
     default:
-        *out = arg == s_script_arg ? make_copy(fd) : start_relay(fd);
+        *out = arg == s_script_arg ? make_copy(fd) : start_relay(fd, NULL);
     }
     if (!*out && !errno) errno = EIO;
     return *out ? 0 : -1;
