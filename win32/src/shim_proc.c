@@ -226,21 +226,36 @@ static int add_job_times(HANDLE job, uint64_t *utime, uint64_t *stime) {
     return 1;
 }
 
+__declspec(dllimport) void *NTAPI RtlGetCurrentPeb(void);
+
+/* PEB の中で、カレントディレクトリのハンドルが置かれている場所を返す */
+static HANDLE *cwd_handle(void) {
+    /* x64 の PEB と RTL_USER_PROCESS_PARAMETERS の配置。ヘッダでは非公開 */
+    enum { PEB_PROCESS_PARAMETERS = 0x20, PARAMS_CWD_HANDLE = 0x48 };
+    char *peb = (char *)RtlGetCurrentPeb();
+    char *params = *(char **)(void *)(peb + PEB_PROCESS_PARAMETERS);
+    return (HANDLE *)(void *)(params + PARAMS_CWD_HANDLE);
+}
+
 /*
  * カレントディレクトリのハンドルを継承可能にする。
  * PEB が持つこのハンドルは既定では継承されず、クローン側では無効値を指して相対パスが開けなくなる。
  * 子の側で SetCurrentDirectoryW をやり直す方法は使えない。新しいハンドルが偶然に旧ハンドルと同じ値で
  * 割り当てられると、「旧ハンドルを閉じる」後始末が新しいハンドルを閉じてしまうためである。
  */
-__declspec(dllimport) void *NTAPI RtlGetCurrentPeb(void);
-
 static void share_cwd_handle(void) {
-    /* x64 の PEB と RTL_USER_PROCESS_PARAMETERS の配置。ヘッダでは非公開 */
-    enum { PEB_PROCESS_PARAMETERS = 0x20, PARAMS_CWD_HANDLE = 0x48 };
-    char *peb = (char *)RtlGetCurrentPeb();
-    char *params = *(char **)(void *)(peb + PEB_PROCESS_PARAMETERS);
-    HANDLE cwd = *(HANDLE *)(void *)(params + PARAMS_CWD_HANDLE);
+    HANDLE cwd = *cwd_handle();
     if (cwd) SetHandleInformation(cwd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+}
+
+/*
+ * 作業フォルダを手放す。終了を知らせてから実際に消えるまでの間も持っていると、待っていた親が
+ * すぐにそのフォルダを消そうとして失敗する。以後は相対パスを使えないため、終了の直前にだけ呼ぶ。
+ */
+static void release_cwd_handle(void) {
+    HANDLE *cwd = cwd_handle();
+    if (*cwd) CloseHandle(*cwd);
+    *cwd = NULL;
 }
 
 /*
@@ -444,6 +459,7 @@ static void __attribute__((noreturn)) exit_with_code(DWORD exit_code) {
     wzsh_release_created_fifos();
     wzsh_socket_close_all();
     WZSH_TRACE("exit", "code=%d", posix_exit_byte(exit_code));
+    release_cwd_handle();
     publish_exit(exit_code);
     wzsh_console_release_descendants();
     g_NtTerminateProcess(GetCurrentProcess(), (NTSTATUS)posix_exit_byte(exit_code));

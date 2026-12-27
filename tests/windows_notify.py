@@ -212,9 +212,9 @@ def test_msys_forking(exe: Path) -> None:
         return
     script = r"""
 for i in {1..30}; do
-    $BASH_EXE -c 'PATH=/usr/bin; trap "echo T; exit 7" TERM; while :; do /usr/bin/true; done' > out 2>&1 &
-    sleep $(( 0.25 + i % 7 * 0.013 )); kill -TERM $!; wait $!
-    [[ $? == 7 && $(<out) == T ]] || { print bad; cat out }
+    $BASH_EXE -c 'PATH=/usr/bin; trap "echo T; exit 7" TERM; : > up; while :; do /usr/bin/true; done' > out 2>&1 &
+    ready; sleep $(( 0.05 + i % 7 * 0.013 )); kill -TERM $!; wait $!; r=$?; rm up
+    [[ $r == 7 && $(<out) == T ]] || { print bad rc=$r; cat out }
 done
 print done
 """

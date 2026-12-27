@@ -1195,6 +1195,18 @@ def test_cwd_is_free_after_exit(exe: Path) -> None:
             raise AssertionError(err) from err
 
 
+def test_cwd_is_free_after_subshell(exe: Path) -> None:
+    """サブシェルが終わった直後に、その作業フォルダを親が消せること。"""
+    script = """zmodload -m -F zsh/files 'b:zf_*'
+repeat 40; do
+  zf_mkdir d; (cd d); zf_rm -r d || sleep 0.1
+  zf_mkdir -p d; (cd d; print x | cat >/dev/null); zf_rm -r d || sleep 0.1
+done"""
+    with work_dir() as work:
+        done = zsh(exe, "-fc", f"cd {shlex.quote(Path(work).as_posix())}\n{script}")
+    check(done.stderr, "")
+
+
 def test_tools_hand_over_to_external(exe: Path) -> None:
     """小道具が、対応しない指定・command・disable のとき、同名の外部コマンドを実行すること。"""
     body = """path=($PWD $path)
