@@ -361,6 +361,29 @@ def test_process_table_grows(exe: Path) -> None:
     check((done.stdout.split(), done.stderr), (["560", "0"], ""))
 
 
+def test_child_survives_exiting_parent(exe: Path) -> None:
+    """子を起動した直後に親のサブシェルが終わっても、子が失われないこと。まれにしか起きないため、並列に繰り返す。"""
+    script = """
+    zmodload zsh/zselect
+    for j in {1..16}; do
+      for i in {1..100}; do ( exec 3>&1 3>&2; print -u 3 x ) >$j.$i.a 2>$j.$i.b; done &
+    done
+    wait
+    repeat 100; do lost=(*.[ab](NL0)); (( $#lost )) || break; zselect -t 5; done
+    print $#lost
+    """
+    with work_dir() as work:
+        done = subprocess.run(
+            [str(exe), "-fc", script],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            creationflags=NO_WINDOW,
+        )
+    check((done.stdout, done.stderr), ("0\n", ""))
+
+
 def test_deep_recursion_in_subshell(exe: Path) -> None:
     """fork した子でも、起動時に確保したスタックの範囲で深い再帰ができること。"""
     script = "f() { (( $1 )) && f $(( $1 - 1 )) || print ok; }; f 900; ( ( f 900 ) ); f 900 | cat"

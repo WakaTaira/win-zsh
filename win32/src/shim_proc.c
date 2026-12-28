@@ -275,17 +275,17 @@ static void restore_long_path_bit(void) {
 
 /*
  * 親が共有メモリへ自分を登録し終えるまで待つ。登録前に親が消えた場合は、誰からも見えない子を残さず終了する。
+ * 登録を済ませた直後に親が終わることもあるため、親の消滅を先に調べ、その後で登録の有無を確かめる。
  * birth_floor は fork 直前の採番値で、同じ PID を使っていた古いスロットとの区別に用いる。
  */
 static void wait_for_registration(LONG birth_floor, DWORD parent_real_pid) {
     for (unsigned spins = 1;; spins++) {
+        int parent_gone = spins % 100 == 0 && !wzsh_is_win32_pid_alive(parent_real_pid);
         wzsh_proc_slot_t *slot = wzsh_shm_find_proc(g_my_pid);
         if (slot && slot->birth_seq - birth_floor > 0) return;
+        if (parent_gone) g_NtTerminateProcess(GetCurrentProcess(), 1);
         if (spins < 200) SwitchToThread();
         else Sleep(1);
-        if (spins % 100 == 0 && !wzsh_is_win32_pid_alive(parent_real_pid)) {
-            g_NtTerminateProcess(GetCurrentProcess(), 1);
-        }
     }
 }
 
