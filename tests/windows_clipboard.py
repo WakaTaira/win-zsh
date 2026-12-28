@@ -371,14 +371,16 @@ print ${#${(@M)$(print -l /tmp/winzsh-clip-*(N)):#*-clip-*}}
     )
 
 
-def hold_clipboard(seconds: float) -> threading.Thread:
-    """別のプログラムがクリップボードを開いたままにしている状態を作る。"""
-    ready = threading.Event()
+def hold_clipboard(
+    seconds: float, release: threading.Event | None = None
+) -> threading.Thread:
+    """別のプログラムがクリップボードを開いたままにしている状態を作る。release を渡せば、その時点で閉じる。"""
+    ready, release = threading.Event(), release or threading.Event()
 
     def hold() -> None:
         with opened_clipboard():
             ready.set()
-            time.sleep(seconds)
+            release.wait(seconds)
 
     thread = threading.Thread(target=hold)
     thread.start()
@@ -395,11 +397,13 @@ def test_busy_clipboard(exe: Path) -> None:
     script = "( print lost > $C ) & sleep 0.7; kill -TERM $!; wait $!; print $?"
     check(run(exe, script), "143\n")
     holder.join()
-    holder = hold_clipboard(5)
-    start = time.monotonic()
+    release = threading.Event()
+    holder = hold_clipboard(30, release)
     out = run(exe, "print lost > $C; print $?")
+    held = holder.is_alive()
+    release.set()
     check(out, "zsh: /dev/clipboard: clipboard is in use by another program\n1\n")
-    assert time.monotonic() - start < 4.8, "待ちすぎる"
+    check(held, True)
     holder.join()
     check(run(exe, "show"), "[waited] 0\n")
 

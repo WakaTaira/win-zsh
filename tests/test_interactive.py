@@ -398,9 +398,12 @@ def test_fullscreen_program(s: Session) -> None:
         print("    (nvim が無いため省略)")
         return
     s.mark()
-    s.send("nvim -u NONE -i NONE edited.txt\r")
-    time.sleep(2)
-    s.send("ihello from nvim\x1b")
+    s.send("nvim -n -u NONE -i NONE edited.txt\r")
+    # 起動の途中で送ったキーは失われることがあるため、画面の変化を見てから次を送る
+    expect(s, r"edited\.txt\s+0,0-1", 20)
+    s.send("i")
+    expect(s, "INSERT")
+    s.send("hello from nvim\x1b")
     time.sleep(0.5)
     s.send(":wq\r")
     expect(s, PROMPT + r"\s*$|" + PROMPT, 10)
