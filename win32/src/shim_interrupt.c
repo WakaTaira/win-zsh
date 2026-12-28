@@ -16,6 +16,11 @@
  */
 #define EXITING_MAX_AGE_MS 50
 #define EXITING_LIMIT_MS 1
+/*
+ * conhost が Ctrl-C を配るより、この時間以上前に生まれたプログラムは、端末へつながっていて受け取ったとみなす。
+ * つながるのは、起動から通常 3 ミリ秒以内である。
+ */
+#define LATE_ATTACH_MS 10
 /* Ctrl-C を受けた cmd.exe が、続くこの時間内に終わったら、Ctrl-C で終わったとみなす */
 #define CMD_EXIT_LIMIT_MS 200
 
@@ -24,6 +29,7 @@ typedef struct {
     DWORD exec_pid;
     DWORD wrapper_pid;
     uint64_t job;                   /* ラッパでのハンドル値 */
+    uint64_t interrupted_at;        /* 最後に受け持った Ctrl-C の時刻 */
 } program_t;
 
 /* Ctrl-C を配った後、共有メモリのロックを離してから行う操作 */
@@ -91,23 +97,44 @@ static int accepts_interrupt(HANDLE process, uint64_t peb) {
            console >= 0 && !(flags & CONSOLE_IGNORES_CTRL_C);
 }
 
-/* job に属する pid が起動の途中であれば、既定の Ctrl-C と同じ終了コードで終わらせる */
-static void end_if_initializing(HANDLE job, DWORD pid, int is_main) {
+/* conhost がこの Ctrl-C を配った時刻 (FILETIME)。このスレッドは、配るときに作られる。混んでいると、動き出すのは遅れる */
+static uint64_t delivery_time(void) {
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
+    return (uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime;
+}
+
+/* Ctrl-C が配られたときに、まだ端末へつながっていなかったおそれがあるか */
+static int may_have_attached_late(HANDLE process) {
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0;
+    uint64_t born = (uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime;
+    return delivery_time() < born + LATE_ATTACH_MS * FILETIME_PER_MS;
+}
+
+/*
+ * job に属する pid が起動の途中であれば、既定の Ctrl-C と同じ終了コードで終わらせる。
+ * resend が真なら、受け取れないまま動き出したおそれのあるものへ改めて届ける。既に何かを始めているため、終わらせはしない。
+ */
+static void end_if_initializing(HANDLE job, DWORD pid, int is_main, int resend) {
     uint64_t peb;
     BOOL member = FALSE;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | PROCESS_TERMINATE, FALSE, pid);
     if (!h) return;
     /* PID が再利用されていないことを、Job に属することで確かめる */
-    if (IsProcessInJob(h, job, &member) && member &&
-        (peb = wzsh_peb_address(h)) != 0 &&
-        (is_main || accepts_interrupt(h, peb)) && wzsh_is_initializing(h, peb)) {
-        TerminateProcess(h, EXIT_BY_CONSOLE_EVENT);
+    if (IsProcessInJob(h, job, &member) && member && (peb = wzsh_peb_address(h)) != 0) {
+        int accepts = accepts_interrupt(h, peb);
+        if ((is_main || accepts) && wzsh_is_initializing(h, peb)) {
+            TerminateProcess(h, EXIT_BY_CONSOLE_EVENT);
+        } else if (resend && accepts && may_have_attached_late(h)) {
+            wzsh_notify_process(pid, SIGINT);
+        }
     }
     CloseHandle(h);
 }
 
 /* プログラムと、それが起動した子のうち、起動の途中のものを終わらせる */
-static void end_initializing_programs(const program_t *p) {
+static void end_initializing_programs(const program_t *p, uint64_t resend) {
     enum { MAX_MEMBERS = 256 };
     HANDLE job = NULL;
     HANDLE wrapper = OpenProcess(PROCESS_DUP_HANDLE, FALSE, p->wrapper_pid);
@@ -120,15 +147,18 @@ static void end_initializing_programs(const program_t *p) {
                         GetLastError() == ERROR_MORE_DATA)) {
         for (DWORD i = 0; i < list->NumberOfProcessIdsInList; i++) {
             DWORD pid = (DWORD)list->ProcessIdList[i];
-            end_if_initializing(job, pid, pid == p->exec_pid);
+            end_if_initializing(job, pid, pid == p->exec_pid, resend && p->interrupted_at == resend);
         }
     }
     free(list);
     if (job) CloseHandle(job);
 }
 
-/* グループにいる外部プログラムのうち、起動の途中のものを終わらせる。生きている者がいなければ 0 を返す */
-static int end_initializing_in_group(DWORD pgid, program_t *programs) {
+/*
+ * グループにいる外部プログラムのうち、起動の途中のものを終わらせる。生きている者がいなければ 0 を返す。
+ * resend が 0 でなければ、その時刻の Ctrl-C を受け持つのに受け取れなかったものへ、改めて届ける。
+ */
+static int end_initializing_in_group(DWORD pgid, program_t *programs, uint64_t resend) {
     int alive = 0, count = 0;
     wzsh_shm_lock();
     for (int i = 0; i < g_shm->procs_used; i++) {
@@ -136,10 +166,10 @@ static int end_initializing_in_group(DWORD pgid, program_t *programs) {
         if (!wzsh_slot_is_alive(s) || s->pgid != pgid) continue;
         alive = 1;
         if ((s->ignored_sigs & SIGINT_BIT) || wzsh_slot_is_shell(s)) continue;
-        programs[count++] = (program_t){ s->win32_exec_pid, s->wrapper_pid, s->exec_job };
+        programs[count++] = (program_t){ s->win32_exec_pid, s->wrapper_pid, s->exec_job, s->interrupted_at };
     }
     wzsh_shm_unlock();
-    for (int i = 0; i < count; i++) end_initializing_programs(&programs[i]);
+    for (int i = 0; i < count; i++) end_initializing_programs(&programs[i], resend);
     return alive;
 }
 
@@ -203,7 +233,7 @@ static void end_initializing_in_foreground(program_t *programs) {
     wzsh_shm_lock();
     DWORD fg = is_interrupt_spent() ? 0 : foreground_group();
     wzsh_shm_unlock();
-    if (fg && !end_initializing_in_group(fg, programs)) end_initializing_in_group(g_shm->shell_pgid, programs);
+    if (fg && !end_initializing_in_group(fg, programs, 0)) end_initializing_in_group(g_shm->shell_pgid, programs, 0);
 }
 
 /* 外部プログラムへの操作を決める（ロック保持前提） */
@@ -286,8 +316,8 @@ void wzsh_forward_console_interrupt(uint64_t pressed_at) {
         wzsh_notify_pid_event(plan->notify[i]);
         wzsh_interrupt_pipe_write(plan->notify[i]);
     }
-    /* 上の処理の間に、同じグループで起動されたものを拾う */
-    if (group) end_initializing_in_group(group, plan->programs);
+    /* 上の処理の間に、同じグループで起動されたものを拾う。1 度の Ctrl-C を 2 度届けないよう、送り直すのはここだけにする */
+    if (group) end_initializing_in_group(group, plan->programs, pressed_at);
     for (int i = 0; i < plan->break_count; i++) GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, plan->breaks[i]);
     free(plan);
 }
