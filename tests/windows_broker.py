@@ -137,7 +137,11 @@ wait $forced; print forced $?
         def inner() -> list[list[str]]:
             return [s.split()[1:] for s in peer.lines() if s.startswith("inner")]
 
-        until(lambda: len(inner()) == 2, "プログラムが始まらない")
+        try:
+            until(lambda: len(inner()) == 2, "プログラムが始まらない")
+        except AssertionError as err:
+            running = [(p.pid, Path(p.image).name) for p in descendants(peer.process)]
+            raise AssertionError(f"{err}: {peer.lines()} {running}") from None
         programs = peer.adopt(*(int(p) for pair in inner() for p in pair))
         forced = peer.adopt(slow, tree, forced)[-1]
         kill_broker(peer.process)

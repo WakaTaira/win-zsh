@@ -11,7 +11,7 @@ while [[ ! -s up3 ]] sleep 0.05; kill -INT $p; wait $p; print "ignored $?"
 
 # 起動の途中に届いた、無視しているはずの INT でも終わらない
 for n in 0 0 300 3000 10000; do
-  setsid zsh -fc 'sleep 0.3; exit 9' & p=$!
+  setsid zsh -fc 'sleep 0.8; exit 9' & p=$!
   repeat $n; do :; done; kill -INT $p; wait $p; print "early $?"
 done
 

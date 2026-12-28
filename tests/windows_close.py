@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from ctypes import wintypes as wt
 from pathlib import Path
 
@@ -24,8 +25,9 @@ from peer import (
     terminate,
     until,
 )
+from windows_broker import brokers
 
-CTRL_LOGOFF, CTRL_SHUTDOWN = 5, 6
+CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN = 2, 5, 6
 DETACHED_PROCESS = 0x8
 # trap の中で外部プログラムも動かし、後始末に使える時間があることを確かめる。
 # 起動の直後は Broker の準備が済んでいないため、外部プログラムを 1 度動かしてから始める
@@ -254,6 +256,28 @@ def check_close_notifies_once(exe: Path) -> None:
             equal((end, t.received()), (end, ["root HUP", "root end"]))
 
 
+def check_broker_outlives_late_notice(exe: Path) -> None:
+    """クローズの通知が zsh に先に届き、Broker に遅れて届いても、trap の続きで外部プログラムを使えること。"""
+    script = """
+zmodload zsh/system zsh/zselect
+trap '$PY -c "print(\\"first\\")" >> $LOG; until [[ -e $LOG.go ]]; do zselect -t 1; done
+      $PY -c "print(\\"second\\")" >> $LOG; exit' HUP
+/c/Windows/System32/cmd.exe /c exit
+print root ready $sysparams[pid] >> $LOG
+while :; do zselect -t 2; done
+"""
+    with Terminal(exe, "-f", "SCRIPT", script=script) as t:
+        shell = t.wait_ready("root")
+        [broker] = brokers(t.process)
+        notify(shell, CTRL_CLOSE)
+        until(lambda: "first" in t.lines(), "trap の外部プログラムが動かない", 4)
+        notify(broker.pid, CTRL_CLOSE)
+        time.sleep(0.2)
+        equal(alive(broker), True)
+        Path(f"{t.log}.go").touch()
+        equal(t.received(), ["first", "second"])
+
+
 def check_lost_terminal(exe: Path) -> None:
     """端末が通知なしに消えても、どの zsh にも HUP がちょうど 1 回届くこと。
 
@@ -330,6 +354,7 @@ CHECKS = [
     check_close,
     check_close_reaches_subshells,
     check_close_notifies_once,
+    check_broker_outlives_late_notice,
     check_lost_terminal,
     check_lost_terminal_ends_input,
     check_close_while_idle,

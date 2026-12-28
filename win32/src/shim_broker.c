@@ -57,18 +57,21 @@ static void replace_lost_console(void) {
 }
 
 /*
- * 閉じられる端末から離れる。通知が Broker より先に zsh へ届くと、trap から起動したプログラムが端末と一緒に
- * 終了させられるため、要求元から知らされたとき (wzsh_broker_req_hdr_t の console_lost) にも呼ぶ。
+ * 端末が閉じられたことを記録し、以後に起動するプログラムを端末から切り離す。通知が Broker より先に zsh へ届くと、
+ * trap から起動したプログラムが端末と一緒に終了させられるため、要求元から知らされたとき
+ * (wzsh_broker_req_hdr_t の console_lost) にも呼ぶ。
+ *
+ * ここでは FreeConsole を呼ばない。登録したハンドラが外れて既定に戻るため、遅れて届いた通知で Broker が
+ * 終了させられる。端末から離れるのは、通知を受けたハンドラ (broker_ctrl_handler) に限る。
  */
-static void leave_console(void) {
-    static SRWLOCK s_leaving = SRWLOCK_INIT;
-    AcquireSRWLockExclusive(&s_leaving);
+static void mark_console_lost(void) {
+    static SRWLOCK s_marking = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&s_marking);
     if (!s_console_lost) {
         replace_lost_console();
         s_console_lost = TRUE;
-        FreeConsole();
     }
-    ReleaseSRWLockExclusive(&s_leaving);
+    ReleaseSRWLockExclusive(&s_marking);
 }
 
 /*
@@ -78,7 +81,8 @@ static void leave_console(void) {
  */
 static BOOL WINAPI broker_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type != CTRL_CLOSE_EVENT) return TRUE;
-    leave_console();
+    mark_console_lost();
+    FreeConsole();
     ExitThread(0);
 }
 
@@ -532,7 +536,7 @@ static DWORD WINAPI serve_client_thread(LPVOID param) {
         ZeroMemory(&resp, sizeof(resp));
         HANDLE hProcess = NULL;
         if (hdr.op == WZSH_BROKER_REQ_SPAWN) {
-            if (hdr.console_lost) leave_console();
+            if (hdr.console_lost) mark_console_lost();
             receive_spawn_request(hPipe, &hdr, &resp, &hProcess);
         } else {
             resp.win32_err = hdr.op == WZSH_BROKER_REQ_FIFO_HOST ? wzsh_fifo_host_start(hdr.app_path)
