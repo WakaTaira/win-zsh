@@ -458,9 +458,21 @@ static void prepare_canonical_line(HANDLE hIn) {
     wzsh_lineedit_pump(hIn, &s_cur_tio);
 }
 
-/* コンソールに読み取り可能なキー入力が存在するかノンブロッキング確認する */
+/*
+ * 端末の入力が終わったか。閉じられて消えた端末の入力は二度と届かず、待っても戻らない。ログオフとシャットダウンでは、
+ * 通知を受けた後も端末がしばらく残る。待ち続けると、履歴を保存する前に OS に終了させられるため、通知を受けた時点で
+ * 終わりとみなす。通知のシグナルを先に処理できるよう、読み取る側は、この結果を得てからシグナルを確かめる。
+ */
+static int is_console_lost(HANDLE hIn) {
+    DWORD mode;
+    if (g_my_slot && g_my_slot->hangup_delivered != WZSH_HANGUP_NONE) return 1;
+    return g_shm && g_shm->console_closing && !GetConsoleMode(hIn, &mode);
+}
+
+/* コンソールに読み取り可能なキー入力が存在するかノンブロッキング確認する。入力の終わりも、読み取り可能とする */
 int wzsh_console_input_ready(HANDLE hConIn) {
     apply_discard_request();
+    if (is_console_lost(hConIn)) return 1;
     if (s_cur_tio.c_lflag & ICANON) {
         /* Linux の端末と同じく、行が確定するまでは読み取り可能としない */
         prepare_canonical_line(hConIn);
@@ -491,12 +503,6 @@ int wzsh_console_input_ready(HANDLE hConIn) {
 static time_t s_last_input_time;
 #define LONG_WAIT_MS 500
 
-/* 端末そのものが消えたか。消えた端末の入力は二度と届かず、待っても戻らない。端末が閉じられるまでは問い合わせない */
-static int is_console_lost(HANDLE hIn) {
-    DWORD mode;
-    return g_shm && g_shm->console_closing && !GetConsoleMode(hIn, &mode);
-}
-
 /*
  * カノニカルモードの read()。行の組み立ては shim_lineedit.c で行い、待つ間もシグナルを処理する。
  */
@@ -505,11 +511,12 @@ static ssize_t read_canonical_line(HANDLE hIn, void *buf, size_t count) {
         apply_discard_request();
         prepare_canonical_line(hIn);
         if (wzsh_lineedit_ready()) break;
+        int lost = is_console_lost(hIn);
         if (wzsh_check_signals() > 0) {
             errno = EINTR;
             return -1;
         }
-        if (is_console_lost(hIn)) {
+        if (lost) {
             errno = EIO;
             return -1;
         }
@@ -534,11 +541,12 @@ static ssize_t read_console(HANDLE hIn, void *buf, size_t count) {
         int has_timeout = s_cur_tio.c_cc[VMIN] == 0;
         ULONGLONG deadline = GetTickCount64() + (ULONGLONG)s_cur_tio.c_cc[VTIME] * 100U;
         while (keybuf_count() == 0) {
+            int lost = is_console_lost(hIn);
             if (wzsh_check_signals() > 0) {
                 errno = EINTR;
                 return -1;
             }
-            if (is_console_lost(hIn)) {
+            if (lost) {
                 errno = EIO;
                 return -1;
             }

@@ -340,6 +340,20 @@ def check_logoff_and_shutdown(exe: Path) -> None:
             equal((event, t.received()), (event, ["root HUP"]))
 
 
+def check_logoff_saves_history(exe: Path) -> None:
+    """ログオフでは端末がしばらく残る。それでも trap の後に入力の終わりとして終了し、履歴を保存すること。"""
+    for setup in ("trap 'print root HUP >> $LOG' HUP", "trap '' HUP"):
+        with Terminal(exe, "-f", "-i") as t:
+            t.type(
+                "setopt rcs; HISTFILE=$LOG.hist SAVEHIST=9; zshexit() { print root end >> $LOG }"
+            )
+            t.type(f"{setup}; print root ready $$ >> $LOG")
+            notify(t.wait_ready("root"), CTRL_LOGOFF)
+            want = ["root HUP"] * ("print" in setup) + ["root end"]
+            equal((setup, t.received()), (setup, want))
+            equal("root ready" in Path(f"{t.log}.hist").read_text("utf-8"), True)
+
+
 def check_not_a_gui_process(exe: Path) -> None:
     """user32.dll と gdi32.dll を読み込まないこと。読み込むと、OS がログオフとシャットダウンを通知しなくなる。"""
     with Terminal(exe, "-f", "SCRIPT") as t:
@@ -359,5 +373,6 @@ CHECKS = [
     check_lost_terminal_ends_input,
     check_close_while_idle,
     check_logoff_and_shutdown,
+    check_logoff_saves_history,
     check_not_a_gui_process,
 ]

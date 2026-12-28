@@ -107,14 +107,20 @@ int wzsh_console_forget_ctrl_handler(void) {
     return unusable;
 }
 
-/* 自分への通知を記録する。先に終わる対話シェルが、同じ HUP を送り終えていれば 1 を返す (is_repeated_hangup) */
-static int note_hangup(int sig) {
-    if (!g_my_slot) return 0;
+/*
+ * 自分への通知を記録し、シグナルを保留する。先に終わる対話シェルが、同じ HUP を送り終えていれば保留しない
+ * (is_repeated_hangup)。通知を受けた端末は入力の終わりとして読めるため (is_console_lost)、trap より先にシェルが
+ * 終わらないよう、記録と保留を同時に行う。
+ */
+static void take_hangup(int sig) {
+    if (!g_my_slot) return;
     wzsh_shm_lock();
-    int received = sig == SIGHUP && g_my_slot->hangup_delivered >= WZSH_HANGUP_HUP;
-    if (!received) g_my_slot->hangup_delivered = sig == SIGHUP ? WZSH_HANGUP_HUP : WZSH_HANGUP_TERM;
+    if (sig != SIGHUP || g_my_slot->hangup_delivered < WZSH_HANGUP_HUP) {
+        g_my_slot->hangup_delivered = sig == SIGHUP ? WZSH_HANGUP_HUP : WZSH_HANGUP_TERM;
+        /* 待っている setsid が受け取ると、端末から切り離したはずのコマンドへ取り次いでしまう */
+        if (!g_my_slot->awaits_session) g_my_slot->pending_sigs |= SIGBIT(sig);
+    }
     wzsh_shm_unlock();
-    return received;
 }
 
 /*
@@ -126,12 +132,11 @@ static BOOL handle_termination(DWORD ctrl_type) {
     if (ctrl_type == CTRL_CLOSE_EVENT) InterlockedExchange(&g_shm->console_closing, 1);
     InterlockedExchange(&s_terminating, 1);
     if (!is_superseded_wrapper()) {
-        int sig = wzsh_hangup_signal(ctrl_type, g_my_slot);
-        int received = note_hangup(sig);
+        /* 自分が HUP で終わると、伝える者がいなくなり、前面のグループも替わる。先に子へ伝える */
         wzsh_hangup_forward(ctrl_type, g_my_pgid);
-        /* 待っている setsid が受け取ると、端末から切り離したはずのコマンドへ取り次いでしまう */
+        take_hangup(wzsh_hangup_signal(ctrl_type, g_my_slot));
         if (g_my_slot && g_my_slot->awaits_session) return TRUE;
-        if (!received) wzsh_post_signal_to_self(sig);
+        wzsh_notify_pid_event(g_my_pid);
         wzsh_interrupt_pipe_write(g_my_pid);
     }
     Sleep(4000);
