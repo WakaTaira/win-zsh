@@ -36,8 +36,23 @@ static int env_append(char *kv) {
 }
 
 /*
+ * cmd.exe の書式 ($P や $G) で書かれた PROMPT かどうか。
+ * cmd.exe は、利用者が設定していなくても、子へ PROMPT=$P$G を渡す。
+ */
+static int is_cmd_prompt(const char *kv) {
+    if (_strnicmp(kv, "PROMPT=", 7) != 0) return 0;
+    for (const char *p = strchr(kv, '$'); p; p = strchr(p + 1, '$')) {
+        int code = toupper((unsigned char)p[1]);
+        /* $PWD のような変数の参照は、zsh の書式とみなす */
+        if ((code == 'P' || code == 'G') && !isalnum((unsigned char)p[2]) && p[2] != '_') return 1;
+    }
+    return 0;
+}
+
+/*
  * Win32 の環境ブロックから表を作る。"Path" は "PATH" へ、"Temp" 等の大文字小文字は原形のまま取り込む。
  * "=C:=C:\..." 形式の隠し変数は cmd.exe のドライブ別カレント情報であり、POSIX には不要なため除く。
+ * cmd.exe の書式の PROMPT も、zsh のプロンプトとして取り込むと文字のまま表示されるため除く。
  */
 void wzsh_env_init(void) {
     wchar_t *block = GetEnvironmentStringsW();
@@ -46,6 +61,10 @@ void wzsh_env_init(void) {
         if (*e == L'=') continue;
         char *kv = wzsh_wide_dup_utf8(e);
         if (!kv) continue;
+        if (is_cmd_prompt(kv)) {
+            free(kv);
+            continue;
+        }
         if (_strnicmp(kv, "PATH=", 5) == 0) memcpy(kv, "PATH", 4);
         env_append(kv);
     }

@@ -104,6 +104,16 @@ def test_native_arguments(exe: Path) -> None:
     check(json.loads(done.stdout), args)
 
 
+def test_cmd_prompt_is_not_inherited(exe: Path) -> None:
+    """cmd.exe の書式の PROMPT は引き継がず、zsh の書式の PROMPT は引き継ぐこと。"""
+    script = "print -r -- $PROMPT"
+    for value in ("$P$G", "(venv) $P$G", "$p$_$g ", "$E[32m$G$E[0m"):
+        # 対話でない zsh では、引き継がなければ空になる
+        check((value, zsh(exe, "-fc", script, PROMPT=value).stdout), (value, "\n"))
+    for value in ("%~ %# ", "$PWD> ", "$GIT %# "):
+        check(zsh(exe, "-fc", script, PROMPT=value).stdout, value + "\n")
+
+
 def test_msys_launcher_arguments(exe: Path) -> None:
     """MSYS 製へ中継ぎする起動役 (git の bin/sh.exe、scoop の shim) にも、引数が書いたまま届くこと。"""
     git = subprocess.run(["git", "--exec-path"], capture_output=True, text=True)
