@@ -32,7 +32,8 @@ await() { until [[ -e $LOG.$1 ]]; do zselect -t 1; done }
 TREE = (
     "import subprocess,sys,time,os;"
     "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
-    "print('inner',os.getpid(),p.pid,flush=True);time.sleep(60)"
+    # 同じファイルへ追記する他のプログラムの行と混ざらないよう、1 回で書き込む
+    "os.write(1,b'inner %d %d\\n'%(os.getpid(),p.pid));time.sleep(60)"
 )
 
 
@@ -105,12 +106,23 @@ done
 wait; print end
 """
     with Peer(exe, SYNC + script) as peer:
+
+        def progress() -> int:
+            logs = [Path(f"{peer.log}.out{w}") for w in range(1, 5)]
+            return sum(p.stat().st_size for p in logs if p.exists())
+
         killed = 0
         deadline = time.monotonic() + 60
         while "end" not in peer.lines() and time.monotonic() < deadline:
+            # 起動し直した直後ばかりを止めると、混んだ PC では 1 つも起動できずに終わる。進んだのを見てから止める
+            done = progress()
             for victim in brokers(peer.process):
                 killed += terminate(victim)
-            time.sleep(0.02 + 0.007 * (killed % 7))
+            while progress() == done and "end" not in peer.lines():
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.005)
+            time.sleep(0.007 * (killed % 7))
         lines = peer.lines()
         equal([s for s in lines if s != "end"], [])
         for w in range(1, 5):

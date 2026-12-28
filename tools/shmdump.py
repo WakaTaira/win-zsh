@@ -162,11 +162,12 @@ k32.MapViewOfFile.argtypes = [W.HANDLE, W.DWORD, W.DWORD, W.DWORD, C.c_size_t]
 
 def live_zsh():
     ps = (
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
         "Get-CimInstance Win32_Process -Filter \"Name='zsh.exe'\" | "
         "select ProcessId,ParentProcessId,CommandLine,ThreadCount | ConvertTo-Json"
     )
     out = subprocess.run(
-        ["pwsh", "-NoProfile", "-c", ps], capture_output=True, text=True
+        ["pwsh", "-NoProfile", "-c", ps], capture_output=True, encoding="utf-8"
     ).stdout
     data = json.loads(out) if out.strip() else []
     return data if isinstance(data, list) else [data]

@@ -125,6 +125,9 @@ def count_lost_interrupts(s: Session, line: str, delays: list[float]) -> int:
         while not s.wait("PROMPT>", 1.5):
             lost += 1
             assert lost < 8, f"止まらない: {line}: {s.text()[-300:]!r}"
+            print(
+                f"    取りこぼし: {delay * 1000:.2f} ミリ秒後に押した。画面: {s.raw()[-200:]!r}"
+            )
             s.send("\x03")
     return lost
 
@@ -376,7 +379,7 @@ def test_nested_shell(s: Session) -> None:
     s.mark()
     s.send("zsh -f\r")
     # 画面全体の描き直しと重なると、改行の代わりに空白で行が埋められて届く。古い conhost は行末の空白を省く
-    expect(s, r"[\n ]\S+%\s")
+    expect(s, r"[\n\r ]\S+%\s")
     s.mark()
     s.send("print nested=$SHLVL; exit 7\r")
     expect(s, r"nested=\d+.*" + PROMPT)
@@ -652,7 +655,8 @@ def test_trap_runs_while_reading_line(s: Session) -> None:
     )
     time.sleep(0.4)
     s.send("途中")
-    expect(s, r"\nTRAPPED|途中TRAPPED", 5)
+    # 新しい conhost は全角文字を書き直すため、同じ文字が続けて届くことがある
+    expect(s, r"\nTRAPPED|中TRAPPED", 5)
     s.send("まで\r")
     expect(s, r"\ngot=途中まで.*" + PROMPT)
 
@@ -743,7 +747,7 @@ def test_echo_erases_wide_characters(s: Session) -> None:
     s.mark()
     s.send("\x7f\x7f")
     time.sleep(0.4)
-    assert re.search(r"\x1b\[\d+;4H", s.raw()), (
+    assert re.search(r"\x1b\[\d+;4H|\r\x1b\[3C", s.raw()), (
         f"プロンプトの直後へ戻らない: {s.raw()!r}"
     )
     s.send("\r")
@@ -816,7 +820,7 @@ def test_win32_input_mode_is_reset(s: Session) -> None:
     # read -q は端末を行単位でない設定のままにするため、別の経路で解除される
     s.mark()
     s.send(r"read -q '?ok ' && print -n '\e[?9001h'" + "\r")
-    expect(s, "\nok ")
+    expect(s, "\nok")  # Windows 10 の端末は行末の空白を送ってこない
     s.send("y")
     expect(s, PROMPT)
     time.sleep(0.5)
@@ -870,7 +874,7 @@ old, n, buf = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.create_string_buffer(20
 k.GetConsoleMode(h, ctypes.byref(old))
 k.SetConsoleMode(h, 0x208)
 out = open("CONOUT$", "w")
-print("\\x1b[?9001h", end="", file=out, flush=True)
+print("\\x1b[?9001hBEGIN", file=out, flush=True)
 time.sleep(2)
 print("READY", file=out, flush=True)
 k.ReadConsoleA(h, buf, 100, ctypes.byref(n), None)
@@ -889,7 +893,15 @@ k.SetConsoleMode(h, old)
     s.send("\x14")
     expect(s, "READY")
     s.send("a")
-    expect(s, r"INPUT b'\\x1b\[65;")
+    if "\x1b[?9001h" in s.raw():
+        # 新しい conhost は指定を端末へそのまま伝え、キーの形式は端末が決める。途中で解除されていないことを見る
+        expect(s, "INPUT b'")
+        running = s.raw().partition("BEGIN")[2].partition("READY")[0]
+        assert "\x1b[?9001l" not in running, repr(running)
+        return
+    # Windows 10 に付属の端末は win32-input-mode を持たず、キーは常に文字のまま届く
+    supported = sys.getwindowsversion().build >= 20348
+    expect(s, r"INPUT b'\\x1b\[65;" if supported else "INPUT b'a'")
 
 
 def test_win32_input_mode_with_daemon(s: Session) -> None:
