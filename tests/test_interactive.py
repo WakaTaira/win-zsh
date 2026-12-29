@@ -167,6 +167,16 @@ def test_ctrl_c_right_after_start(s: Session) -> None:
         assert lost == 0, f"{lost} 回取りこぼした: {line}"
 
 
+def test_ctrl_c_discards_typed_line(s: Session) -> None:
+    """読み終える前に Ctrl-C を押した行の続きが、次の行のコマンドとして動かないこと。"""
+    s.mark()
+    for _ in range(10):
+        s.send("true " + "a" * 60 + "\r\x03")
+        time.sleep(0.2)
+    assert not s.wait("not found", 0.5), s.text()[-300:]
+    run(s, "print still-$((40 + 2))", "still-42")
+
+
 def test_ctrl_c_with_traps(s: Session) -> None:
     """繰り返しの最中の Ctrl-C で、無視・捕捉・中断のそれぞれの指定が守られること。捕捉は 1 回押すごとに 1 度だけ動く。"""
     body = "C:/Windows/System32/cmd.exe /c exit"

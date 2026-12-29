@@ -237,7 +237,7 @@ typedef struct {
     volatile LONG termination_forwarded; /* 終了を求める通知を、fork した子へ伝え終えた */
     volatile LONG hangup_seq;       /* 上記の時点の fifo_seq。それより後に生まれた zsh には伝えない */
     volatile DWORD early_exit_pgid; /* Ctrl-C が配られる前に、それで終わった外部プログラムのグループ (無ければ 0) */
-    uint64_t early_exit_at;         /* 上記を記録した時刻 (GetTickCount64) */
+    uint64_t early_exit_at;         /* 上記を記録した時刻 (FILETIME) */
     volatile LONG fork_works;       /* fork した子が、一度でも初期化を終えた */
     volatile LONG64 last_interrupt; /* 最後に端末の Ctrl-C が届いた時刻 (GetTickCount64) */
     volatile int console_tio_ready; /* console_tio を初期化済み */

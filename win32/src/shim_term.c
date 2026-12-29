@@ -278,6 +278,27 @@ static size_t keybuf_count(void) {
     return (s_key_tail + WZSH_KEYBUF_SIZE - s_key_head) % WZSH_KEYBUF_SIZE;
 }
 
+/* 入力に並んだ記録のうち、最初の Ctrl-C の位置を返す。無ければ count を返す */
+static DWORD find_interrupt_key(const INPUT_RECORD *irs, DWORD count) {
+    DWORD i = 0;
+    while (i < count && !(wzsh_is_character_event(&irs[i]) && irs[i].Event.KeyEvent.uChar.UnicodeChar == 0x03)) i++;
+    return i;
+}
+
+/*
+ * 未読の入力を、並んでいる Ctrl-C の手前まで捨てる。Ctrl-C が並ぶのは、処理が遅れている間に ZLE へ戻り、
+ * 次の Ctrl-C が押された場合である。FlushConsoleInputBuffer() では、それまで失われる。
+ */
+static void drop_unread_input(HANDLE hIn) {
+    INPUT_RECORD irs[256];
+    DWORD queued, next, dropped;
+    do {
+        if (!PeekConsoleInputW(hIn, irs, 256, &queued)) return;
+        next = find_interrupt_key(irs, queued);
+        if (next == 0 || !wzsh_read_console_nowait(hIn, irs, next, &dropped)) return;
+    } while (next == queued);
+}
+
 /*
  * 端末の Ctrl-C で、まだ読まれていない入力を捨てる (POSIX で NOFLSH が無いときの動作)。
  * 捨てないと、直前に打った文字が、中断した行ではなく次の行に現れる。
@@ -288,7 +309,7 @@ void wzsh_console_discard_input(void) {
                              NULL, OPEN_EXISTING, 0, NULL);
     if (g_shm) InterlockedIncrement(&g_shm->input_discards);
     if (hIn == INVALID_HANDLE_VALUE) return;
-    FlushConsoleInputBuffer(hIn);
+    drop_unread_input(hIn);
     CloseHandle(hIn);
 }
 
@@ -425,6 +446,8 @@ static void pump_console_input_record(const INPUT_RECORD *ir) {
         cp = '\n';
     }
     if ((s_cur_tio.c_lflag & ISIG) && cp == 0x03 && s_cur_tio.c_cc[VINTR] == 0x03) {
+        /* 残すと、打ちかけの行の続きだけが、次の行のコマンドとして実行される */
+        discard_local_input();
         wzsh_post_signal_to_self(SIGINT);
         return;
     }
@@ -759,9 +782,9 @@ static void take_unread_interrupt(void) {
     HANDLE hIn = open_console(L"CONIN$");
     if (hIn == INVALID_HANDLE_VALUE) return;
     INPUT_RECORD irs[64];
-    DWORD queued = 0, i = 0;
+    DWORD queued = 0;
     if (!PeekConsoleInputW(hIn, irs, 64, &queued)) queued = 0;
-    while (i < queued && !(wzsh_is_character_event(&irs[i]) && irs[i].Event.KeyEvent.uChar.UnicodeChar == 0x03)) i++;
+    DWORD i = find_interrupt_key(irs, queued);
     if (i < queued) {
         wzsh_read_console_nowait(hIn, irs, i + 1, &queued);
         discard_local_input();

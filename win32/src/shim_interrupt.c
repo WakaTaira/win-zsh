@@ -178,8 +178,11 @@ static DWORD foreground_group(void) {
     return g_shm->fg_pgid ? g_shm->fg_pgid : g_my_pgid;
 }
 
-/* 配られる前に終わったジョブの報告を、同じ Ctrl-C によるものとみなす時間 */
-#define EARLY_EXIT_LIMIT_MS 200
+/*
+ * conhost は、端末につながったプロセスへ Ctrl-C を順に配る。zsh の番が来るまでにかかる時間の上限とみなす値。
+ * これより前に終わったジョブは、今回ではなく、前の Ctrl-C で終わったものである。
+ */
+#define DELIVERY_SPREAD_MS 30
 
 /*
  * 最後に押された Ctrl-C が、外部プログラムへ配り済みであるか（ロック保持前提）。前の Ctrl-C を受けても動き続けた
@@ -204,13 +207,15 @@ static int has_last_interrupt(const wzsh_proc_slot_t *slot) {
 void wzsh_interrupt_note_early_exit(const wzsh_proc_slot_t *slot) {
     if (wzsh_slot_is_shell(slot) || slot->term_sig != SIGINT || slot->notified_sig == SIGINT || has_last_interrupt(slot)) return;
     if (slot->pgid != foreground_group()) return;
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
     g_shm->early_exit_pgid = slot->pgid;
-    g_shm->early_exit_at = GetTickCount64();
+    g_shm->early_exit_at = (uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime;
 }
 
 /* 今の Ctrl-C で、配る前に終わったジョブのグループを返す。無ければ 0 を返す（ロック保持前提） */
 static DWORD early_exit_group(void) {
-    return GetTickCount64() - g_shm->early_exit_at < EARLY_EXIT_LIMIT_MS ? g_shm->early_exit_pgid : 0;
+    return g_shm->early_exit_at + DELIVERY_SPREAD_MS * FILETIME_PER_MS >= delivery_time() ? g_shm->early_exit_pgid : 0;
 }
 
 /* グループに、生きている者か、終わったことを親がまだ知らない先頭がいるか（ロック保持前提） */
