@@ -1805,8 +1805,10 @@ def test_append_after_truncation(exe: Path) -> None:
 
 def test_append_beside_native(exe: Path) -> None:
     """Windows 製のプログラムと MSYS 製のプログラムが同時に書いても、互いの行が消えないこと。"""
-    code = "import os\\nfor _ in range(5000): os.write(1, b'z\\\\n')"
-    script = f"""{{ sh -c 'for i in {{1..30000}}; do echo 0123456789abcde; done' & $PY -c $'{code.replace("'", chr(92) + "'")}'; wait }} >> o
+    # Python は起動するときに、共有している書き込みの位置を読んで書き戻す。その間に書かれた行は上書きされるため、
+    # 起動が済んでから書き始める
+    code = "import os\\nopen('ready', 'w').close()\\nfor _ in range(5000): os.write(1, b'z\\\\n')"
+    script = f"""{{ sh -c 'until [ -e ready ]; do :; done; for i in {{1..30000}}; do echo 0123456789abcde; done' & $PY -c $'{code.replace("'", chr(92) + "'")}'; wait }} >> o
 lines=(${{(f)"$(<o)"}}); print $#lines ${{(ou)lines}}"""
     with work_dir() as work:
         done = in_dir(exe, work, script)
