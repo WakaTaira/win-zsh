@@ -2,9 +2,11 @@
  * shim_proc.c - RtlCloneUserProcess による fork / Spawn Broker 経由の execve / waitpid / プロセスグループ
  */
 #include "winzsh_internal.h"
+#include <psapi.h>
 
 #define WZSH_CONSOLE_IN_SENTINEL  0xFFFFFFFFFFFFFFFEULL
 #define WZSH_CONSOLE_OUT_SENTINEL 0xFFFFFFFFFFFFFFFFULL
+#define CLONE_RETRY_WAIT_MAX_MS 256
 
 /*
  * 回収し終えた直近の子の記録。子は終了状態を公開してから実際に消えるまで僅かに生き続けるため、
@@ -335,15 +337,31 @@ static void discard_clone(const WZSH_RTL_USER_PROCESS_INFORMATION *info) {
 }
 
 /*
+ * 資源不足 (STATUS_INSUFFICIENT_RESOURCES) で断られた複製を、作業メモリを手放してからやり直す。
+ * 数時間にわたって大量に fork した Windows では、メモリに余裕があっても、特定のプロセスの複製だけが
+ * 断られ続けることがある。待つだけでは 10 秒以上続くが、そのプロセスのメモリの状態が変わると通る (実測)。
+ * 本当に資源が足りない場合に備えて、待ち時間を倍にしながら約 0.5 秒であきらめる。
+ */
+static NTSTATUS clone_with_retry(WZSH_RTL_USER_PROCESS_INFORMATION *info) {
+    for (DWORD wait_ms = 1;; wait_ms *= 2) {
+        ZeroMemory(info, sizeof(*info));
+        info->Length = sizeof(*info);
+        NTSTATUS st = g_RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, info);
+        if (st != STATUS_INSUFFICIENT_RESOURCES || wait_ms > CLONE_RETRY_WAIT_MAX_MS) return st;
+        WZSH_TRACE("fork", "status=0x%08lx retry_ms=%lu", (unsigned long)st, (unsigned long)wait_ms);
+        K32EmptyWorkingSet(GetCurrentProcess());
+        Sleep(wait_ms);
+    }
+}
+
+/*
  * コンソールの制御ハンドラが動いていない瞬間にプロセスを写し取る。確かめてから写し取るまでの間に
  * ハンドラが動いた場合は、子を捨ててやり直す。Ctrl-C が続いても進むよう、回数には上限がある。
  */
 static NTSTATUS clone_process(WZSH_RTL_USER_PROCESS_INFORMATION *info) {
     for (int attempt = 0;; attempt++) {
         LONG events = wzsh_console_wait_ctrl_handler();
-        ZeroMemory(info, sizeof(*info));
-        info->Length = sizeof(*info);
-        NTSTATUS st = g_RtlCloneUserProcess(RTL_CLONE_PROCESS_FLAGS_INHERIT_HANDLES, NULL, NULL, NULL, info);
+        NTSTATUS st = clone_with_retry(info);
         if (st != STATUS_SUCCESS || attempt >= 20 || !wzsh_console_was_interrupted(events)) return st;
         discard_clone(info);
     }
