@@ -259,6 +259,21 @@ typedef struct {
     int connected;
 } accept_state_t;
 
+/*
+ * まだ読み書きを始めていない接続 idle を採用する前に、読み書きを始めた接続が他に無いかを調べ直す。
+ * 書き手が終わると、作り手の zsh が残りのインスタンスへ空の接続を行う (release_waiter)。1 巡する間に
+ * 書き手の接続と終了、空の接続が続けて起きると、中身のある方を通り過ぎた後で空の接続に当たる。
+ * 空の接続が見えた時点で書き込みは済んでいるため、調べ直せば必ず中身のある方が見つかる。
+ */
+static int prefer_started_client(const pending_fifo_t *f, int idle, int we_write) {
+    for (int k = 0; k < FIFO_INSTANCES; k++) {
+        pipe_local_info_t info;
+        if (!f->server[k] || !query_pipe(f->server[k], &info) || info.state == PIPE_STATE_LISTENING) continue;
+        if (pending_read_size(&info) != FIFO_MAGIC_PROBE_SIZE && client_has_started(&info, we_write)) return k;
+    }
+    return idle;
+}
+
 /* 全インスタンスを 1 巡調べ、本命の接続があればその番号を、無ければ -1 を返す */
 static int find_active_client(const pending_fifo_t *f, accept_state_t *st, int we_write) {
     ULONGLONG now = GetTickCount64();
@@ -276,7 +291,9 @@ static int find_active_client(const pending_fifo_t *f, accept_state_t *st, int w
         if (!st->connected_at[k]) st->connected_at[k] = st->last_activity = now;
         if (info.state != PIPE_STATE_CONNECTED) continue;
         st->connected++;
-        if (client_is_zsh(f->server[k]) || now - st->connected_at[k] >= FIFO_IDLE_CLIENT_MS) return k;
+        if (client_is_zsh(f->server[k]) || now - st->connected_at[k] >= FIFO_IDLE_CLIENT_MS) {
+            return prefer_started_client(f, k, we_write);
+        }
     }
     return -1;
 }
