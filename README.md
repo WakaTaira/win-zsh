@@ -254,7 +254,7 @@ win-zsh は、`fork()` のために自分のプロセスを複製し、`kill -IN
 1. zip の SHA256 が、[Releases](https://github.com/WakaTaira/win-zsh/releases) に表示されている値と同じか確かめてください。違う場合は使わずに削除してください。
 
    ```powershell
-   Get-FileHash .\win-zsh-5.9.3-windows.4-x64.zip -Algorithm SHA256
+   Get-FileHash .\win-zsh-5.9.3-windows.5-x64.zip -Algorithm SHA256
    ```
 
 2. 同じなら、検出名とウイルス対策ソフトの名前を [Issues](https://github.com/WakaTaira/win-zsh/issues) で知らせてください。Defender の場合は、[Microsoft の窓口](https://www.microsoft.com/en-us/wdsi/filesubmission)へ誤検知として送ることもできます。
@@ -267,7 +267,7 @@ win-zsh は、`fork()` のために自分のプロセスを複製し、`kill -IN
 検査に合格したビルドから、リリースに添付する zip を作ります。版名は `<本家の版>-windows.<番号>`、タグはその先頭に `v` を付けたものです。
 
 ```powershell
-pwsh scripts/package.ps1 -Version 5.9.3-windows.4
+pwsh scripts/package.ps1 -Version 5.9.3-windows.5
 ```
 
 zip には、本家 `zsh` と PCRE2 のライセンス（`LICENSE-zsh`、`LICENSE-pcre2`）も入ります。作る前に `zsh.exe` で `zsh/pcre` を読み込めることを確かめ、読み込めなければ中止します。できた zip は Microsoft Defender で検査し、脅威が見つかれば削除して中止します。

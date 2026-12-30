@@ -17,7 +17,7 @@ This page covers the essentials. The [Japanese README](README.md), [DESIGN.md](D
 
 ## Requirements
 
-- 64-bit (x86_64) Windows 10 or 11. It is developed on Windows 11 and tested automatically on Windows Server 2025 and 2022. It has not been tested on a Windows 10 PC.
+- 64-bit (x86_64) Windows 10 or 11. It is developed on Windows 11 and tested automatically on Windows Server 2025 and 2022. The full test suite also passes on Windows 10 22H2 in a virtual machine, except for `--headless`, which needs Windows 11 24H2.
 - **Windows on ARM64 is not supported.** Use zsh in WSL there. v5.9.3-windows.3 and earlier still start on ARM64, but subshells and `$(...)` silently return nothing, so do not use them on ARM64.
 
 ## Install
@@ -51,7 +51,7 @@ win-zsh clones its own process to implement `fork()`, and starts a thread in oth
 1. Check that the SHA256 of the zip matches the value shown on the [Releases](https://github.com/WakaTaira/win-zsh/releases) page. If it does not, delete the file.
 
    ```powershell
-   Get-FileHash .\win-zsh-5.9.3-windows.4-x64.zip -Algorithm SHA256
+   Get-FileHash .\win-zsh-5.9.3-windows.5-x64.zip -Algorithm SHA256
    ```
 
 2. If it matches, please [open an issue](https://github.com/WakaTaira/win-zsh/issues) with the detection name and the name of your antivirus software. For Microsoft Defender, you can also report a false positive to [Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission).
