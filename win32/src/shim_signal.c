@@ -165,13 +165,18 @@ void wzsh_console_settle_exit_reason(DWORD exit_code) {
 }
 
 /* コンソールの制御イベントを処理する */
-static BOOL handle_console_event(DWORD ctrl_type, uint64_t received_at) {
+static BOOL handle_console_event(DWORD ctrl_type) {
     if (!g_shm) return FALSE;
     if (ctrl_type != CTRL_C_EVENT && ctrl_type != CTRL_BREAK_EVENT) return handle_termination(ctrl_type);
-    InterlockedExchange64(&g_shm->last_interrupt, (LONG64)GetTickCount64());
+    /* 混んでいると、このスレッドが動き出すのは配られてから遅れる。外部プログラムの終了時刻とは、配られた時刻で比べる */
+    FILETIME now;
+    GetSystemTimePreciseAsFileTime(&now);
+    uint64_t delivered_at = wzsh_interrupt_delivery_time();
+    int64_t lag = (int64_t)(((uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime) - delivered_at);
+    InterlockedExchange64(&g_shm->last_interrupt, (LONG64)GetTickCount64() - (lag > 0 ? lag / 10000 : 0));
     /* 割り込みは、セッションの代表 1 プロセスだけが配送を担い、重複配送を防ぐ */
     if (g_my_pid != g_shm->root_pid || is_superseded_wrapper()) return TRUE;
-    wzsh_forward_console_interrupt(received_at);
+    wzsh_forward_console_interrupt(delivered_at);
     return TRUE;
 }
 
@@ -179,10 +184,7 @@ static BOOL handle_console_event(DWORD ctrl_type, uint64_t received_at) {
 static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     InterlockedIncrement(&s_ctrl_handlers);
     InterlockedIncrement(&s_ctrl_events);
-    /* 外部プログラムの終了時刻と比べるため、他の処理より先に読む */
-    FILETIME now;
-    GetSystemTimePreciseAsFileTime(&now);
-    BOOL handled = handle_console_event(ctrl_type, (uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime);
+    BOOL handled = handle_console_event(ctrl_type);
     InterlockedDecrement(&s_ctrl_handlers);
     return handled;
 }

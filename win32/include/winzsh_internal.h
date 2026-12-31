@@ -163,6 +163,14 @@ typedef struct {
     uint64_t page_faults;
 } wzsh_usage_t;
 
+/* 終わった外部プログラムの記録 */
+typedef struct {
+    uint64_t started_at;            /* 時刻は FILETIME */
+    uint64_t ended_at;
+    int is_lone_cmd;                /* cmd.exe が、他のプログラムを 1 つも起動せずに終わった */
+    int by_interrupt;               /* SIGINT で終わった。共有メモリへ記録するときに決める */
+} wzsh_program_end_t;
+
 /* スロットの印 (flags)。複数のプロセスが同時に変えるため、Interlocked で操作する */
 enum {
     WZSH_FLAG_FIFO_WAITING = 1,     /* 自分が中身を担うプロセス置換のパイプを、相手が開くのを待っている */
@@ -265,8 +273,8 @@ typedef struct {
     volatile LONG console_closing;  /* 端末が閉じられた、または閉じられようとしている */
     volatile LONG termination_forwarded; /* 終了を求める通知を、fork した子へ伝え終えた */
     volatile LONG hangup_seq;       /* 上記の時点の fifo_seq。それより後に生まれた zsh には伝えない */
-    volatile DWORD early_exit_pgid; /* Ctrl-C が配られる前に、それで終わった外部プログラムのグループ (無ければ 0) */
-    uint64_t early_exit_at;         /* 上記を記録した時刻 (FILETIME) */
+    volatile DWORD early_exit_pgid; /* zsh が Ctrl-C を配る前に終わった、前面の外部プログラムのグループ (無ければ 0) */
+    wzsh_program_end_t early_exit;  /* 上記のプログラムの記録 */
     volatile LONG fork_works;       /* fork した子が、一度でも初期化を終えた */
     volatile LONG64 last_interrupt; /* 最後に端末の Ctrl-C が届いた時刻 (GetTickCount64) */
     volatile int console_tio_ready; /* console_tio を初期化済み */
@@ -407,6 +415,7 @@ void wzsh_forward_console_interrupt(uint64_t pressed_at);
 void wzsh_interrupt_note_program_end(HANDLE child, HANDLE job, const wchar_t *path);
 int wzsh_exits_by_interrupt(const wzsh_proc_slot_t *slot);
 void wzsh_interrupt_note_early_exit(const wzsh_proc_slot_t *slot);
+uint64_t wzsh_interrupt_delivery_time(void);
 void wzsh_interrupt_before_fork(void);
 void wzsh_interrupt_share_with_child(wzsh_proc_slot_t *child);
 void wzsh_interrupt_init_forked_child(void);

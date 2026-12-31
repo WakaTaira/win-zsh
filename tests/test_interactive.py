@@ -26,7 +26,7 @@ from pathlib import Path
 
 from conpty import Session
 from offscreen import ensure_offscreen
-from peer import until
+from peer import identify, starved, until
 from screen import Modes, Screen, read_modes, read_screen
 from skips import skipped
 
@@ -252,6 +252,19 @@ def test_handled_ctrl_c_keeps_status(s: Session) -> None:
             time.sleep(delay)
             s.send("\x03")
             expect(s, r"\nst=7.*" + PROMPT)
+
+
+def test_handled_ctrl_c_after_late_notice(s: Session) -> None:
+    """PC が混んで zsh への通知だけが遅れても、プログラムが処理し終えた Ctrl-C で、続きのコマンドを取り消さないこと。"""
+    small = ROOT / "build" / "bin" / "test_cleanup_on_interrupt.exe"
+    run(s, "zmodload zsh/zselect; print ok", "\nok")
+    for _ in range(3):
+        enter(s, f"{small.as_posix()}; st=$?; zselect -t 50; print st=$st", "READY")
+        time.sleep(0.2)
+        with starved(identify(s.pid)):
+            s.send("\x03")
+            time.sleep(0.7)
+        expect(s, r"\nst=7.*" + PROMPT)
 
 
 def test_ctrl_c_spares_gui_program(s: Session) -> None:

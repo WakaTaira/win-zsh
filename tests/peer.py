@@ -28,6 +28,8 @@ K32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 K32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 K32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
 K32.CloseHandle.argtypes = [wt.HANDLE]
+K32.SetProcessAffinityMask.argtypes = [wt.HANDLE, ct.c_size_t]
+K32.GetProcessAffinityMask.argtypes = [wt.HANDLE] + [ct.POINTER(ct.c_size_t)] * 2
 K32.GetProcessTimes.argtypes = [wt.HANDLE] + [ct.POINTER(ct.c_uint64)] * 4
 K32.QueryFullProcessImageNameW.argtypes = [
     wt.HANDLE,
@@ -37,6 +39,7 @@ K32.QueryFullProcessImageNameW.argtypes = [
 ]
 SYNCHRONIZE, PROCESS_TERMINATE, QUERY_LIMITED = 0x100000, 1, 0x1000
 SUSPEND_RESUME = 0x800
+QUERY_SET_INFORMATION = 0x600
 NT = ct.WinDLL("ntdll")
 NT.NtSuspendProcess.argtypes = NT.NtResumeProcess.argtypes = [wt.HANDLE]
 
@@ -172,6 +175,43 @@ def suspended(process: Process) -> Iterator[None]:
             yield
         finally:
             NT.NtResumeProcess(handle)
+
+
+@contextlib.contextmanager
+def starved(process: Process) -> Iterator[None]:
+    """その間だけ、プロセスを 1 つの CPU に限り、その CPU を優先度の高い処理で埋めて、ほとんど動けなくする。
+
+    suspended と違い、OS は新しいスレッドを作れる。混んだ PC で、通知を受けたスレッドが動き出せない状態になる。
+    """
+    # 同じ優先度の処理は交代で動くため、多くのスレッドで埋める。hashlib は GIL を離すので、同時に動ける
+    code = """import ctypes, hashlib, threading
+k = ctypes.WinDLL("kernel32")
+k.GetCurrentProcess.restype = k.GetCurrentThread.restype = ctypes.c_void_p
+k.SetPriorityClass.argtypes = k.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+k.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+k.SetPriorityClass(k.GetCurrentProcess(), 0x80)     # HIGH_PRIORITY_CLASS
+k.SetProcessAffinityMask(k.GetCurrentProcess(), 1)
+data = bytes(1 << 24)
+def spin():
+    k.SetThreadPriority(k.GetCurrentThread(), 15)   # THREAD_PRIORITY_TIME_CRITICAL
+    for _ in range(500): hashlib.sha256(data)
+threads = [threading.Thread(target=spin) for _ in range(12)]
+print(1, flush=True)
+for t in threads: t.start()"""
+    usual, system = ct.c_size_t(), ct.c_size_t()
+    with _opened(process, QUERY_SET_INFORMATION) as handle:
+        K32.GetProcessAffinityMask(handle, ct.byref(usual), ct.byref(system))
+        with subprocess.Popen(
+            [sys.executable, "-c", code], stdout=subprocess.PIPE
+        ) as busy:
+            try:
+                busy.stdout.read(1)
+                if not K32.SetProcessAffinityMask(handle, ct.c_size_t(1)):
+                    raise AssertionError(f"CPU を限れない: {process}")
+                yield
+            finally:
+                K32.SetProcessAffinityMask(handle, usual)
+                busy.kill()
 
 
 def cpu_seconds(process: Process) -> float:

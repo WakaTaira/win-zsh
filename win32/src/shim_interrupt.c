@@ -98,9 +98,9 @@ static int accepts_interrupt(HANDLE process, uint64_t peb) {
 }
 
 /* conhost がこの Ctrl-C を配った時刻 (FILETIME)。このスレッドは、配るときに作られる。混んでいると、動き出すのは遅れる */
-static uint64_t delivery_time(void) {
+uint64_t wzsh_interrupt_delivery_time(void) {
     FILETIME created, exited, kernel, user;
-    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) GetSystemTimePreciseAsFileTime(&created);
     return (uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime;
 }
 
@@ -109,7 +109,7 @@ static int may_have_attached_late(HANDLE process) {
     FILETIME created, exited, kernel, user;
     if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return 0;
     uint64_t born = (uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime;
-    return delivery_time() < born + LATE_ATTACH_MS * FILETIME_PER_MS;
+    return wzsh_interrupt_delivery_time() < born + LATE_ATTACH_MS * FILETIME_PER_MS;
 }
 
 /*
@@ -209,24 +209,54 @@ static int has_last_interrupt(const wzsh_proc_slot_t *slot) {
     return since_delivery <= GetTickCount64() - (ULONGLONG)g_shm->last_interrupt + CLOCK_ERROR_MS;
 }
 
+/* 終わった外部プログラムの記録。ラッパだけが持つ。まだ終わっていなければ、時刻は 0 である */
+static wzsh_program_end_t s_program_end;
+
 /*
- * 端末の Ctrl-C は、zsh が配るのを待たずに、プログラムへも直接届く。配る前に SIGINT で終わった外部プログラムを
- * 記録する（ロック保持前提）。zsh はジョブが SIGINT で終わると自分の trap も実行するため、同じ Ctrl-C を
- * シェルや次のジョブへ配ると、1 回押しただけで trap が 2 回動いてしまう。
+ * 終わった外部プログラムを、終了コードによらず、interrupted_at に配られた Ctrl-C で終わったものとするか。
+ * 1 つは、既に終了処理に入っていて受け取れなかった場合である。もう 1 つは cmd.exe である。cmd.exe は Ctrl-C を
+ * 受けてもエラーにせずに終わることが多く、利用者が処理を書く手段も無い。これら以外が返した値は、そのまま伝える。
+ */
+static int ended_by_interrupt(const wzsh_program_end_t *end, uint64_t interrupted_at) {
+    if (!end->ended_at) return 0;
+    if (end->ended_at <= interrupted_at) return 1;
+    uint64_t lasted = end->ended_at - interrupted_at;
+    if (end->is_lone_cmd && lasted < CMD_EXIT_LIMIT_MS * FILETIME_PER_MS) return 1;
+    return interrupted_at - end->started_at < EXITING_MAX_AGE_MS * FILETIME_PER_MS && lasted < EXITING_LIMIT_MS * FILETIME_PER_MS;
+}
+
+/*
+ * 端末の Ctrl-C は、zsh が配るのを待たずに、プログラムへも直接届く。配る前に終わった前面の外部プログラムを
+ * 記録する（ロック保持前提）。混んでいると、配り始めるのは数十ミリ秒遅れる。その間に終わったことを知らないと、
+ * 同じ Ctrl-C をシェルや次のジョブへ配り、続きのコマンドを取り消したり、trap を 2 回動かしたりする
+ * (zsh は、ジョブが SIGINT で終わると自分の trap も実行する)。
  * 前面にいないジョブ (止めてから bg で再開したものなど) の終了は、前面へ配るのを妨げないよう記録しない。
  */
 void wzsh_interrupt_note_early_exit(const wzsh_proc_slot_t *slot) {
-    if (wzsh_slot_is_shell(slot) || slot->term_sig != SIGINT || slot->notified_sig == SIGINT || has_last_interrupt(slot)) return;
+    if (wzsh_slot_is_shell(slot) || slot->notified_sig == SIGINT || has_last_interrupt(slot)) return;
     if (slot->pgid != foreground_group()) return;
-    FILETIME now;
-    GetSystemTimePreciseAsFileTime(&now);
     g_shm->early_exit_pgid = slot->pgid;
-    g_shm->early_exit_at = (uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime;
+    wzsh_program_end_t end = s_program_end;
+    end.by_interrupt = slot->term_sig == SIGINT;
+    if (end.by_interrupt) {
+        FILETIME now;
+        GetSystemTimePreciseAsFileTime(&now);
+        end.ended_at = (uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime;
+    }
+    g_shm->early_exit = end;
 }
 
-/* 今の Ctrl-C で、配る前に終わったジョブのグループを返す。無ければ 0 を返す（ロック保持前提） */
+/*
+ * 今の Ctrl-C を受けて、zsh が配る前に終わったジョブのグループを返す。無ければ 0 を返す（ロック保持前提）。
+ * 自分で処理して終わったプログラムは、配られた時刻より後に終わっている。それより前に終わっていたか、受け取れずに
+ * 終わったものは当たらない。その Ctrl-C はシェルが受け取る。短いプログラムを繰り返すループを止められるようにするためである。
+ */
 static DWORD early_exit_group(void) {
-    return g_shm->early_exit_at + DELIVERY_SPREAD_MS * FILETIME_PER_MS >= delivery_time() ? g_shm->early_exit_pgid : 0;
+    const wzsh_program_end_t *end = &g_shm->early_exit;
+    uint64_t delivered_at = wzsh_interrupt_delivery_time();
+    int took = end->by_interrupt ? end->ended_at + DELIVERY_SPREAD_MS * FILETIME_PER_MS >= delivered_at
+                                 : end->ended_at && !ended_by_interrupt(end, delivered_at);
+    return took ? g_shm->early_exit_pgid : 0;
 }
 
 /* グループに、生きている者か、終わったことを親がまだ知らない先頭がいるか（ロック保持前提） */
@@ -349,7 +379,7 @@ static void plan_busy_zle(interrupt_plan_t *plan) {
  * 端末の Ctrl-C をフォアグラウンドのプロセスグループへ配り、未読の入力を捨てる。
  * ジョブが終わってからシェルが端末を取り戻すまでの間は、受け取る者がいないため、シェルのグループへ配る。
  * ZLE のウィジェットが Ctrl-C を無視するプログラムを待っている場合は、終わった時点で続きをやめるよう ZLE にも配る。
- * pressed_at は、通知を受け取った時刻 (FILETIME) である。
+ * pressed_at は、Ctrl-C が配られた時刻 (FILETIME) である。
  */
 void wzsh_forward_console_interrupt(uint64_t pressed_at) {
     interrupt_plan_t *plan = (interrupt_plan_t *)calloc(1, sizeof(*plan));
@@ -373,41 +403,23 @@ void wzsh_forward_console_interrupt(uint64_t pressed_at) {
     free(plan);
 }
 
-/* 終わった外部プログラムの記録。ラッパだけが持つ */
-static uint64_t s_program_started_at;   /* 時刻は FILETIME。まだなら 0 */
-static uint64_t s_program_ended_at;
-static int s_program_was_lone_cmd;      /* cmd.exe が、他のプログラムを 1 つも起動せずに終わった */
-
 /* 外部プログラムの終了を記録する。終了を公開する前に呼ぶ */
 void wzsh_interrupt_note_program_end(HANDLE child, HANDLE job, const wchar_t *path) {
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION usage;
     FILETIME created, exited, kernel, user;
     const wchar_t *leaf = wcsrchr(path, L'\\');
     if (GetProcessTimes(child, &created, &exited, &kernel, &user)) {
-        s_program_started_at = (uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime;
-        s_program_ended_at = (uint64_t)exited.dwHighDateTime << 32 | exited.dwLowDateTime;
+        s_program_end.started_at = (uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime;
+        s_program_end.ended_at = (uint64_t)exited.dwHighDateTime << 32 | exited.dwLowDateTime;
     }
-    s_program_was_lone_cmd = _wcsicmp(leaf ? leaf + 1 : path, L"cmd.exe") == 0 && job &&
+    s_program_end.is_lone_cmd = _wcsicmp(leaf ? leaf + 1 : path, L"cmd.exe") == 0 && job &&
         QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &usage, sizeof(usage), NULL) &&
         usage.TotalProcesses == 1;
 }
 
-/*
- * Ctrl-C を受けた外部プログラムを、終了コードによらず SIGINT で終わったものとするか（ロック保持前提）。
- * 1 つは、既に終了処理に入っていて受け取れなかった場合である。もう 1 つは cmd.exe である。cmd.exe は Ctrl-C を
- * 受けてもエラーにせずに終わることが多く、利用者が処理を書く手段も無い。これら以外が返した値は、そのまま伝える。
- */
-static int program_ended_by_interrupt(uint64_t interrupted_at) {
-    if (!s_program_ended_at) return 0;
-    if (s_program_ended_at <= interrupted_at) return 1;
-    uint64_t lasted = s_program_ended_at - interrupted_at;
-    if (s_program_was_lone_cmd && lasted < CMD_EXIT_LIMIT_MS * FILETIME_PER_MS) return 1;
-    return interrupted_at - s_program_started_at < EXITING_MAX_AGE_MS * FILETIME_PER_MS && lasted < EXITING_LIMIT_MS * FILETIME_PER_MS;
-}
-
 /* 終了するプロセスが、受け取った SIGINT で終わったと報告すべきか（ロック保持前提）。配送される前に終わった zsh も当たる */
 int wzsh_exits_by_interrupt(const wzsh_proc_slot_t *slot) {
-    if (slot->interrupted_at) return program_ended_by_interrupt(slot->interrupted_at);
+    if (slot->interrupted_at) return ended_by_interrupt(&s_program_end, slot->interrupted_at);
     return (slot->pending_sigs & SIGINT_BIT) && !((slot->ignored_sigs | slot->caught_sigs) & SIGINT_BIT);
 }
 
