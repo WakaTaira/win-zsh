@@ -34,7 +34,11 @@ static void make_std_handles_inheritable(void) {
     }
 }
 
-/* コンソールが無ければ割り当てる。新しく割り当てた場合だけ 1 を返す */
+/*
+ * コンソールが無ければ割り当てる。新しく割り当てた場合だけ 1 を返す。
+ * 起動元がコンソール無しを指定すると、割り当てるのは Broker だけになる。その中で動く外部プログラムの出力も UTF-8 と
+ * なるよう、コードページは、zsh のセッションを始めるときではなく、ここで決める。
+ */
 int wzsh_console_attach(int headless) {
     DWORD pid;
     if (GetConsoleProcessList(&pid, 1) != 0) return 0;
@@ -44,6 +48,7 @@ int wzsh_console_attach(int headless) {
     alloc_console_options_t options = { headless ? ALLOC_MODE_NO_WINDOW : ALLOC_MODE_DEFAULT, FALSE, 0 };
     if (FAILED(alloc(&options, NULL)) || GetConsoleProcessList(&pid, 1) == 0) return 0;
     make_std_handles_inheritable();
+    wzsh_console_use_utf8_pages();
     return 1;
 }
 

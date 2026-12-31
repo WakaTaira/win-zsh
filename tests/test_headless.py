@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import shlex
 import shutil
 import subprocess
 import sys
@@ -175,6 +176,23 @@ def test_creation_flags(exe: str) -> None:
         assert run.finish() == 6, (name, run.text())
         assert run.text() == "x y\n", (name, run.text())
         assert not run.window, f"{name}: ウィンドウが現れた"
+
+
+def test_native_output_is_utf8(exe: str) -> None:
+    """コンソール無しで起動しても、外部プログラムの日本語の出力が化けないこと。入れ子の zsh の中でも同じとする。"""
+    line = "print -r -- $(cmd.exe /c 'echo 日本語')"
+    nested = shlex.join([Path(exe).as_posix(), "-fc", line])
+    script = f"{line} >&3\n{nested} >&3"
+    for name in ("CREATE_NO_WINDOW", "DETACHED_PROCESS"):
+        run = Run(
+            exe,
+            f"utf8_{name.lower()}",
+            script,
+            flags=getattr(subprocess, name),
+        )
+        run.finish()
+        log = run.log.read_bytes().decode("utf-8", "backslashreplace")
+        assert log == "日本語\n日本語\n", (name, log)
 
 
 def run_one(name: str, exe: str) -> tuple[bool, str]:

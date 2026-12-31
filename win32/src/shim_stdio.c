@@ -5,7 +5,8 @@
  * zsh の組み込み (print / echo 等) は stdio で出力するため、このままでは
  * `while :; do print x; done | head -1` のような書き手が終了しない。
  * 失敗時だけ OS エラーを調べ、パイプ切断であれば SIGPIPE と EPIPE に、/dev/full への書き込みであれば ENOSPC に変換する。
- * パイプへの書き出しは、待っている間もシグナルを受け取れるよう、CRT に任せず自前で行う。
+ * パイプへの書き出しは、待っている間もシグナルを受け取れるよう、CRT に任せず自前で行う。コンソールへの書き出しも、
+ * コードページの影響を受けないよう、自前で行う (shim_conout.c)。
  */
 #define WINZSH_SHIM_IMPL 1
 #include "winzsh_internal.h"
@@ -122,11 +123,11 @@ int wzsh_memstream_close(FILE *fp, int *rc) {
     return 1;
 }
 
-/* --- パイプへの出力 --- */
+/* --- パイプとコンソールへの出力 --- */
 
 /*
  * CRT の stdio は、パイプが詰まると WriteFile から戻らず、シグナルで中断できない。
- * 書き出しだけを shim_pipe.c で行い、バッファの管理は CRT の FILE のまま使う。
+ * 書き出しだけを自前で行い、バッファの管理は CRT の FILE のまま使う。
  * _ptr - _base が未出力の長さ、_cnt がバッファの残りであり、_cnt を 0 にすれば CRT は次の出力で仕切り直す。
  */
 
@@ -137,7 +138,17 @@ static int is_pipe_stream(FILE *fp) {
     return type == WZSH_FD_PIPE || type == WZSH_FD_FIFO_SERVER || type == WZSH_FD_SOCKET;
 }
 
-/* 失敗したパイプへの未出力分を捨てる。残すと、終了時などに同じ失敗を繰り返す */
+static int is_console_stream(FILE *fp) {
+    int fd = _fileno(fp);
+    return fd >= 0 && fd < WZSH_MAX_FDS && (fp->_flag & _IOWRT) && g_fd_meta[fd].type == WZSH_FD_CONSOLE_OUT;
+}
+
+/* 書き出しを CRT に任せず、自前で行う出力先か */
+static int writes_through_shim(FILE *fp) {
+    return is_pipe_stream(fp) || is_console_stream(fp);
+}
+
+/* 失敗した出力先への未出力分を捨てる。残すと、終了時などに同じ失敗を繰り返す */
 static void discard_buffer(FILE *fp) {
     if (fp->_base) fp->_ptr = fp->_base;
     fp->_cnt = 0;
@@ -174,6 +185,7 @@ static ssize_t socket_write_step(FILE *fp, int fd, const void *buf, size_t n) {
 static ssize_t write_step(FILE *fp, const void *buf, size_t n) {
     int fd = _fileno(fp);
     if (g_fd_meta[fd].type == WZSH_FD_SOCKET) return socket_write_step(fp, fd, buf, n);
+    if (g_fd_meta[fd].type == WZSH_FD_CONSOLE_OUT) return wzsh_console_write(fd, buf, n);
     ssize_t done = wzsh_pipe_write_once(fd, wzsh_fd_write_handle(fd), buf, n);
     if (done < 0) {
         int err = errno;
@@ -191,7 +203,7 @@ static ssize_t write_step(FILE *fp, const void *buf, size_t n) {
  * バッファの中身を書き出す。失敗した場合は、glibc の stdio と同じく残りを捨てる。
  * ハンドラの中の出力が先に書き出すことがあるため、毎回長さを調べ直す。
  */
-static int drain_pipe(FILE *fp) {
+static int drain_stream(FILE *fp) {
     size_t left;
     while (fp->_base && (fp->_flag & _IOWRT) && (left = (size_t)(fp->_ptr - fp->_base)) > 0) {
         ssize_t done = write_step(fp, fp->_base, left);
@@ -230,16 +242,21 @@ static size_t write_direct(FILE *fp, const char *buf, size_t total) {
     return done;
 }
 
-/* バッファに収まる長さか。収まらないものを CRT へ渡すと、CRT がパイプへ直接書いてしまう */
-static int fits_in_buffer(const FILE *fp, size_t total) {
-    size_t capacity = fp->_bufsiz > 0 ? (size_t)fp->_bufsiz : 512;
-    return !(fp->_flag & _IONBF) && total < capacity;
+/* CRT は、端末につながった標準出力と標準エラー出力には、setvbuf() を呼ぶまでバッファを作らず、1 バイトずつ直接書く */
+static int has_no_buffer(FILE *fp) {
+    return (fp->_flag & _IONBF) || (!fp->_base && (fp == stdout || fp == stderr) && is_console_stream(fp));
 }
 
-static size_t pipe_fwrite(const void *buf, size_t total, FILE *fp) {
+/* バッファに収まる長さか。収まらないものを CRT へ渡すと、CRT が出力先へ直接書いてしまう */
+static int fits_in_buffer(FILE *fp, size_t total) {
+    size_t capacity = fp->_bufsiz > 0 ? (size_t)fp->_bufsiz : 512;
+    return !has_no_buffer(fp) && total < capacity;
+}
+
+static size_t shim_fwrite(const void *buf, size_t total, FILE *fp) {
     if (fp->_cnt > 0 && total <= (size_t)fp->_cnt) return fwrite(buf, 1, total, fp);
-    wzsh_poll_signals_hook();
-    if (drain_pipe(fp) != 0) return 0;
+    if (is_pipe_stream(fp)) wzsh_poll_signals_hook();
+    if (drain_stream(fp) != 0) return 0;
     if (fits_in_buffer(fp, total)) return fwrite(buf, 1, total, fp);
     return write_direct(fp, (const char *)buf, total);
 }
@@ -247,7 +264,7 @@ static size_t pipe_fwrite(const void *buf, size_t total, FILE *fp) {
 /* CRT に任せずに書き出す。メモリへの出力にも使う */
 static size_t write_formatted(FILE *fp, const char *text, size_t len) {
     mem_stream_t *m = mem_stream_of(fp);
-    return m ? mem_write(m, text, len) : pipe_fwrite(text, len, fp);
+    return m ? mem_write(m, text, len) : shim_fwrite(text, len, fp);
 }
 
 static int format_and_write(FILE *fp, const char *fmt, va_list ap) {
@@ -273,9 +290,18 @@ static void discard_pipe_streams(void) {
     if (is_pipe_stream(stderr)) discard_buffer(stderr);
 }
 
+/* 溜まっている出力をすべて書き出す。CRT に任せる前に、コンソールの分を自前で済ませる */
+static int flush_all(void) {
+    int failed = 0;
+    for (int i = 0; i < _IOB_ENTRIES; i++) {
+        if (is_console_stream(&_iob[i]) && drain_stream(&_iob[i]) != 0) failed = 1;
+    }
+    return fflush(NULL) != 0 || failed ? EOF : 0;
+}
+
 /* fork と exec の前に、溜まっている出力を書き出す。詰まったパイプの分は、書き出すと戻れないため手元に残す */
 void wzsh_stdio_flush_before_fork(void) {
-    if (s_interrupt_depth == 0) fflush(NULL);
+    if (s_interrupt_depth == 0) flush_all();
 }
 
 /* fork した子の初期化。親の手元に残した出力を子が重ねて書かないようにする */
@@ -292,9 +318,9 @@ void wzsh_stdio_flush_at_exit(void) {
     if (s_interrupt_depth && g_is_forked_child) discard_pipe_streams();
     FILE *streams[2] = { stdout, stderr };
     for (int i = 0; i < 2; i++) {
-        if (is_pipe_stream(streams[i]) && drain_pipe(streams[i]) != 0) discard_buffer(streams[i]);
+        if (is_pipe_stream(streams[i]) && drain_stream(streams[i]) != 0) discard_buffer(streams[i]);
     }
-    fflush(NULL);
+    flush_all();
 }
 
 /* --- 端末やパイプからの入力 --- */
@@ -362,17 +388,16 @@ int wzsh_fflush(FILE *fp) {
         mem_publish(m);
         return 0;
     }
-    if (fp && is_pipe_stream(fp)) {
-        wzsh_poll_signals_hook();
-        return drain_pipe(fp);
-    }
-    return checked(fflush(fp), fp ? fp : stdout);
+    if (!fp) return checked(flush_all(), stdout);
+    if (!writes_through_shim(fp)) return checked(fflush(fp), fp);
+    if (is_pipe_stream(fp)) wzsh_poll_signals_hook();
+    return drain_stream(fp);
 }
 
 size_t wzsh_fwrite(const void *buf, size_t size, size_t n, FILE *fp) {
     mem_stream_t *m = mem_stream_of(fp);
     if (m) return size ? mem_write(m, buf, size * n) / size : 0;
-    if (size && n && is_pipe_stream(fp)) return pipe_fwrite(buf, size * n, fp) / size;
+    if (size && n && writes_through_shim(fp)) return shim_fwrite(buf, size * n, fp) / size;
     size_t done = fwrite(buf, size, n, fp);
     if (done < n) report_failure(fp);
     return done;
@@ -388,9 +413,9 @@ int wzsh_fputs(const char *s, FILE *fp) {
         size_t len = strlen(s);
         return mem_write(m, s, len) == len ? (int)len : EOF;
     }
-    if (is_pipe_stream(fp)) {
+    if (writes_through_shim(fp)) {
         size_t len = strlen(s);
-        return pipe_fwrite(s, len, fp) == len ? 0 : EOF;
+        return shim_fwrite(s, len, fp) == len ? 0 : EOF;
     }
     return checked(fputs(s, fp), fp);
 }
@@ -401,9 +426,9 @@ int wzsh_fputc(int c, FILE *fp) {
         unsigned char byte = (unsigned char)c;
         return mem_write(m, &byte, 1) == 1 ? byte : EOF;
     }
-    if (is_pipe_stream(fp)) {
+    if (fp->_cnt <= 0 && writes_through_shim(fp)) {
         unsigned char byte = (unsigned char)c;
-        return pipe_fwrite(&byte, 1, fp) == 1 ? byte : EOF;
+        return shim_fwrite(&byte, 1, fp) == 1 ? byte : EOF;
     }
     return checked(fputc(c, fp), fp);
 }
@@ -414,7 +439,7 @@ int wzsh_puts(const char *s) {
 }
 
 static int stream_vfprintf(FILE *fp, const char *fmt, va_list ap) {
-    if (mem_stream_of(fp) || is_pipe_stream(fp)) return format_and_write(fp, fmt, ap);
+    if (mem_stream_of(fp) || writes_through_shim(fp)) return format_and_write(fp, fmt, ap);
     return checked(vfprintf(fp, fmt, ap), fp);
 }
 

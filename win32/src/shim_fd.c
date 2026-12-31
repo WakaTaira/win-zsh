@@ -1051,7 +1051,8 @@ static int poll_until_ready(struct wzsh_pollfd *fds, nfds_t nfds, int64_t timeou
             return ready_count;
         }
 
-        wzsh_console_check_busy_widget();
+        if (terminal) wzsh_console_watch_modes();
+        else wzsh_console_check_busy_widget();
         int64_t span = poll_span(terminal_woke ? 0 : idle, polling || terminal_woke);
         if (timeout_ms > 0) {
             int64_t left = timeout_ms * 10000 - (int64_t)(wzsh_monotonic_100ns() - start);
@@ -1277,7 +1278,7 @@ static int refuses_writing(int fd) {
  * fdopen() 実装:
  * zsh の SHTTY (/dev/tty を O_RDWR で開いた FD) は入力待機の都合上 CONIN$ を保持しているため、
  * shout = fdopen(SHTTY, "w") で書き込みストリームを作る際は専用の CONOUT$ FD を割り当てて結合する。
- * これにより CRT の fwrite/fprintf/fflush(shout) が直接 CONOUT$ へ出力される。
+ * これにより fwrite/fprintf/fflush(shout) が CONOUT$ へ出力される (shim_stdio.c)。
  */
 FILE *wzsh_fdopen(int fd, const char *mode) {
     if (fd < 0 || fd >= WZSH_MAX_FDS || !mode) {

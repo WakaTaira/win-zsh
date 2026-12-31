@@ -86,8 +86,7 @@ static void emit(const char *text, size_t n) {
 }
 
 static void flush_output(void) {
-    DWORD written = 0;
-    if (s_pending.len) WriteFile(s_out, s_pending.data, (DWORD)s_pending.len, &written, NULL);
+    if (s_pending.len) wzsh_conout_write(s_out, s_pending.data, s_pending.len);
     s_pending.len = 0;
 }
 

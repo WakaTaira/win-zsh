@@ -812,7 +812,7 @@ int wzsh_runtime_init(int *argc, char ***argv) {
     wzsh_unsetenv("WINZSH_SHM_NAME");
 
     wzsh_signal_init_process();
-    wzsh_term_init();
+    wzsh_term_init(!is_nested);
     /* 別のプログラムに置き換わる場合は、受け取った環境変数をそのまま渡す。シバンの解決に使う PATH だけは直す */
     if (starts_session && start.program) normalize_path_env();
     else normalize_initial_env(is_nested || starts_session);

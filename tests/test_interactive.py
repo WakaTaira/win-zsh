@@ -10,6 +10,8 @@ HOME と ZDOTDIR は build/interactive に隔離し、利用者の設定・履�
 from __future__ import annotations
 
 import argparse
+import ctypes
+import dataclasses
 import itertools
 import os
 import re
@@ -25,13 +27,14 @@ from pathlib import Path
 from conpty import Session
 from offscreen import ensure_offscreen
 from peer import until
-from screen import Screen, read_screen
+from screen import Modes, Screen, read_modes, read_screen
 from skips import skipped
 
 ROOT = Path(__file__).resolve().parent.parent
 AREA = ROOT / "build" / "interactive"
 # 古い conhost は、描き直すときに行末の空白を省く
 PROMPT = r"PROMPT>\s"
+SYNCHRONIZE = 0x00100000
 PYTHON = f"'{Path(sys.executable).as_posix()}'"
 RC = """\
 PROMPT='PROMPT> '; RPROMPT='<RP>'
@@ -1934,7 +1937,7 @@ open("CONOUT$", "w").write(("KEPT" if kept else "BROKEN") + str([hex(v) for v in
 
 
 def test_program_in_widget_keeps_console_mode(s: Session) -> None:
-    """ウィジェットの fzf などが選んだ端末の設定を、同じパイプラインの別のプログラムやループが変えないこと。"""
+    """ウィジェットの fzf などが選んだ端末の設定を、同じパイプラインの別のプログラムやループ、背景のジョブの終了が変えないこと。"""
     script = AREA / "watch_mode.py"
     script.write_text(MODE_WATCHER, encoding="utf-8")
     tui = f"{PYTHON} '{script.as_posix()}' 208"
@@ -1944,6 +1947,7 @@ def test_program_in_widget_keeps_console_mode(s: Session) -> None:
         f"{{ repeat 12 {{ {whoami}; zselect -t 10 }} }} | {tui}",
         f"{tui} | while read -r x; do :; done",
         f"{tui} | {{ local i; for ((i = 0; i < 300000; i++)); do :; done; cat }}",
+        f"{{ zselect -t 100 }} &! {tui}",
     ):
         start_widget(s, body)
         expect(s, "KEPT.*WIDGET_END", 20)
@@ -2022,6 +2026,260 @@ print("SAME" if mode() == before else "CHANGED", flush=True)
     zsh = shutil.which("zsh")
     with Session(sys.executable, [str(script), zsh], env=env, cwd=str(AREA)) as outer:
         expect(outer, "SAME", 20)
+
+
+# 端末の設定を変え、元へ戻さずに終わる。引数は「どの設定=16 進の値」
+MODE_LEAVER = """
+import ctypes, sys
+k = ctypes.windll.kernel32
+k.CreateFileW.restype = ctypes.c_void_p
+for name, _, value in (arg.partition("=") for arg in sys.argv[1:]):
+    h = ctypes.c_void_p(k.CreateFileW(name, 0xC0000000, 3, None, 3, 0, None))
+    k.SetConsoleMode(h, int(value, 16))
+"""
+
+
+def leaver(*settings: str) -> str:
+    """端末の設定を変えたまま終わるプログラムの、コマンド行。"""
+    script = AREA / "leave_mode.py"
+    script.write_text(MODE_LEAVER, encoding="utf-8")
+    return " ".join([PYTHON, f"'{script.as_posix()}'", *(f"'{s}'" for s in settings)])
+
+
+def console_modes(s: Session) -> Modes:
+    """端末の設定。マウスでの選択など、利用者がウィンドウごとに選ぶもの (0xE0) は除く。"""
+    modes = read_modes(s.pid)
+    return dataclasses.replace(modes, input=modes.input & ~0xE0)
+
+
+def settled_modes(s: Session, wanted: Modes | None = None) -> Modes:
+    """端末の設定を読む。wanted があれば、その設定になるまで少し待つ。"""
+    modes = console_modes(s)
+    deadline = time.monotonic() + 5
+    while wanted and modes != wanted and time.monotonic() < deadline:
+        time.sleep(0.1)
+        modes = console_modes(s)
+    return modes
+
+
+def expect_editing_keys(s: Session) -> None:
+    """Alt-b が単語を戻り、2 行の貼り付けが、実行されずに編集中の行へ入ること。"""
+    s.send("\x15")
+    s.mark()
+    s.send("print one two\x1bbX\r")
+    expect(s, r"\none Xtwo.*" + PROMPT)
+    s.mark()
+    s.send("\x1b[200~print PA${:-1}\rprint PA${:-2}\x1b[201~")
+    time.sleep(0.7)
+    assert "PA1" not in s.text(), f"貼り付けただけで実行された: {s.text()!r}"
+    s.send("\r")
+    expect(s, r"\nPA1.*\nPA2.*" + PROMPT)
+
+
+# zsh を起動し、その zsh が動き始めたら終わる。引数 2 があれば、代わりに待ち続ける
+ZSH_STARTER = """
+import os, subprocess, sys, time
+wait = "print $$ >|pid; mv pid started; until [[ -e go ]]; do zselect -t 5; done"
+line = "zmodload zsh/zselect; zmodload -F zsh/files b:mv; " + wait
+subprocess.Popen([sys.argv[1], "-fc", line], stdin=subprocess.DEVNULL)
+while not os.path.exists("started"):
+    time.sleep(0.02)
+if len(sys.argv) > 2:
+    time.sleep(60)
+"""
+
+
+def start_waiting_zsh(s: Session, tail: str) -> tuple[Path, int]:
+    """Python を挟んで、合図を待つ zsh を裏に残す。合図のファイルと、その zsh の PID を返す。"""
+    area = AREA / "late"
+    area.mkdir(exist_ok=True)
+    for name in ("started", "go"):
+        (area / name).unlink(missing_ok=True)
+    script = AREA / "start_zsh.py"
+    script.write_text(ZSH_STARTER, encoding="utf-8")
+    zsh = Path(shutil.which("zsh")).as_posix()
+    line = f"{PYTHON} '{script.as_posix()}' '{zsh}' {tail}"
+    run(s, f"cd '{area.as_posix()}'; {line}; print left=$((1+1))", r"\nleft=2")
+    until((area / "started").exists, "zsh が動き始めない", 20)
+    return area / "go", int((area / "started").read_text())
+
+
+def finish_waiting_zsh(go: Path, pid: int) -> None:
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    process = ctypes.c_void_p(kernel32.OpenProcess(SYNCHRONIZE, False, pid))
+    assert process.value, "待っているはずの zsh が無い"
+    go.touch()
+    ended = kernel32.WaitForSingleObject(process, 20000) == 0
+    kernel32.CloseHandle(process)
+    assert ended, "zsh が終わらない"
+
+
+def test_ctrl_c_after_late_zsh(s: Session) -> None:
+    """裏で動いていた zsh が、前面のプログラムの動作中に終わっても、Ctrl-C が効くこと。"""
+    go, pid = start_waiting_zsh(s, "wait &!")
+    enter(s, "ping -n 30 127.0.0.1", "127.0.0.1.*127.0.0.1")
+    before = console_modes(s)
+    finish_waiting_zsh(go, pid)
+    assert console_modes(s) == before, (before, console_modes(s))
+    s.mark()
+    s.send("\x03")
+    expect(s, PROMPT, 5)
+
+
+def test_editing_after_late_zsh(s: Session) -> None:
+    """前面のプログラムが残した zsh が、プロンプトへ戻った後に終わっても、編集中の設定が変わらないこと。"""
+    before = console_modes(s)
+    go, pid = start_waiting_zsh(s, "")
+    settled_modes(s, before)
+    finish_waiting_zsh(go, pid)
+    assert console_modes(s) == before, (before, console_modes(s))
+    expect_editing_keys(s)
+
+
+# 端末の設定を put() で変え、get() で読む。後ろに続きをつないで使う
+CONSOLE_SETTINGS = """
+import ctypes, subprocess, sys
+k = ctypes.windll.kernel32
+k.CreateFileW.restype = ctypes.c_void_p
+con = [ctypes.c_void_p(k.CreateFileW(n, 0xC0000000, 3, None, 3, 0, None)) for n in ("CONIN$", "CONOUT$")]
+def put(modes, page):
+    for h, mode in zip(con, modes):
+        k.SetConsoleMode(h, mode)
+    k.SetConsoleCP(page), k.SetConsoleOutputCP(page)
+def get():
+    now = ctypes.c_ulong(), ctypes.c_ulong()
+    for h, mode in zip(con, now):
+        k.GetConsoleMode(h, ctypes.byref(mode))
+    return [mode.value for mode in now], k.GetConsoleCP(), k.GetConsoleOutputCP()
+def report(name, wanted):
+    now = get()
+    print(name, "SAME" if now == wanted else f"CHANGED {wanted} {now}", flush=True)
+put((0x1F7, 3), 437)
+started = get()
+"""
+
+
+def settings_script(name: str, body: str) -> str:
+    """端末の設定を調べる Python の台本を作り、起動する zsh を引数に付けたコマンド行を返す。"""
+    script = AREA / name
+    script.write_text(CONSOLE_SETTINGS + body, encoding="utf-8")
+    zsh = Path(shutil.which("zsh")).as_posix()
+    return f"{PYTHON} '{script.as_posix()}' '{zsh}'"
+
+
+def test_zsh_leaves_settings_of_others(s: Session) -> None:
+    """zsh が、自分の変えた設定を終了時に戻し、その間に他のプログラムが変えた設定は戻さないこと。"""
+    body = """
+def check(name, line, change=None):
+    put((0x1F7, 3), 437)
+    p = subprocess.Popen([sys.argv[1], "-fc", line + "; read x"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    p.stdout.read(1)
+    if change:
+        put(*change)
+    wanted = get() if change else started
+    p.communicate(b"go")
+    report(name, wanted)
+check("first", "stty -echo </dev/tty; print S")
+check("second", "print S", ((0x208, 5), 932))
+check("third", "stty -echo </dev/tty; print S", ((0x208, 5), 932))
+check("fourth", "stty -icanon </dev/tty; print S", ((0x208, 5), 932))
+"""
+    run(s, settings_script("leave_others.py", body), "fourth (SAME|CHANGED)")
+    assert "CHANGED" not in s.text(), s.text()
+
+
+def test_script_returns_settings_after_cmd(s: Session) -> None:
+    """台本の中の cmd.exe が入力の設定を足して残しても、stty で変えた分は、終了時に元へ戻ること。"""
+    body = """
+def check(name, line):
+    put((0x1F7, 3), 437)
+    subprocess.call([sys.argv[1], "-fc", line], stdout=subprocess.DEVNULL)
+    report(name, started)
+check("first", "stty -icanon -echo; cmd.exe /c ver")
+check("second", "stty -icanon -echo; cmd.exe /c ver; kill -INT $$")
+check("third", "stty -echo; exec cmd.exe /c ver")
+"""
+    run(s, settings_script("after_cmd.py", body), "third (SAME|CHANGED)")
+    assert "CHANGED" not in s.text(), s.text()
+
+
+def test_interactive_zsh_returns_settings(s: Session) -> None:
+    """対話の zsh は、中で動かしたプログラムが設定を変えて残しても、終了時に起動した側の設定へ戻すこと。"""
+    body = """
+subprocess.call([sys.argv[1], "-fi"])
+report("returned", started)
+"""
+    enter(s, settings_script("return_settings.py", body), r"%\s")
+    s.mark()
+    s.send("chcp.com 932; print set$((1+1))\r")
+    expect(s, r"\nset2.*%\s")
+    s.send(f"exec {leaver('CONIN$=7', 'CONOUT$=1')}\r")
+    expect(s, "returned (SAME|CHANGED).*" + PROMPT)
+    assert "CHANGED" not in s.text(), s.text()
+
+
+def test_editing_after_program_in_widget(s: Session) -> None:
+    """nvim のように、ウィジェットのプログラムが端末の設定を変えて終わっても、編集を続けられること。"""
+    before = console_modes(s)
+    start_widget(s, leaver("CONIN$=7", "CONOUT$=1") + "; zle -M DONE")
+    expect(s, "DONE")
+    assert settled_modes(s, before) == before, (before, console_modes(s))
+    expect_editing_keys(s)
+
+
+def test_editing_after_background_cmd(s: Session) -> None:
+    """背景の cmd.exe が編集中に入力の設定を変えても、元へ戻ること。戻らないと Ctrl-C が起動した側へ届く。"""
+    before = console_modes(s)
+    mark = AREA / "cmd_ended"
+    # &! で切り離すと、終わったことが表示されず、行の描き直しで設定が戻ることもない
+    job = f"{{ cmd.exe /c 'ping -n 2 127.0.0.1 >nul'; : >'{mark.as_posix()}' }}"
+    run(s, f"{job} &!; print left=$((1+1))", r"\nleft=2")
+    until(mark.exists, "cmd.exe が終わらない", 20)
+    assert settled_modes(s, before) == before, (before, console_modes(s))
+
+
+def test_editing_while_background_job_runs(s: Session) -> None:
+    """背景のプログラムが端末の設定を変え、ジョブがまだ続いていても、編集中の設定へ戻ること。"""
+    before = console_modes(s)
+    mark = AREA / "mode_left"
+    left = f": >'{mark.as_posix()}'; {PYTHON} -c 'import time; time.sleep(60)'"
+    for program in (leaver("CONIN$=7", "CONOUT$=1"), "cmd.exe /c ver >/dev/null"):
+        mark.unlink(missing_ok=True)
+        run(s, f"{{ {program}; {left}; : }} &; print left=$((1+1))", r"\nleft=2")
+        until(mark.exists, "背景のプログラムが終わらない", 20)
+        assert settled_modes(s, before) == before, (before, console_modes(s))
+        expect_editing_keys(s)
+        run(s, "kill %%; wait; print ended=$((1+1))", r"\nended=2")
+
+
+def test_output_after_mode_is_left(s: Session) -> None:
+    """プログラムが出力の設定を変えて終わっても、折り返しと色が次の出力から効くこと。"""
+    run(s, "precmd() { print -P '%F{green}~/proj%f' }", "~/proj")
+    for mode in ("4", "3", "0"):
+        run(s, leaver("CONOUT$=" + mode), "~/proj")
+        shown = "\n".join(read_screen(s.pid).lines)
+        assert "[32m" not in shown and "[1m" not in shown, (mode, shown)
+        run(s, "print -n NOEOL${:-1}", "NOEOL1")
+        line = "print ${(l:130::x:):-}END"
+        run(s, f"{leaver('CONOUT$=' + mode)}; {line}", "x{120}")
+        shown = "".join(read_screen(s.pid).lines)
+        assert "NOEOL1" in shown and "x" * 130 + "END" in shown, (mode, shown)
+
+
+def test_japanese_after_code_page_is_changed(s: Session) -> None:
+    """プログラムがコードページを変えて残しても、zsh の表示が化けず、選んだコードページも保たれること。"""
+    for change in ("chcp.com 932", "print $(chcp.com 437)"):
+        page = change.rstrip(")").split()[-1]
+        run(s, change, page)
+        run(s, "print -r -- '日本語テスト'${:-1}", r"日本語テスト'.*\n日本語テスト1")
+        run(s, "chcp.com", page)
+    # 1 文字が 2 回に分けて書かれても、1 文字として出る。文字にならない列は、置き換えて出す
+    run(s, r"print -n '\xf0\x9f'; print -n '\x98'; print '\x80'OK", "\n\U0001f600OK")
+    run(s, r"print A'\xe6'B'\xff'C", "\nA\ufffdB\ufffdC")
+    # 一度に書く量の境目で、文字が割れない
+    run(s, "x=${(l:9000::あ:)}; clear; print -rn -- $x; print END", "あEND")
+    assert s.text().count("あ") >= 9000 and "\ufffd" not in s.text()
 
 
 def start_as_new_user(exe: str, home: Path) -> Session:

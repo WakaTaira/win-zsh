@@ -83,100 +83,159 @@ static DWORD input_mode_for(const struct termios *tio, DWORD current) {
     return mode | keep;
 }
 
-static void apply_console_modes_from_termios(const struct termios *tio) {
-    HANDLE hOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (hOut != INVALID_HANDLE_VALUE) {
-        DWORD out_mode = 0;
-        if (GetConsoleMode(hOut, &out_mode)) {
-            out_mode |= ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-            if ((tio->c_oflag & OPOST) && (tio->c_oflag & ONLCR)) {
-                out_mode &= ~DISABLE_NEWLINE_AUTO_RETURN;
-            } else {
-                out_mode |= DISABLE_NEWLINE_AUTO_RETURN;
-            }
-            SetConsoleMode(hOut, out_mode);
-        }
-        CloseHandle(hOut);
-    }
-
-    HANDLE hIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (hIn != INVALID_HANDLE_VALUE) {
-        DWORD in_mode = 0;
-        if (GetConsoleMode(hIn, &in_mode)) SetConsoleMode(hIn, input_mode_for(tio, in_mode));
-        CloseHandle(hIn);
-    }
-}
-
-/* 起動時のコンソール設定。終了時に呼び出し元 (cmd や PowerShell) へ返すために控えておく */
-static struct {
-    DWORD in_mode, out_mode;
-    UINT in_cp, out_cp;
-    int has_in, has_out;
-} s_original;
+/*
+ * コンソールのモードを、だれがいつ戻すか
+ *
+ * モードは、同じコンソールを使うすべてのプログラムが共有する。Unix の端末と違い、他のプログラムが変えたまま終わることも、
+ * 背景から変えることも、ふつうに起きる。そこで、あるべきモードを s_cur_tio から求め、次の決まりで合わせる。
+ *
+ * - セッションの中では、前面の持ち主が替わるときと、シェルが端末を取り戻したときに、実際のモードと比べて直す
+ *   (sync_console_modes)。前面でプログラムが動いている間は、自分で選んだモードを使っている fzf などを妨げないよう触らない。
+ * - ZLE が入力を待つ間に背景のジョブが動いていれば、一定の間隔で比べ直す (wzsh_console_watch_modes)。
+ * - 起動した側の設定へ戻すのは、セッションを始めた zsh だけである。自分のセッションが変えたものに限り、他のプログラムが
+ *   使っているモードには触らない (wzsh_term_restore)。
+ */
+enum { CONSOLE_IN, CONSOLE_OUT };
+static const wchar_t *const s_console_names[] = { L"CONIN$", L"CONOUT$" };
+#define WZSH_MODE_SET 0x80000000U
 
 static HANDLE open_console(const wchar_t *device) {
     return CreateFileW(device, GENERIC_READ | GENERIC_WRITE,
                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
 }
 
-void wzsh_term_init(void) {
-    init_default_termios();
-    s_original.in_cp = GetConsoleCP();
-    s_original.out_cp = GetConsoleOutputCP();
-    SetConsoleCP(CP_UTF8);
-    SetConsoleOutputCP(CP_UTF8);
-
-    HANDLE hIn = open_console(L"CONIN$");
-    if (hIn != INVALID_HANDLE_VALUE) {
-        s_original.has_in = GetConsoleMode(hIn, &s_original.in_mode);
-        CloseHandle(hIn);
-    }
-    /* 初期状態で VT 出力シーケンスを有効化する */
-    HANDLE hOut = open_console(L"CONOUT$");
-    if (hOut != INVALID_HANDLE_VALUE) {
-        s_original.has_out = GetConsoleMode(hOut, &s_original.out_mode);
-        if (s_original.has_out) {
-            SetConsoleMode(hOut, s_original.out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-        }
-        CloseHandle(hOut);
-    }
+/* 今の設定に対応する入力モード。ウィジェットが動く間だけ有効にした Ctrl-C も含める */
+static DWORD wanted_input_mode(DWORD current) {
+    int lent = g_shm && g_shm->zle_interrupt_lent && is_zle_mode(&s_cur_tio);
+    return input_mode_for(&s_cur_tio, current) | (lent ? ENABLE_PROCESSED_INPUT : 0);
 }
 
-void wzsh_term_restore(void) {
-    /* 親も同じセッションの zsh なら、Unix と同じく stty 等で変えた設定を残す */
-    /* 最上位の zsh が別の zsh を exec した場合は、ラッパとして残った側が呼び出し元の設定へ戻す */
-    if (g_my_slot && g_my_slot->exec_is_shell && g_my_slot->win32_exec_pid == g_real_pid) return;
-    HANDLE hIn = s_original.has_in ? open_console(L"CONIN$") : INVALID_HANDLE_VALUE;
-    HANDLE hOut = s_original.has_out ? open_console(L"CONOUT$") : INVALID_HANDLE_VALUE;
-    if (hIn != INVALID_HANDLE_VALUE) {
-        SetConsoleMode(hIn, s_original.in_mode);
-        CloseHandle(hIn);
+/* 今の設定に対応する出力モード。Linux の端末と同じく、色などの制御列と、右端での折り返しは常に有効とする */
+static DWORD wanted_output_mode(DWORD current) {
+    int returns = (s_cur_tio.c_oflag & OPOST) && (s_cur_tio.c_oflag & ONLCR);
+    DWORD mode = current | ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    return returns ? mode & ~DISABLE_NEWLINE_AUTO_RETURN : mode | DISABLE_NEWLINE_AUTO_RETURN;
+}
+
+/* モードを替え、このセッションが設定したものとして記録する。変える必要が無く、一度も変えていなければ、記録しない */
+static void set_console_mode(HANDLE h, int which, DWORD current, DWORD wanted) {
+    volatile DWORD *set = g_shm ? &g_shm->console_modes_set[which] : NULL;
+    if (wanted == current ? !set || !*set : !SetConsoleMode(h, wanted)) return;
+    if (set) *set = wanted | WZSH_MODE_SET;
+}
+
+/* 実際のモードが、choose が求めるものと違えば直す */
+static void sync_console_mode(int which, DWORD (*choose)(DWORD)) {
+    HANDLE h = open_console(s_console_names[which]);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD mode = 0;
+    if (GetConsoleMode(h, &mode)) set_console_mode(h, which, mode, choose(mode));
+    CloseHandle(h);
+}
+
+static void sync_console_modes(void) {
+    sync_console_mode(CONSOLE_OUT, wanted_output_mode);
+    sync_console_mode(CONSOLE_IN, wanted_input_mode);
+}
+
+void wzsh_console_use_utf8_pages(void) {
+    SetConsoleCP(CP_UTF8);
+    SetConsoleOutputCP(CP_UTF8);
+}
+
+/* 起動時のコンソール設定。終了時に呼び出し元 (cmd や PowerShell) へ返すために控えておく */
+static struct {
+    DWORD modes[2];
+    int has_mode[2];
+    UINT in_cp, out_cp;
+} s_original;
+
+/* 折り返しは、fzf のように切って使うプログラムの背景で起動することもあるため、対話で端末を使うときに直す */
+static DWORD initial_output_mode(DWORD current) {
+    return current | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+}
+
+static void remember_original_settings(void) {
+    for (int which = CONSOLE_IN; which <= CONSOLE_OUT; which++) {
+        HANDLE h = open_console(s_console_names[which]);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        s_original.has_mode[which] = GetConsoleMode(h, &s_original.modes[which]);
+        CloseHandle(h);
     }
-    if (hOut != INVALID_HANDLE_VALUE) {
-        SetConsoleMode(hOut, s_original.out_mode);
-        CloseHandle(hOut);
-    }
-    if (s_original.in_cp) SetConsoleCP(s_original.in_cp);
-    if (s_original.out_cp) SetConsoleOutputCP(s_original.out_cp);
+    s_original.in_cp = GetConsoleCP();
+    s_original.out_cp = GetConsoleOutputCP();
 }
 
 /*
- * 行単位の設定が保たれるべきときに、他のプログラムが変えた実際の設定を戻す。MSYS 製のプログラムは起動時の設定を控えて
- * 終了時に書き戻すため、ZLE の編集中に起動したものが終わると、行単位の設定が失われて Ctrl-C が効かなくなる。
- * fzf のように自分で設定を変えたプログラムを妨げないよう、前面のジョブを始める瞬間 (tcsetpgrp) と、
+ * starts_session は、既にあるセッションに加わるのではなく、新しく始めるときに真とする。
+ * コードページは、UTF-8 をそのまま書く外部プログラムのために替える。セッションの途中で利用者が選んだものは保つ。
+ */
+void wzsh_term_init(int starts_session) {
+    init_default_termios();
+    if (starts_session) {
+        remember_original_settings();
+        wzsh_console_use_utf8_pages();
+    }
+    sync_console_mode(CONSOLE_OUT, initial_output_mode);
+}
+
+/*
+ * 今のモードが、このセッションの設定したものか。違っていれば、他のプログラムが今使っている。
+ * ただし cmd.exe は、起動時に入力モードへ行単位の設定を足し、終わっても残す。足されただけのものは、このセッションの
+ * 設定とみなす。自分でモードを選ぶ fzf や ZLE は、足すだけでなく、設定の一部を下ろすため、当てはまらない。
+ */
+static int is_mode_ours(int which, DWORD set, DWORD current) {
+    if (!(set & WZSH_MODE_SET)) return 0;
+    set &= ~WZSH_MODE_SET;
+    return set == current || (which == CONSOLE_IN && (current & set) == set);
+}
+
+/* このセッションが起動時から変え、今もそのままになっているビットだけを、起動時の値へ戻したモード */
+static DWORD mode_without_ours(int which, DWORD current) {
+    DWORD set = g_shm ? g_shm->console_modes_set[which] : 0;
+    if (!is_mode_ours(which, set, current)) return current;
+    set &= ~WZSH_MODE_SET;
+    return current ^ ((set ^ s_original.modes[which]) & ~(set ^ current));
+}
+
+static void restore_mode(int which, int owns_terminal) {
+    HANDLE h = s_original.has_mode[which] ? open_console(s_console_names[which]) : INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD mode = 0;
+    if (GetConsoleMode(h, &mode)) {
+        DWORD wanted = owns_terminal ? s_original.modes[which] : mode_without_ours(which, mode);
+        if (wanted != mode) SetConsoleMode(h, wanted);
+    }
+    CloseHandle(h);
+}
+
+static int should_restore_page(UINT original, UINT current, int owns_terminal) {
+    return original && (owns_terminal || (original != CP_UTF8 && current == CP_UTF8));
+}
+
+/*
+ * 起動した側の設定へ戻す。加わったセッションでは何もしない (Unix と同じく、stty などで変えた設定が残る)。
+ * 最上位の zsh が別の zsh を exec した場合は、ラッパとして残った側が戻す。
+ * 他のプログラムを挟んで起動された zsh は、背景にいる間に、別の zsh が端末を使い始めていることがある。控えた設定は
+ * 古くなっているため、自分のセッションが変えたものだけを戻す。行の編集に使ったセッションは、終わるまで端末の持ち主で
+ * あるため、中で動かしたプログラムが残した設定も含めて戻す。
+ */
+void wzsh_term_restore(void) {
+    int owns_terminal = g_shm && g_shm->zle_pid != 0;
+    restore_mode(CONSOLE_IN, owns_terminal);
+    restore_mode(CONSOLE_OUT, owns_terminal);
+    if (should_restore_page(s_original.in_cp, GetConsoleCP(), owns_terminal)) SetConsoleCP(s_original.in_cp);
+    if (should_restore_page(s_original.out_cp, GetConsoleOutputCP(), owns_terminal)) SetConsoleOutputCP(s_original.out_cp);
+}
+
+/*
+ * 他のプログラムが変えたモードを、今の設定に合わせて戻す。例えば、MSYS 製のプログラムは起動時の設定を控えて終了時に
+ * 書き戻すため、ZLE の編集中に起動したものが終わると、Ctrl-C が効かなくなる。
+ * fzf のように自分で設定を変えたプログラムを妨げないよう、前面の持ち主が替わる瞬間 (tcsetpgrp) と、
  * 対話シェル自身が前面にいる間に背景のジョブが終わったときに限って呼ぶ。
  */
 void wzsh_console_reassert_modes(void) {
-    if (g_ctty != WZSH_CTTY_CONSOLE || !g_shm || !g_shm->console_tio_ready || !(s_cur_tio.c_lflag & ICANON)) return;
-    HANDLE hIn = open_console(L"CONIN$");
-    if (hIn == INVALID_HANDLE_VALUE) return;
-    DWORD mode = 0;
-    if (GetConsoleMode(hIn, &mode) && mode != input_mode_for(&s_cur_tio, mode)) {
-        SetConsoleMode(hIn, input_mode_for(&s_cur_tio, mode));
-    }
-    CloseHandle(hIn);
+    if (g_ctty == WZSH_CTTY_CONSOLE && g_shm && g_shm->console_tio_ready) sync_console_modes();
 }
 
 /* read -k や read -q が残す設定か。ZLE の設定は INLCR が立ち、利用者が stty で選んだ設定には印がある */
@@ -190,13 +249,9 @@ static int s_win32_input_leftover;      /* win32-input-mode の解除を、次�
 static ULONGLONG s_zle_busy_since;      /* ZLE が最後に入力を待ち終えた時刻 (0 = ZLE の中ではない) */
 #define ZLE_BUSY_MS 50
 
-/* コンソールの入力モードの set を立て、clear を下ろす。行単位の設定になっている間は触らない */
-static void change_raw_input_mode(DWORD set, DWORD clear) {
-    HANDLE hIn = open_console(L"CONIN$");
-    if (hIn == INVALID_HANDLE_VALUE) return;
-    DWORD mode = 0;
-    if (GetConsoleMode(hIn, &mode) && !(mode & ENABLE_LINE_INPUT)) SetConsoleMode(hIn, (mode | set) & ~clear);
-    CloseHandle(hIn);
+/* Ctrl-C を有効にする。他の設定は変えず、行単位の設定になっている間は触らない */
+static DWORD mode_with_interrupt_key(DWORD current) {
+    return current & ENABLE_LINE_INPUT ? current : current | ENABLE_PROCESSED_INPUT;
 }
 
 /*
@@ -207,15 +262,63 @@ static void change_raw_input_mode(DWORD set, DWORD clear) {
  */
 static void lend_interrupt_key(void) {
     if (!is_zle_mode(&s_cur_tio) || !has_interrupt_key(&s_cur_tio)) return;
-    if (InterlockedExchange(&g_shm->zle_interrupt_lent, 1) == 0) change_raw_input_mode(ENABLE_PROCESSED_INPUT, 0);
+    if (InterlockedExchange(&g_shm->zle_interrupt_lent, 1) == 0) sync_console_mode(CONSOLE_IN, mode_with_interrupt_key);
 }
 
-/* ZLE が入力を待ち始めるときに呼ぶ */
-static void take_back_interrupt_key(void) {
+/* 編集中のモードを最後に確かめた時刻と、確かめ直す間隔 */
+static ULONGLONG s_modes_checked;
+#define MODE_CHECK_MS 250
+
+static void sync_editing_modes(void) {
+    sync_console_modes();
+    s_modes_checked = GetTickCount64();
+}
+
+/* ZLE で編集している zsh 自身か。サブシェルは、親の編集中のモードを受け持たない */
+static int is_editor(void) {
+    return g_shm && !g_is_forked_child && is_zle_mode(&s_cur_tio);
+}
+
+/*
+ * ZLE が端末の入力を待つ間に、繰り返し呼ぶ。背景の cmd.exe などは、起動した時点でモードを変える。変わったことを知らせる
+ * 仕組みは Windows に無く、次の打鍵まで放っておくと、その打鍵が Ctrl-C なら、zsh を起動した側へ届いてしまう。
+ */
+void wzsh_console_watch_modes(void) {
+    if (is_editor() && GetTickCount64() - s_modes_checked >= MODE_CHECK_MS) sync_editing_modes();
+}
+
+/* この zsh より後に始まったプロセスが、同じセッションで動いているか。編集中であれば、背景のジョブである */
+static int has_background_process(void) {
+    int found = 0;
+    wzsh_shm_lock();
+    for (int i = 0; g_my_slot && i < g_shm->procs_used && !found; i++) {
+        wzsh_proc_slot_t *s = &g_shm->procs[i];
+        found = s->in_use && s->state == WZSH_PROC_RUNNING && s->birth_seq - g_my_slot->birth_seq > 0 &&
+                !wzsh_shm_drop_stale_slot(s);
+    }
+    wzsh_shm_unlock();
+    return found;
+}
+
+/* 入力を待つ長さを、モードを確かめ直す間隔までに抑える。背景のジョブが無ければ、無駄に起きないようそのまま返す */
+static DWORD limit_editing_wait(DWORD limit) {
+    return limit > MODE_CHECK_MS && is_editor() && has_background_process() ? MODE_CHECK_MS : limit;
+}
+
+static size_t keybuf_count(void) {
+    return (s_key_tail + WZSH_KEYBUF_SIZE - s_key_head) % WZSH_KEYBUF_SIZE;
+}
+
+/*
+ * ZLE が入力を待ち始めるときに、端末を編集中の設定へ戻す。貸した Ctrl-C もここで返す。ウィジェットの中や背景で動いた
+ * プログラムが変えたままにすると、修飾キーと、貼り付けの始まりを示す列が届かず、貼り付けた行がその場で実行される。
+ * 貼り付けを遅くしないよう、手元に残りがある間は調べない。
+ */
+static void take_terminal_for_zle(void) {
     if (!g_shm || !is_zle_mode(&s_cur_tio)) return;
     g_shm->zle_pid = g_my_pid;
-    if (!g_shm->zle_interrupt_lent) return;
-    if (InterlockedExchange(&g_shm->zle_interrupt_lent, 0)) change_raw_input_mode(0, ENABLE_PROCESSED_INPUT);
+    int lent = g_shm->zle_interrupt_lent && InterlockedExchange(&g_shm->zle_interrupt_lent, 0);
+    if (lent || (!g_is_forked_child && keybuf_count() == 0)) sync_editing_modes();
 }
 
 /*
@@ -231,8 +334,8 @@ void wzsh_console_check_busy_widget(void) {
 /* 端末の入力を待ち始めたことと、待ち終えたことを記録する。待つ間に動くトラップも、待っている間に含まれる */
 void wzsh_console_begin_read(void) {
     if (g_my_slot) InterlockedIncrement(&g_my_slot->terminal_reads);
+    take_terminal_for_zle();
     if (s_win32_input_leftover && !g_is_forked_child) disable_win32_input_mode();
-    take_back_interrupt_key();
 }
 
 void wzsh_console_end_read(void) {
@@ -271,11 +374,7 @@ void wzsh_console_prepare_for_program(int is_shell) {
         return;
     }
     s_cur_tio.c_lflag |= ICANON;
-    apply_console_modes_from_termios(&s_cur_tio);
-}
-
-static size_t keybuf_count(void) {
-    return (s_key_tail + WZSH_KEYBUF_SIZE - s_key_head) % WZSH_KEYBUF_SIZE;
+    sync_console_modes();
 }
 
 /* 入力に並んだ記録のうち、最初の Ctrl-C の位置を返す。無ければ count を返す */
@@ -383,8 +482,7 @@ static void echo_raw_input(size_t start) {
     }
     HANDLE hOut = open_console(L"CONOUT$");
     if (hOut == INVALID_HANDLE_VALUE) return;
-    DWORD written;
-    WriteFile(hOut, out, (DWORD)n, &written, NULL);
+    wzsh_conout_write(hOut, (const char *)out, n);
     CloseHandle(hOut);
 }
 
@@ -692,6 +790,7 @@ static ssize_t read_console(HANDLE hIn, void *buf, size_t count) {
         int has_timeout = s_cur_tio.c_cc[VMIN] == 0;
         ULONGLONG deadline = GetTickCount64() + (ULONGLONG)s_cur_tio.c_cc[VTIME] * 100U;
         while (keybuf_count() == 0) {
+            wzsh_console_watch_modes();
             int lost = is_console_lost(hIn);
             if (wzsh_check_signals() > 0) {
                 errno = EINTR;
@@ -705,10 +804,10 @@ static ssize_t read_console(HANDLE hIn, void *buf, size_t count) {
             DWORD wcnt = g_my_sig_event ? 2 : 1;
             ULONGLONG now = GetTickCount64();
             DWORD wait_ms = !has_timeout ? INFINITE : now < deadline ? (DWORD)(deadline - now) : 0;
-            DWORD wr = WaitForMultipleObjects(wcnt, waits, FALSE, wzsh_alarm_limit_wait(wait_ms));
+            DWORD wr = WaitForMultipleObjects(wcnt, waits, FALSE, wzsh_alarm_limit_wait(limit_editing_wait(wait_ms)));
             if (wr == WAIT_TIMEOUT) {
                 if (has_timeout && GetTickCount64() >= deadline) return 0;
-                /* alarm() の期限が来た。先頭へ戻って SIGALRM を配送する */
+                /* alarm() かモードの確認の期限が来た。先頭へ戻って、SIGALRM の配送かモードの確認を行う */
                 continue;
             }
             if (g_my_sig_event && wr == WAIT_OBJECT_0 + 1) {
@@ -799,16 +898,11 @@ ssize_t wzsh_console_write(int fd, const void *buf, size_t count) {
         opened_temp = TRUE;
     }
 
-    DWORD written = 0;
-    BOOL ok = WriteFile(hOut, buf, (DWORD)(count > 0x7fffffff ? 0x7fffffff : count), &written, NULL);
-    DWORD err = ok ? 0 : GetLastError();
+    ssize_t written = wzsh_conout_write(hOut, (const char *)buf, count);
+    DWORD err = written < 0 ? GetLastError() : 0;
     if (opened_temp) CloseHandle(hOut);
-
-    if (!ok) {
-        wzsh_win32_err_to_errno(err);
-        return -1;
-    }
-    return (ssize_t)written;
+    if (written < 0) wzsh_win32_err_to_errno(err);
+    return written;
 }
 
 /* --- termios / ioctl / tty --- */
@@ -887,9 +981,9 @@ static void disable_win32_input_mode(void) {
     static const char sequence[] = "\x1b[?9001l";
     HANDLE hOut = open_console(L"CONOUT$");
     if (hOut == INVALID_HANDLE_VALUE) return;
-    DWORD mode = 0, written = 0;
+    DWORD mode = 0;
     if (GetConsoleMode(hOut, &mode) && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
-        WriteFile(hOut, sequence, sizeof(sequence) - 1, &written, NULL);
+        wzsh_conout_write(hOut, sequence, sizeof(sequence) - 1);
     }
     CloseHandle(hOut);
 }
@@ -907,14 +1001,19 @@ int wzsh_has_foreground_child(void) {
 }
 
 /*
- * ZLE のウィジェットから起動したプログラムが終わったときに呼ぶ。この間は tcsetattr() を通らない。
- * 前面のグループに他の子が残っていれば、このモードを使っている最中の TUI でありうるため、ZLE が次に入力を待つときに行う。
+ * ZLE の編集中に、ウィジェットや背景のプログラムが終わったときに呼ぶ。この間は tcsetattr() を通らない。変わったモードと、
+ * 残された win32-input-mode を戻す。前面のグループに他の子が残っていれば、それらを使っている最中の TUI でありうるため、
+ * ZLE が次に入力を待つときに行う。
  */
 void wzsh_console_reset_after_child(void) {
     if (g_ctty != WZSH_CTTY_CONSOLE || !g_shm || !g_shm->console_tio_ready || g_is_forked_child) return;
     if (!is_zle_mode(&s_cur_tio)) return;
-    if (wzsh_has_foreground_child()) s_win32_input_leftover = 1;
-    else disable_win32_input_mode();
+    if (wzsh_has_foreground_child()) {
+        s_win32_input_leftover = 1;
+        return;
+    }
+    sync_console_modes();
+    disable_win32_input_mode();
 }
 
 /* ZLE が行を読み終えてから設定を戻すまでに押された Ctrl-C は、誰も読まない。設定を戻した後に取り出す */
@@ -942,7 +1041,7 @@ static int set_terminal_attributes(int fd, int optional_actions, const struct te
     s_cur_tio = *termios_p;
     if (g_shm) g_shm->zle_interrupt_lent = 0;
     s_zle_busy_since = 0;
-    apply_console_modes_from_termios(&s_cur_tio);
+    sync_console_modes();
     if (!(s_cur_tio.c_lflag & ICANON)) disable_win32_input_mode();
     else if (was_zle) take_interrupt_after_zle();
     return 0;

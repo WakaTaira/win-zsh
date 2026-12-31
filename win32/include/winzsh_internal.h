@@ -271,6 +271,7 @@ typedef struct {
     volatile LONG64 last_interrupt; /* 最後に端末の Ctrl-C が届いた時刻 (GetTickCount64) */
     volatile int console_tio_ready; /* console_tio を初期化済み */
     struct termios console_tio;     /* コンソールの端末設定。同じ端末を使う全 zsh プロセスが共有する */
+    volatile DWORD console_modes_set[2]; /* このセッションが最後に設定した入力と出力のモード (WZSH_MODE_SET 付き。0 = 変えていない) */
     wchar_t broker_pipe[128];       /* Broker を起動するたびに変わる。ロックを取って読み書きする */
     wchar_t shm_name[128];
     uint32_t pty_serial;
@@ -747,16 +748,19 @@ int wzsh_send_terminal_key_signal(void);
 
 ssize_t wzsh_console_read(int fd, void *buf, size_t count);
 ssize_t wzsh_console_write(int fd, const void *buf, size_t count);
+ssize_t wzsh_conout_write(HANDLE out, const char *data, size_t len);
 int wzsh_console_input_ready(HANDLE hConIn);
 void wzsh_console_discard_input(void);
 void wzsh_console_return_input(void);
 void wzsh_console_prepare_for_program(int is_shell);
 void wzsh_console_reassert_modes(void);
 void wzsh_console_reset_after_child(void);
+void wzsh_console_use_utf8_pages(void);
 int wzsh_console_is_terminating(void);
 LONG wzsh_console_wait_ctrl_handler(void);
 int wzsh_console_was_interrupted(LONG since);
 void wzsh_console_begin_read(void);
+void wzsh_console_watch_modes(void);
 void wzsh_console_end_read(void);
 int wzsh_console_forget_ctrl_handler(void);
 void wzsh_fd_drop_console(void);
@@ -776,7 +780,7 @@ size_t wzsh_lineedit_readable(void);
 void wzsh_lineedit_discard(void);
 void wzsh_lineedit_release(void (*sink)(unsigned char));
 void wzsh_lineedit_return_input(void);
-void wzsh_term_init(void);
+void wzsh_term_init(int starts_session);
 void wzsh_term_restore(void);
 
 /* --- 追跡ログ (shim_trace.c)。無効のときの負担は変数 1 個の確認だけである --- */

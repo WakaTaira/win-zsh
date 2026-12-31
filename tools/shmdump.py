@@ -147,6 +147,7 @@ class Shm(C.Structure):
         ("last_interrupt", C.c_int64),
         ("console_tio_ready", C.c_int),
         ("console_tio", Termios),
+        ("console_modes_set", W.DWORD * 2),
         ("broker_pipe", C.c_wchar * 128),
         ("shm_name", C.c_wchar * 128),
         ("pty_serial", C.c_uint32),

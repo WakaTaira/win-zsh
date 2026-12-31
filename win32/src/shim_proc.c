@@ -186,7 +186,8 @@ void wzsh_reap_direct_children_nonblocking(void) {
         }
         wzsh_shm_unlock();
 
-        if (slot_left_terminal) wzsh_console_reassert_modes();
+        /* $(fzf) のように、前面のグループで動いている子がいれば、その設定を壊さない。次のジョブを始めるときに戻る */
+        if (slot_left_terminal && !wzsh_has_foreground_child()) wzsh_console_reassert_modes();
         /* 回収した後も PID が再利用されないよう、ハンドルはしばらく保つ */
         remember_reaped_child(cpid, g_children[i].hProcess);
         forget_direct_child(i);

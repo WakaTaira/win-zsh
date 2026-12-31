@@ -1122,7 +1122,7 @@ int wzsh_fchmod(int fd, mode_t mode) {
 }
 
 void wzsh_sync(void) {
-    fflush(NULL);
+    wzsh_fflush(NULL);
 }
 
 static mode_t s_umask_val = 0022;
