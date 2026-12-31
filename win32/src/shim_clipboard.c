@@ -306,14 +306,12 @@ static void sweep_stale_dirs(const wchar_t *temp) {
 }
 
 static int make_arg_dir(clip_arg_t *arg) {
-    wchar_t temp[MAX_PATH];
-    DWORD n = GetTempPathW(MAX_PATH, temp);
-    if (n == 0 || n > MAX_PATH - 64) {
+    if (wcslen(g_temp_dir_w) > MAX_PATH - 64) {
         errno = ENAMETOOLONG;
         return -1;
     }
-    if (s_arg_count == 0) sweep_stale_dirs(temp);
-    _snwprintf(arg->dir, MAX_PATH, L"%ls" CLIP_DIR_PREFIX L"%lu-%d", temp, (unsigned long)g_real_pid, s_arg_count);
+    if (s_arg_count == 0) sweep_stale_dirs(g_temp_dir_w);
+    _snwprintf(arg->dir, MAX_PATH, L"%ls" CLIP_DIR_PREFIX L"%lu-%d", g_temp_dir_w, (unsigned long)g_real_pid, s_arg_count);
     discard_dir(arg->dir);
     if (!CreateDirectoryW(arg->dir, NULL)) {
         wzsh_win32_err_to_errno(GetLastError());

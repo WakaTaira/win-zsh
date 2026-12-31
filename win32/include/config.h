@@ -22,7 +22,6 @@
 #define DEFAULT_HISTSIZE 1000
 #define DEFAULT_FCEDIT "vi"
 #define DEFAULT_TMPPREFIX "/tmp/zsh"
-#define HAVE_STRUCT_RUSAGE_RU_MAXRSS 1
 #define GLOBAL_ZSHENV "/etc/zshenv"
 #define GLOBAL_ZSHRC "/etc/zshrc"
 #define GLOBAL_ZPROFILE "/etc/zprofile"
@@ -62,6 +61,22 @@
 #define MAX_FUNCTION_DEPTH 1000
 /* rzsh のように r で始まる名前で起動したら、制限付きモードにする (configure の既定) */
 #define RESTRICTED_R 1
+
+/* struct rusage の項目。値を求められないものは、使っていない Linux と同じく 0 になる */
+#define HAVE_STRUCT_RUSAGE_RU_MAXRSS 1
+#define HAVE_STRUCT_RUSAGE_RU_IXRSS 1
+#define HAVE_STRUCT_RUSAGE_RU_IDRSS 1
+#define HAVE_STRUCT_RUSAGE_RU_ISRSS 1
+#define HAVE_STRUCT_RUSAGE_RU_MINFLT 1
+#define HAVE_STRUCT_RUSAGE_RU_MAJFLT 1
+#define HAVE_STRUCT_RUSAGE_RU_NSWAP 1
+#define HAVE_STRUCT_RUSAGE_RU_INBLOCK 1
+#define HAVE_STRUCT_RUSAGE_RU_OUBLOCK 1
+#define HAVE_STRUCT_RUSAGE_RU_MSGSND 1
+#define HAVE_STRUCT_RUSAGE_RU_MSGRCV 1
+#define HAVE_STRUCT_RUSAGE_RU_NSIGNALS 1
+#define HAVE_STRUCT_RUSAGE_RU_NVCSW 1
+#define HAVE_STRUCT_RUSAGE_RU_NIVCSW 1
 
 /* POSIX シャドウヘッダ有効化 */
 #define HAVE_SYS_TYPES_H 1

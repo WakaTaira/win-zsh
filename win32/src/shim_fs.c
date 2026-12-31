@@ -168,6 +168,10 @@ void wzsh_win32_to_posix(const wchar_t *wpath, char *out, int out_cap) {
     free(shown);
 }
 
+#ifndef ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION     /* MinGW-w64 のヘッダに無い */
+#define ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION 4551L
+#endif
+
 /* Win32 エラーコードを POSIX errno へ正確に変換する */
 void wzsh_win32_err_to_errno(DWORD err) {
     switch (err) {
@@ -182,10 +186,18 @@ void wzsh_win32_err_to_errno(DWORD err) {
     case ERROR_TOO_MANY_OPEN_FILES: errno = EMFILE; break;
     case ERROR_ACCESS_DENIED:
     case ERROR_ELEVATION_REQUIRED:  /* 管理者権限を要求する exe を、昇格せずに起動した */
+    case ERROR_VIRUS_INFECTED:
+    case ERROR_VIRUS_DELETED:
+    case ERROR_ACCESS_DISABLED_BY_POLICY:
+    case ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION:   /* スマート アプリ コントロールが起動を止めた */
+    case ERROR_CLOUD_FILE_ACCESS_DENIED:
+    case ERROR_DELETE_PENDING:
     case ERROR_SHARING_VIOLATION:
     case ERROR_LOCK_VIOLATION:      errno = EACCES; break;
     case ERROR_INVALID_HANDLE:      errno = EBADF; break;
     case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_COMMITMENT_LIMIT:
+    case ERROR_NO_SYSTEM_RESOURCES:
     case ERROR_OUTOFMEMORY:         errno = ENOMEM; break;
     case ERROR_ALREADY_EXISTS:
     case ERROR_FILE_EXISTS:         errno = EEXIST; break;
@@ -198,7 +210,22 @@ void wzsh_win32_err_to_errno(DWORD err) {
     case ERROR_DIRECTORY:           errno = ENOTDIR; break;
     case ERROR_CANT_RESOLVE_FILENAME: errno = ELOOP; break;
     case ERROR_PRIVILEGE_NOT_HELD:  errno = EPERM; break;
-    case ERROR_BAD_EXE_FORMAT:      errno = ENOEXEC; break;
+    case ERROR_BAD_EXE_FORMAT:
+    case ERROR_EXE_MACHINE_TYPE_MISMATCH: errno = ENOEXEC; break;   /* CPU の種類が違うか、中身が exe でない */
+    case ERROR_USER_MAPPED_FILE:    errno = ETXTBSY; break; /* ほかのプログラムがメモリに割り付けている */
+    case ERROR_WRITE_PROTECT:       errno = EROFS; break;
+    case ERROR_NOT_READY:           /* ディスクの入っていないドライブ */
+    case ERROR_CRC:
+    case ERROR_IO_DEVICE:
+    case ERROR_UNEXP_NET_ERR:
+    case ERROR_NETNAME_DELETED:
+    case ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING:     /* OneDrive などから中身を取り寄せられない */
+    case ERROR_CLOUD_FILE_PROVIDER_TERMINATED:
+    case ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE:
+    case ERROR_CLOUD_FILE_UNSUCCESSFUL:
+    case ERROR_CLOUD_FILE_REQUEST_ABORTED:
+    case ERROR_CLOUD_FILE_REQUEST_CANCELED:
+    case ERROR_CLOUD_FILE_REQUEST_TIMEOUT: errno = EIO; break;
     case ERROR_FILENAME_EXCED_RANGE: errno = ENAMETOOLONG; break;
     default:                        errno = EINVAL; break;
     }
@@ -337,9 +364,10 @@ wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wo
 
     /* /tmp または /tmp/... -> Windows %TEMP% */
     if (strcmp(posix_path, "/tmp") == 0 || strncmp(posix_path, "/tmp/", 5) == 0) {
-        wchar_t wtmp[MAX_PATH + 1] = L"";
-        DWORD tlen = GetTempPathW(MAX_PATH + 1, wtmp);
-        if (tlen > 0 && tlen <= MAX_PATH && wtmp[tlen - 1] == L'\\') wtmp[tlen - 1] = L'\0';
+        wchar_t wtmp[MAX_PATH + 1];
+        wcscpy(wtmp, g_temp_dir_w);
+        size_t tlen = wcslen(wtmp);
+        if (tlen > 0 && wtmp[tlen - 1] == L'\\') wtmp[tlen - 1] = L'\0';
         if (posix_path[4] == '\0') {
             wcsncpy(wout, wtmp, wout_cap - 1);
         } else {
@@ -392,24 +420,34 @@ static struct timespec filetime_to_timespec(FILETIME ft) {
     return ts;
 }
 
+/* パスの拡張子が、NULL で終わる一覧にあるか */
+static int has_extension_in(const wchar_t *path, const wchar_t *const list[]) {
+    const wchar_t *dot = wcsrchr(path, L'.');
+    for (int i = 0; dot && list[i]; i++) {
+        if (_wcsicmp(dot, list[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 先頭を読まなくても、実行できないと決めてよい拡張子 */
+static const wchar_t *const s_unread_exts[] = {
+    L".txt", L".md", L".c", L".h", L".o", L".json", L".log", L".zwc", NULL
+};
+
+/* 文書やデータの拡張子を持つか。#! が無ければ、台本として実行しない */
+int wzsh_is_document(const wchar_t *path) {
+    static const wchar_t *const others[] = {
+        L".markdown", L".rst", L".csv", L".tsv", L".jsonl", L".yaml", L".yml", L".toml", L".ini", L".xml",
+        L".html", L".htm", L".css", L".svg", L".diff", L".patch", NULL
+    };
+    return has_extension_in(path, s_unread_exts) || has_extension_in(path, others);
+}
+
 /* ファイル拡張子または先頭バイトから実行権ビット (S_IXUGO) を付与すべきか判定する */
 static int has_windows_exec_permission(const wchar_t *wpath, uint64_t size) {
-    const wchar_t *dot = wcsrchr(wpath, L'.');
-    if (dot) {
-        if (_wcsicmp(dot, L".exe") == 0 || _wcsicmp(dot, L".com") == 0 ||
-            _wcsicmp(dot, L".cmd") == 0 || _wcsicmp(dot, L".bat") == 0 ||
-            _wcsicmp(dot, L".ps1") == 0) {
-            return 1;
-        }
-        /* 明らかな非実行テキスト/データ拡張子はヘッダ検査を省略して高速化 */
-        if (_wcsicmp(dot, L".txt") == 0 || _wcsicmp(dot, L".md") == 0 ||
-            _wcsicmp(dot, L".c") == 0   || _wcsicmp(dot, L".h") == 0 ||
-            _wcsicmp(dot, L".o") == 0   || _wcsicmp(dot, L".json") == 0 ||
-            _wcsicmp(dot, L".log") == 0 || _wcsicmp(dot, L".zwc") == 0) {
-            return 0;
-        }
-    }
-    if (size < 2) return 0;
+    static const wchar_t *const programs[] = { L".exe", L".com", L".cmd", L".bat", L".ps1", NULL };
+    if (has_extension_in(wpath, programs)) return 1;
+    if (size < 2 || has_extension_in(wpath, s_unread_exts)) return 0;
 
     /* 先頭 2 バイト (#! または MZ) を確認 */
     if (g_trace_enabled) wzsh_trace_read_head(wpath);

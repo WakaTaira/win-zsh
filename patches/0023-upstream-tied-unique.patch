@@ -5,7 +5,7 @@
   Src/builtin.c  +4 -5
 
 diff --git a/Src/builtin.c b/Src/builtin.c
-index 8329f59e3..fef658019 100644
+index 8329f59e3..30542381d 100644
 --- a/Src/builtin.c
 +++ b/Src/builtin.c
 @@ -2211,7 +2252,6 @@ typeset_single(char *cname, char *pname, Param pm, int func,

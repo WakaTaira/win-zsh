@@ -131,16 +131,12 @@ static int s_pw_iter = 0;
 static struct passwd *fill_current_passwd(void) {
     const char *u = getenv("USER");
     if (!u || !*u) u = getenv("USERNAME");
-    if (!u || !*u) u = "user";
-    strncpy(s_pw_name, u, sizeof(s_pw_name) - 1);
+    if (!u || !*u) u = g_account_name;
+    snprintf(s_pw_name, sizeof(s_pw_name), "%s", u);
 
     const char *h = getenv("HOME");
-    if (h && *h) {
-        strncpy(s_pw_dir, h, sizeof(s_pw_dir) - 1);
-        wzsh_slashes_to_posix(s_pw_dir);
-    } else {
-        strcpy(s_pw_dir, "/tmp");
-    }
+    snprintf(s_pw_dir, sizeof(s_pw_dir), "%s", h && *h ? h : g_account_home);
+    wzsh_slashes_to_posix(s_pw_dir);
 
     s_pw.pw_name = s_pw_name;
     s_pw.pw_passwd = s_pw_passwd;
@@ -249,7 +245,7 @@ int wzsh_gethostname(char *name, size_t len) {
     return 0;
 }
 
-/* --- uname / resource / times --- */
+/* --- uname --- */
 int wzsh_uname(struct utsname *buf) {
     if (!buf) { errno = EFAULT; return -1; }
     ZeroMemory(buf, sizeof(*buf));
@@ -272,42 +268,6 @@ int wzsh_uname(struct utsname *buf) {
     strcpy(buf->version, "Win32-Native-NT");
     strcpy(buf->machine, "x86_64");
     return 0;
-}
-
-static void filetime_delta_to_timeval(FILETIME ft, struct timeval *tv) {
-    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-    uint64_t usec = ticks / 10ULL;
-    tv->tv_sec = (long)(usec / 1000000ULL);
-    tv->tv_usec = (long)(usec % 1000000ULL);
-}
-
-int wzsh_getrusage(int who, struct rusage *usage) {
-    if (!usage) { errno = EFAULT; return -1; }
-    ZeroMemory(usage, sizeof(*usage));
-    if (who == RUSAGE_SELF) {
-        FILETIME ct, et, kt, ut;
-        if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
-            filetime_delta_to_timeval(ut, &usage->ru_utime);
-            filetime_delta_to_timeval(kt, &usage->ru_stime);
-        }
-    } else if (who == RUSAGE_CHILDREN) {
-        wzsh_children_cpu_times(&usage->ru_utime, &usage->ru_stime);
-    }
-    return 0;
-}
-
-clock_t wzsh_times(struct tms *buf) {
-    if (buf) {
-        ZeroMemory(buf, sizeof(*buf));
-        FILETIME ct, et, kt, ut;
-        if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
-            uint64_t u = (((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime) / 10000ULL;
-            uint64_t k = (((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime) / 10000ULL;
-            buf->tms_utime = (clock_t)u;
-            buf->tms_stime = (clock_t)k;
-        }
-    }
-    return (clock_t)GetTickCount();
 }
 
 /* --- スリープ・時刻・乱数・システム設定 --- */

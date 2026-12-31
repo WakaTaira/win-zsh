@@ -40,7 +40,7 @@ index 08355d1b9..936f67119 100644
  	      (addwhat > 0 &&
  	       ((!(hn->flags & PM_UNSET) &&
 diff --git a/Src/builtin.c b/Src/builtin.c
-index 8329f59e3..fef658019 100644
+index 8329f59e3..30542381d 100644
 --- a/Src/builtin.c
 +++ b/Src/builtin.c
 @@ -960,6 +960,18 @@ cd_get_dest(char *nam, char **argv, int hard, int func)

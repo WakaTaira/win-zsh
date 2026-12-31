@@ -110,8 +110,8 @@ static int copy_contents(int fd, HANDLE out) {
 /* FD の内容を写した一時ファイルを作り、その名前を返す。失敗すれば errno を設定して NULL を返す */
 static wchar_t *make_copy(int fd) {
     if (s_copy_count >= RELAY_MAX) { errno = EMFILE; return NULL; }
-    wchar_t dir[MAX_PATH], path[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"zfd", 0, path)) { errno = EIO; return NULL; }
+    wchar_t path[MAX_PATH];
+    if (!GetTempFileNameW(g_temp_dir_w, L"zfd", 0, path)) { errno = EIO; return NULL; }
     s_copies[s_copy_count++] = _wcsdup(path);
     HANDLE out = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
     if (out == INVALID_HANDLE_VALUE) { wzsh_win32_err_to_errno(GetLastError()); return NULL; }

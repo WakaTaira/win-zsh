@@ -6,6 +6,7 @@
 #include "winzsh_socket_rpc.h"
 
 static const struct { int num; const char *text; } s_messages[] = {
+    { ENOMEM,          "Cannot allocate memory" },     /* MSVCRT の文言は、ディスクの不足と紛らわしい */
     { ETXTBSY,         "Text file busy" },
     { EADDRINUSE,      "Address already in use" },
     { EADDRNOTAVAIL,   "Cannot assign requested address" },

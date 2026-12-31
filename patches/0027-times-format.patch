@@ -1,0 +1,21 @@
+0027-times-format
+
+times の秒を 60 で割った余りで表示する。本家の master にも、1 秒間の刻みの数で割る誤りがある。
+
+  Src/builtin.c  +2 -2
+
+diff --git a/Src/builtin.c b/Src/builtin.c
+index 8329f59e3..30542381d 100644
+--- a/Src/builtin.c
++++ b/Src/builtin.c
+@@ -7179,8 +7222,8 @@ bin_test(char *name, char **argv, UNUSED(Options ops), int func)
+ 
+ /* display a time, provided in units of 1/60s, as minutes and seconds */
+ #define pttime(X) printf("%ldm%ld.%02lds",((long) (X))/(60 * clktck),\
+-			 ((long) (X))/clktck%clktck,\
+-			 ((long) (X))*100/clktck%100)
++			 ((long) (X))/clktck%60,\
++			 ((long) (X))%clktck*100/clktck)
+ 
+ /* times: display, in a two-line format, the times provided by times(3) */
+ 

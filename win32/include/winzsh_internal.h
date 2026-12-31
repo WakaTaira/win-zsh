@@ -155,6 +155,14 @@ enum {
     WZSH_HANGUP_HUP_REPEATED    /* 対話シェルが重ねて送った HUP を、1 回省いた */
 };
 
+/* 資源の使用量 (shim_usage.c) */
+typedef struct {
+    uint64_t utime_100ns;
+    uint64_t stime_100ns;
+    uint64_t peak_memory;           /* 最も多く使ったプロセスの、物理メモリの最大量 (バイト) */
+    uint64_t page_faults;
+} wzsh_usage_t;
+
 typedef struct {
     volatile LONG in_use;
     DWORD pid;
@@ -177,8 +185,7 @@ typedef struct {
     uint64_t interrupted_at;        /* 外部プログラムの実行中に、最後に Ctrl-C が押された時刻 (FILETIME)。無ければ 0 */
     LONG birth_seq;                 /* 生成順。fifo_seq と同じ列から採番する */
     volatile int fifo_waiting;      /* 自分が中身を担うプロセス置換を、相手が開くのを待っている */
-    uint64_t utime_100ns;           /* 自身と待ち終えた子孫の CPU 時間 */
-    uint64_t stime_100ns;
+    wzsh_usage_t usage;             /* 自身と待ち終えた子孫の使用量。終了したときに書く */
     struct rlimit rlimits[RLIM_NLIMITS];    /* exec 先の win-zsh へ引き継ぐ資源制限 */
     uint64_t start_time;            /* pid のプロセスの生成時刻。PID の再利用を見分ける (不明なら 0) */
     volatile uint64_t write_status; /* 実行中のパイプ書き込みの IO_STATUS_BLOCK (0 = 書いていない) */
@@ -336,6 +343,12 @@ extern wchar_t g_self_exe_w[MAX_PATH];
 extern char g_self_exe_posix[MAX_PATH * 3];
 extern char g_share_zsh_posix[WZSH_PATH_BYTES];
 extern wchar_t g_sysconf_dir_w[MAX_PATH];
+extern wchar_t g_temp_dir_w[MAX_PATH + 1];      /* /tmp の実際の場所。末尾に \ が付く */
+int wzsh_query_profile_dir(wchar_t *out, DWORD cap);
+void wzsh_temp_dir_init(void);
+extern char g_account_name[128];                /* 利用者の名前とホーム。環境変数が無いときに使う */
+extern char g_account_home[MAX_PATH * 3];
+void wzsh_account_init(void);
 int wzsh_is_app_exec_link(const wchar_t *wpath);
 time_t wzsh_console_last_input(void);
 void wzsh_console_note_wait(ULONGLONG since);
@@ -383,7 +396,11 @@ void wzsh_time_init(void);
 int64_t wzsh_days_from_civil(int64_t y, int month, int day);
 const char *wzsh_composite_time_format(char spec);  /* %F や %T を元の指定に展開する。該当しなければ NULL */
 void wzsh_env_init(void);
-void wzsh_children_cpu_times(struct timeval *utime, struct timeval *stime);
+extern wzsh_usage_t g_children_usage;
+void wzsh_usage_add(wzsh_usage_t *total, const wzsh_usage_t *part);
+void wzsh_usage_of_process(HANDLE process, wzsh_usage_t *out);
+void wzsh_usage_of_program(HANDLE process, HANDLE job, wzsh_usage_t *out);
+void wzsh_usage_to_rusage(const wzsh_usage_t *usage, struct rusage *out);
 /* 長い作業場所から起動するときに、環境変数へ加えるもの (shim_long_cwd.c) */
 typedef struct {
     const wchar_t *handoff_cwd;     /* 起動する zsh が自分で移る作業場所 */
@@ -410,6 +427,7 @@ int wzsh_is_verbatim_path(const wchar_t *path);
 void wzsh_store_names(wchar_t *path);
 void wzsh_restore_names(wchar_t *path);
 void wzsh_win32_err_to_errno(DWORD err);
+int wzsh_is_document(const wchar_t *path);
 
 /* --- 開かずに属性を得る stat の近道 (shim_stat.c) --- */
 typedef enum { WZSH_NAME_UNKNOWN = 0, WZSH_NAME_FOUND, WZSH_NAME_MISSING } wzsh_name_result_t;
@@ -525,6 +543,9 @@ void wzsh_session_broker_init(void);
 int wzsh_translate_fd_arg(const char *arg, wzsh_exe_kind_t kind, int use_backslash, wchar_t **out);
 void wzsh_note_script_arg(const wchar_t *wapp, char *const argv[]);
 void wzsh_finish_fd_args(void);
+
+/* --- 引数の /c/... (shim_drive_arg.c) --- */
+int wzsh_is_drive_arg(const char *arg);
 
 /* --- 起動時のコンソール (shim_console.c) --- */
 int wzsh_console_attach(int headless);

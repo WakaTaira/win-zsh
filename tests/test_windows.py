@@ -13,6 +13,7 @@ import ctypes
 import ctypes.wintypes
 import dataclasses
 import json
+import mmap
 import msvcrt
 import os
 import re
@@ -223,6 +224,256 @@ def test_cmd_receives_raw_symbols(exe: Path) -> None:
     """cmd.exe には、余分な引用符を付けずに渡すこと。"""
     done = zsh(exe, "-fc", "cmd.exe /c for %i in '(foo)' do @echo %i")
     check(done.stdout.strip(), "foo")
+
+
+def test_cmd_keeps_inner_quotes(exe: Path) -> None:
+    """cmd /c に 1 つの引数で渡したコマンドの引用符が、書いたまま届くこと。"""
+    script = r"""cd -- "$WORK"
+    cmd /c 'echo "a b"'
+    cmd /d /s /c 'echo "a b" & echo "x&y"'
+    cmd /d/c 'type "sp ace\f.txt"'
+    cmd /c '"%SystemRoot%\System32\whoami.exe" >nul && echo ran'
+    cmd /c 'cd /d "sp ace\" & if exist "f.txt" echo moved'
+    """
+    # ドライブ直下にある名前を、相対パスで指す
+    root_name = Path(os.environ["SystemRoot"]).name
+    relative = f'cd -- "$WORK"; cmd /c \'dir /b "{root_name}"\' 2>/dev/null; print $?'
+    with work_dir() as work:
+        Path(work, "sp ace").mkdir()
+        Path(work, "sp ace", "f.txt").write_text("text\n")
+        done = zsh(exe, "-fc", script, WORK=Path(work).as_posix())
+        lines = [line.strip() for line in done.stdout.splitlines()]
+        check(lines, ['"a b"', '"a b"', '"x&y"', "text", "ran", "moved"])
+        found = zsh(exe, "-fc", relative, WORK=Path(work).as_posix())
+        check(found.stdout.split(), ["1"])
+
+
+def test_cmd_arguments_reach_program(exe: Path) -> None:
+    """cmd /c の後ろに引数を分けて書いたときは、起動されたプログラムへ、それぞれがそのまま届くこと。"""
+    with work_dir() as work:
+        show = Path(work, "show.py")
+        show.write_text(SHOW_ARGS)
+        script = """cmd /c "$PY" "$F" 'a"b' 'x"y z' 'p q' /c/Windows"""
+        done = zsh(exe, "-fc", script, F=show.as_posix())
+    check(json.loads(done.stdout), ['a"b', 'x"y z', "p q", "/c/Windows"])
+
+
+def test_batch_path_is_not_expanded(exe: Path) -> None:
+    """バッチファイルの場所にある %名前% が展開されず、書いたとおりのファイルが動くこと。"""
+    body = '@echo {0}\r\n@echo %~nx0 %~1\r\n@if exist "%~dp0mark" echo here\r\n@exit /b 3\r\n'
+    with work_dir() as work:
+        for folder, word in (("p%WZ%q", "right"), ("pwrongq", "wrong")):
+            Path(work, folder).mkdir()
+            for name in ("x.bat", "y y.cmd"):
+                Path(work, folder, name).write_text(body.format(word), newline="")
+        Path(work, "p%WZ%q", "mark").touch()
+        script = """cd -- "$WORK"; ./p%WZ%q/x.bat '1%WZ%'; print $?; "$PWD/p%WZ%q/y y.cmd" 2; print $?"""
+        done = zsh(exe, "-fc", script, WORK=Path(work).as_posix(), WZ="wrong")
+    lines = [line.strip() for line in done.stdout.splitlines()]
+    check(
+        lines, ["right", "x.bat 1%WZ%", "here", "3", "right", "y y.cmd 2", "here", "3"]
+    )
+
+
+def test_shebang_ignores_drive_root(exe: Path) -> None:
+    """シバンの /usr/... では、ドライブ直下のフォルダを見ずに、PATH から探すこと。"""
+    system = Path(os.environ["SystemRoot"])
+    # ドライブ直下に usr を作らずに、そこを見たかを確かめる。.. を挟むと、実在するプログラムを指す
+    real = f"{system.as_posix()[2:]}/System32/whoami.exe"
+    with work_dir() as work:
+        first = Path(work, "bin")
+        first.mkdir()
+        # 引数を無視して決まった文字列を出す、同じ名前の代わり
+        first.joinpath("whoami.exe.cmd").write_text("@echo from PATH\r\n", newline="")
+        first.joinpath("wztool.cmd").write_text("@echo from PATH\r\n", newline="")
+        for name, interp in (
+            ("s1", f"/usr/..{real}"),
+            ("s2", "/usr/bin/wztool"),
+            ("s3", "/opt/x/wztool"),
+            ("s4", "/usr/bin/nosuchtool"),
+            ("s5", "/bin/sh"),
+        ):
+            Path(work, name).write_text(f"#!{interp}\necho sh\n", newline="\n")
+        script = 'cd -- "$WORK"; path=($PWD/bin $path); for f in s*; do ./$f 2>/dev/null; print $?; done'
+        done = zsh(exe, "-fc", script, WORK=Path(work).as_posix())
+    lines = [line.strip() for line in done.stdout.splitlines()]
+    check(lines, ["from PATH", "0"] * 3 + ["127", "sh", "0"])
+
+
+def test_document_is_not_a_script(exe: Path) -> None:
+    """#! の無い文書やデータを、台本として実行しないこと。拡張子の無い台本は動くこと。"""
+    script = """cd -- "$WORK"; path=($PWD $path)
+    for f in ./memo.md ./data.csv memo.md ./plain ./run.sh ./head.txt; do $f 2>/dev/null; print $?; done
+    ./memo.md 2>&1; print -r -- "$(<important)"
+    """
+    with work_dir() as work:
+        Path(work, "memo.md").write_text("# memo\n> important\n", newline="\n")
+        Path(work, "data.csv").write_text("print ran\n", newline="\n")
+        Path(work, "important").write_text("keep\n", newline="\n")
+        for name in ("plain", "run.sh"):
+            Path(work, name).write_text("echo ran\n", newline="\n")
+        Path(work, "head.txt").write_text("#!/bin/sh\necho ran\n", newline="\n")
+        done = zsh(exe, "-fc", script, WORK=Path(work).as_posix())
+    expected = ["126"] * 3 + ["ran", "0"] * 3
+    check(done.stdout.split()[:9], expected)
+    check(done.stdout.splitlines()[9:], ["zsh:3: permission denied: ./memo.md", "keep"])
+
+
+def test_env_names_missing_command(exe: Path) -> None:
+    """/usr/bin/env で動かすコマンドが無いとき、env ではなく、そのコマンドの名前が示されること。"""
+    script = """cd -- "$WORK"
+    ./s1; print $?; /usr/bin/env nosuchcmd; print $?; /usr/bin/env ./dir; print $?
+    /usr/bin/env A=1 ./s2; print $?
+    """
+    with work_dir() as work:
+        Path(work, "dir").mkdir()
+        Path(work, "s1").write_text("#!/usr/bin/env nosuchcmd\n", newline="\n")
+        Path(work, "s2").write_text("#!/bin/sh\necho $A\n", newline="\n")
+        done = zsh(exe, "-fc", script, WORK=Path(work).as_posix())
+    missing = "env: 'nosuchcmd': No such file or directory"
+    check(
+        done.stderr.splitlines(), [missing, missing, "env: './dir': Permission denied"]
+    )
+    check(done.stdout.split(), ["127", "127", "126", "1", "0"])
+
+
+def test_env_hands_over_unsupported_options(exe: Path) -> None:
+    """内蔵の env に無い指定は PATH の env へ渡り、env が無ければ、その理由が示されること。"""
+    msys = test_compat.find_msys_bin().as_posix()
+    script = (
+        "path=($BIN); /usr/bin/env --unset=GONE $BIN/printenv.exe KEPT GONE; print $?"
+    )
+    done = zsh(exe, "-fc", script, BIN=msys, KEPT="kept", GONE="gone")
+    check((done.stdout.split(), done.stderr), (["kept", "1"], ""))
+    done = zsh(exe, "-fc", "path=(); /usr/bin/env -0; print $?")
+    check((done.stdout.split(), done.stderr[:23]), (["125"], "env: unsupported option"))
+
+
+def test_broken_programs(exe: Path) -> None:
+    """CPU の種類が違う exe と、中身が壊れた exe は、形式の誤り (126) になること。文字だけなら台本として動くこと。"""
+    whole = Path(os.environ["SystemRoot"], "System32", "whoami.exe").read_bytes()
+    machine = int.from_bytes(whole[0x3C:0x40], "little") + 4
+    bodies = {"cut.exe": b"MZ" + bytes(200)}
+    # ARM の Windows は x86 のプログラムも動かせるため、逆の組み合わせは確かめられない
+    if whole[machine : machine + 2] == b"\x64\x86":
+        bodies["arm.exe"] = whole[:machine] + b"\x64\xaa" + whole[machine + 2 :]
+    with work_dir() as work:
+        for name, body in bodies.items():
+            Path(work, name).write_bytes(body)
+        Path(work, "text.exe").write_bytes(b"print script $1\n")
+        for name in bodies:
+            done = zsh(exe, "-fc", f"cd -- $WORK; ./{name}; print $?", WORK=work)
+            check(done.stdout, "126\n")
+            check(done.stderr.strip(), f"zsh:1: exec format error: ./{name}")
+        done = zsh(exe, "-fc", "cd -- $WORK; ./text.exe ok; print $?", WORK=work)
+        check(done.stdout, "script ok\n0\n")
+
+
+def test_mapped_file_is_busy(exe: Path) -> None:
+    """ほかのプログラムがメモリに割り付けたファイルへの > は、使用中であることを示して失敗し、中身を残すこと。"""
+    with work_dir() as work:
+        target = Path(work, "t.txt")
+        target.write_bytes(b"old")
+        with target.open("r+b") as file, mmap.mmap(file.fileno(), 0):
+            done = zsh(exe, "-fc", "cd -- $WORK; print new > t.txt", WORK=work)
+            check(done.stderr.strip(), "zsh:1: text file busy: t.txt")
+            check((done.returncode, target.read_bytes()), (1, b"old"))
+
+
+def test_windows_path_elements(exe: Path) -> None:
+    """Windows の PATH の空の要素は除き、引用符と前後の空白は外して、中からも外からもコマンドが見つかること。"""
+    system = Path(os.environ["SystemRoot"], "System32")
+    with work_dir() as work:
+        shutil.copy(system / "whoami.exe", Path(work, "planted.exe"))
+        tools = Path(work, "q dir")
+        tools.mkdir()
+        (tools / "qtool.cmd").write_text("@echo found\r\n", newline="")
+        script = "print $#path; cd -- $WORK; planted 2>/dev/null; print $?"
+        for value in (
+            f"{system}",
+            f";{system}",
+            f"{system};;{system}",
+            f"{system};",
+            f"{system};;; ",
+        ):
+            count = value.count("System32")
+            done = zsh(exe, "-fc", script, PATH=value, WORK=work)
+            check((value, done.stdout), (value, f"{count}\n127\n"))
+        # 空の要素だけなら、PATH が空の場合と同じになる
+        same = [zsh(exe, "-fc", script, PATH=v, WORK=work).stdout for v in (";;", "")]
+        check(same[0], same[1])
+
+        for form in ('"{}"', '"{}\\"', " {}", ' "{}" ', "{}\\"):
+            path = f"{form.format(tools)};{system}"
+            done = zsh(
+                exe, "-fc", "print -r -- $path[1]; qtool; cmd /c qtool", PATH=path
+            )
+            shown = done.stdout.splitlines()
+            check((form, shown[0].rstrip("/")), (form, tools.as_posix()))
+            check((form, shown[1:]), (form, ["found", "found"]))
+
+
+def test_temp_dir_without_environment(exe: Path) -> None:
+    """env -i のように環境変数が無くても、普段の一時フォルダを使い、ヒアドキュメントなどが動くこと。"""
+    script = """setopt pipefail
+    show() { $PY -c 'import sys; sys.stdout.write(open(sys.argv[1]).read())' $1 }
+    copy() { $PY -c 'import sys; sys.stdout.write(sys.stdin.read())' }
+    copy <<< string; print $?
+    copy <<END
+document
+END
+    show =(print file); print $?
+    f=/tmp/wz-env-$$; ( print subshell > $f ); print $?; show $f
+    zmodload zsh/files; zf_rm -f $f; print -r -- /tmp(:A)"""
+    expected = ["string", "0", "document", "file", "0", "0", "subshell"]
+    names = ("SystemRoot", "PATH")
+    bare = {n: os.environ[n] for n in names} | {"PY": Path(sys.executable).as_posix()}
+    done = subprocess.run(
+        [str(exe), "-fc", script],
+        env=bare,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        creationflags=NO_WINDOW,
+    )
+    lines = done.stdout.splitlines()
+    check((lines[:-1], done.stderr), (expected, ""))
+    usual = Path(os.environ["USERPROFILE"], "AppData", "Local", "Temp")
+    check(os.path.samefile(lines[-1], usual), True)
+    # 変数があるときは、そちらに従う
+    with work_dir() as work:
+        done = zsh(exe, "-fc", "print -r -- /tmp(:A)", TMP=work, TEMP=work)
+        check(os.path.samefile(done.stdout.strip(), work), True)
+
+
+def test_account_without_environment(exe: Path) -> None:
+    """HOME や利用者名の環境変数が無くても、本来のホームと名前になること。sh として動くときは HOME を作らないこと。"""
+    show = "print -r -- $HOME; print -r -- ~; print -r -- $USERNAME $LOGNAME ${(%):-%n}"
+    account = (os.environ["USERPROFILE"], os.environ["USERNAME"].lower())
+
+    def is_account(output: str) -> None:
+        home, tilde, names = output.splitlines()
+        check((home, os.path.samefile(home, account[0])), (tilde, True))
+        check(names.lower().split(), [account[1]] * 3)
+
+    bare = {name: os.environ[name] for name in ("SystemRoot", "PATH")}
+    done = subprocess.run(
+        [str(exe), "-fc", show],
+        env=bare,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        creationflags=NO_WINDOW,
+    )
+    is_account(done.stdout)
+    with work_dir() as work:
+        script = "( unset HOME; $ZSH_EXE -fc $SHOW )"
+        env = {"ZSH_EXE": exe.as_posix(), "HOME": work}
+        is_account(zsh(exe, "-fc", script, SHOW=show, **env).stdout)
+        script = "( unset HOME; ARGV0=sh $ZSH_EXE -c 'echo [$HOME]' )"
+        check(zsh(exe, "-fc", script, **env).stdout, "[]\n")
 
 
 def test_relative_program_after_cd(exe: Path) -> None:
@@ -442,6 +693,25 @@ def test_signal_reaches_trap_in_other_session(exe: Path) -> None:
             peer.wait_line(f"got {sig}")
         check(peer.proc.wait(10), 7)
         check(send(exe, "kill -0 $1", pid).split(":")[-1].strip(), "no such process")
+
+
+def test_signal_needs_exact_pid(exe: Path) -> None:
+    """実在しない番号への kill が失敗し、番号の近いプロセスへ届かないこと。zsh の子と、外で起動したものの両方で見る。"""
+    script = """integer base=$1 pid
+    for pid in $(( base + 1 )) $(( base + 2 )) $(( base + 3 )); do
+        kill -0 $pid; print $?; kill -KILL $pid; print $?
+    done 2>/dev/null
+    kill -0 $base; print $?; kill -KILL $base; print $?"""
+    expected = ["1"] * 6 + ["0", "0"]
+    waiting = [sys.executable, "-c", "input()"]
+    with subprocess.Popen(
+        waiting, stdin=subprocess.PIPE, creationflags=NO_WINDOW
+    ) as outside:
+        check(send(exe, script, outside.pid).split(), expected)
+        check(outside.wait(10), 137)
+    own = '$PY -c "import time; time.sleep(30)" & 1=$!\n'
+    done = send(exe, own + script + "; wait $base; print $?", 0)
+    check(done.split(), [*expected, "137"])
 
 
 def test_signal_reaches_subshell_in_other_session(exe: Path) -> None:
@@ -1581,6 +1851,47 @@ pkill -x $NAME; print $?; wait $!; pgrep $NAME; print $?"""
     check(words, [words[0]] * 6 + ["0", "1"])
 
 
+def test_pgrep_ignores_dead_parent(exe: Path) -> None:
+    """終わった親の番号では何も選ばず、動いている親の番号では、外部プログラムが起動した子も選ぶこと。
+
+    Windows では、終わった親の番号が別のプロセスに割り当てられ、無関係なものが子に見えることがある。
+    割り当ては思いどおりに起こせないため、番号の持ち主がいない場合だけを確かめる。
+    """
+    start = """import os,subprocess,sys,time
+child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    creationflags=subprocess.CREATE_NO_WINDOW)
+print(os.getpid(), child.pid, flush=True)
+time.sleep(float(sys.argv[1]))
+"""
+    # 見えないコンソールの conhost.exe も、親の子になることがある
+    select = "pgrep -P $PARENT python; print $?"
+    for seconds in ("0", "60"):
+        since = time.time_ns() // 100 + 116444736000000000 - 10**7
+        starter = subprocess.Popen(
+            [sys.executable, "-c", start, seconds],
+            stdout=subprocess.PIPE,
+            text=True,
+            creationflags=NO_WINDOW,
+        )
+        parent, child = starter.stdout.readline().split()
+        running = [identify_program(int(child), since)]
+        try:
+            if seconds == "0":
+                until(lambda: identify(int(parent)) is None, "親の終了")
+                expected = ["1"]
+            else:
+                running.append(identify_program(int(parent), since))
+                expected = [child, "0"]
+            done = zsh(exe, "-fc", select, PARENT=parent)
+            check(done.stdout.split(), expected)
+        finally:
+            for process in running:
+                terminate(process)
+            starter.wait(10)
+            starter.stdout.close()
+
+
 def test_start_with_pipe_in_use(exe: Path) -> None:
     """他のプロセスが読み取り待ちをしているパイプを継承しても、起動が止まらないこと。"""
     reader, writer = os.pipe()
@@ -1747,6 +2058,146 @@ def test_symbols_in_tmp_arguments(exe: Path) -> None:
     """/tmp/ で始まる引数は実際のパスへ直すが、中の記号は置き換えずに渡すこと。"""
     done = zsh(exe, "-fc", "$PY -X utf8 -c $SHOW '/tmp/*.a:b?'", SHOW=SHOW_ARGS)
     check(json.loads(done.stdout)[0].rpartition("/")[2], "*.a:b?")
+
+
+def test_drive_arguments(exe: Path) -> None:
+    """/c/... の引数は、手元に実在するパスだけが、Windows 製のプログラムへ C:/... で渡ること。文章は変わらないこと。"""
+    with work_dir() as work:
+        here = Path(work).resolve().as_posix()
+        drive, rest = here[0], here[2:]
+        mounted = f"/{drive.lower()}{rest}"
+        Path(work, "a b").touch()
+        found = [f"{mounted}/a b", f"{mounted}/new", f"{mounted}/", f"{mounted}/*.txt"]
+        kept = [
+            f"/{drive}",
+            f"/{drive}/",
+            f"/{drive}/{{print}}",
+            f"/{drive}/wz-no-such/name",
+            f"/{drive}/,/d/p",
+            f"//{drive}{rest}",
+            f"{mounted}:/data",
+            f"{mounted}/a:{mounted}/b",
+            f"--file={mounted}/new",
+            f"s{mounted}/x/",
+            f"{mounted}/a|b",
+            f"{mounted}/<a>",
+            f'{mounted}/a "b"',
+            f"{mounted}/new を直す\n\n詳細",
+        ]
+        words = " ".join(map(shlex.quote, found + kept))
+        done = zsh(exe, "-fc", f"$PY -X utf8 -c $SHOW {words}", SHOW=SHOW_ARGS)
+        changed = [here[:2] + name[2:] for name in found]
+        check(json.loads(done.stdout), changed + kept)
+
+        batch = Path(work, "show.cmd")
+        batch.write_text("@echo %~1\r\n", newline="")
+        script = "$BIN/printf.exe '%s\\n' $F; $BATCH $F; cmd /c echo $F; $ZSH_EXE -fc 'print -r -- $1' x $F"
+        done = zsh(
+            exe,
+            "-fc",
+            script,
+            BIN=test_compat.find_msys_bin().as_posix(),
+            F=f"{mounted}/new",
+            BATCH=batch.as_posix(),
+            ZSH_EXE=exe.as_posix(),
+        )
+        native = f"{here}/new".replace("/", "\\")
+        expected = [f"{mounted}/new", native, f"{mounted}/new", f"{mounted}/new"]
+        check(done.stdout.split(), expected)
+
+
+def test_drive_command_path(exe: Path) -> None:
+    """/c/... と /tmp/... の形で起動したプログラムが、自分の場所を正しく受け取ること。付けた名前は変わらないこと。"""
+
+    def mounted(path: Path) -> str:
+        return f"/{path.drive[0].lower()}{path.as_posix()[2:]}"
+
+    def normal(path: str) -> str:
+        return os.path.normcase(path).removesuffix(".exe")
+
+    python = Path(sys._base_executable)
+    bash = test_compat.find_msys_bin() / "bash.exe"
+    show = "import sys;print(sys.orig_argv[0])"
+    script = """$PYTHON -c $SHOW; ${PYTHON%.exe} -c $SHOW; $BASH_EXE -c '/usr/bin/cygpath -w "$0"'
+(exec -a /c/given/name $PYTHON -c $SHOW); cp $PYTHON /tmp/show.exe; /tmp/show -c $SHOW"""
+    with work_dir() as work:
+        env = {"TMP": work, "TEMP": work, "PYTHONHOME": str(python.parent)}
+        done = zsh(
+            exe,
+            "-fc",
+            script,
+            PYTHON=mounted(python),
+            BASH_EXE=mounted(bash),
+            SHOW=show,
+            PATH=str(python.parent) + os.pathsep + os.environ["PATH"],
+            **env,
+        )
+        found = list(map(normal, done.stdout.splitlines()))
+        expected = [python, python, bash, r"\c\given\name", Path(work, "show")]
+        check(found, [normal(str(path)) for path in expected])
+
+
+def test_absent_drive_argument_is_kept(exe: Path) -> None:
+    """実在しないドライブの形をした引数は、変えずに渡ること。"""
+    absent = [c for c in "zyxwvutsrqponm" if not os.path.exists(f"{c}:\\")]
+    if not absent:
+        print("SKIP 空いているドライブ名が無い")
+        return
+    arg = f"/{absent[0]}/a/b"
+    done = zsh(exe, "-fc", f"$PY -c $SHOW {arg}", SHOW=SHOW_ARGS)
+    check(json.loads(done.stdout), [arg])
+
+
+def test_time_includes_grandchildren(exe: Path) -> None:
+    """外部プログラムが起動した子の CPU 時間が、time と REPORTTIME に含まれること。"""
+    burn = "import time\nwhile time.process_time() < 1.5: pass\n"
+    script = """TIMEFMT='%U %S'; cd -- "$WORK"
+    time cmd /c "$PY" burn.py
+    REPORTTIME=1; $PY -c 'import subprocess,sys;subprocess.run([sys.executable, "burn.py"])'
+    :  # 最後のコマンドは zsh と置き換わり、報告が出ないため、後ろに 1 つ置く
+    """
+    with work_dir() as work:
+        Path(work, "burn.py").write_text(burn)
+        done = zsh(exe, "-fc", script, WORK=Path(work).as_posix())
+    reports = done.stderr.splitlines()
+    check(len(reports), 2)
+    for report in reports:
+        used = sum(float(word.rstrip("s")) for word in report.split())
+        check((report, used >= 1.4), (report, True))
+
+
+def test_times_shows_children(exe: Path) -> None:
+    """times の 2 行目に、待ち終えたサブシェルと外部プログラムの CPU 時間が出ること。"""
+    script = """( $PY -c 'import time
+while time.process_time() < 0.5: pass' ); times
+$PY -c 'import time
+while time.process_time() < 0.5: pass'; times"""
+    lines = zsh(exe, "-fc", script).stdout.splitlines()
+    check(len(lines), 4)
+    used = [
+        sum(float(word.partition("m")[2].rstrip("s")) for word in line.split())
+        for line in (lines[1], lines[3])
+    ]
+    check((used, used[0] >= 0.45, used[1] >= 0.95), (used, True, True))
+
+
+def test_time_reports_memory(exe: Path) -> None:
+    """TIMEFMT の %M に、子に任せた分も含む最大メモリが出て、REPORTMEMORY も働くこと。ほかの項目も数字になること。"""
+    script = """TIMEFMT='mem %M'; hog() { $PY -c 'x=bytearray(200*1024*1024)' }
+    time $PY -c 'x=bytearray(200*1024*1024)'
+    time cmd /c "$PY" -c 'x=bytearray(200*1024*1024)'
+    time ( hog; : )
+    REPORTMEMORY=150000; $PY -c 'x=bytearray(200*1024*1024)'; $PY -c ''
+    unset REPORTMEMORY
+    TIMEFMT='rest %W %X %D %K %F %R %I %O %r %s %k %w %c'; time $PY -c ''
+    """
+    reports = zsh(exe, "-fc", script).stderr.splitlines()
+    check([line.split()[0] for line in reports], ["mem"] * 4 + ["rest"])
+    for report in reports[:4]:
+        used = int(report.split()[1])
+        check((report, 200 * 1024 <= used < 400 * 1024), (report, True))
+    values = reports[4].split()[1:]
+    check((values, len(values), all(v.isdigit() for v in values)), (values, 13, True))
 
 
 def long_paths_enabled() -> bool:

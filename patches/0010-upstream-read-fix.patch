@@ -7,7 +7,7 @@
   Src/utils.c  +14 -0
 
 diff --git a/Src/builtin.c b/Src/builtin.c
-index 8329f59e3..fef658019 100644
+index 8329f59e3..30542381d 100644
 --- a/Src/builtin.c
 +++ b/Src/builtin.c
 @@ -6387,9 +6430,9 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))

@@ -193,41 +193,6 @@ void wzsh_reap_direct_children_nonblocking(void) {
     }
 }
 
-/* --- CPU 時間の集計 (time 予約語・times 組み込み用) --- */
-static uint64_t s_children_utime, s_children_stime;
-
-static uint64_t filetime_ticks(FILETIME ft) {
-    return ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-}
-
-static void ticks_to_timeval(uint64_t ticks, struct timeval *tv) {
-    tv->tv_sec = (long)(ticks / 10000000ULL);
-    tv->tv_usec = (long)((ticks % 10000000ULL) / 10ULL);
-}
-
-void wzsh_children_cpu_times(struct timeval *utime, struct timeval *stime) {
-    ticks_to_timeval(s_children_utime, utime);
-    ticks_to_timeval(s_children_stime, stime);
-}
-
-/* プロセスの CPU 時間を子孫分の累計へ加算する */
-static void add_process_times(HANDLE hProc, uint64_t *utime, uint64_t *stime) {
-    FILETIME ct, et, kt, ut;
-    if (GetProcessTimes(hProc, &ct, &et, &kt, &ut)) {
-        *utime += filetime_ticks(ut);
-        *stime += filetime_ticks(kt);
-    }
-}
-
-/* Job に属したことのある全プロセスの CPU 時間を加算する */
-static int add_job_times(HANDLE job, uint64_t *utime, uint64_t *stime) {
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
-    if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL)) return 0;
-    *utime += (uint64_t)info.TotalUserTime.QuadPart;
-    *stime += (uint64_t)info.TotalKernelTime.QuadPart;
-    return 1;
-}
-
 __declspec(dllimport) void *NTAPI RtlGetCurrentPeb(void);
 
 /* PEB の中で、カレントディレクトリのハンドルが置かれている場所を返す */
@@ -299,7 +264,7 @@ static void init_forked_child(DWORD parent_pid, DWORD parent_real_pid, LONG birt
     g_main_tid = GetCurrentThreadId();
     g_my_ppid = parent_pid;
     g_my_pid = g_real_pid;
-    s_children_utime = s_children_stime = 0;
+    ZeroMemory(&g_children_usage, sizeof(g_children_usage));
 
     /*
      * 親が持つ子プロセスハンドルは非継承であり、この子の中では無効値である。
@@ -429,8 +394,9 @@ pid_t wzsh_fork(void) {
 /* 終了状態を共有メモリへ記録し、親へ SIGCHLD を通知する */
 static void publish_exit(DWORD exit_code) {
     if (!g_shm) return;
-    uint64_t ut = s_children_utime, stm = s_children_stime;
-    add_process_times(GetCurrentProcess(), &ut, &stm);
+    wzsh_usage_t usage;
+    wzsh_usage_of_process(GetCurrentProcess(), &usage);
+    wzsh_usage_add(&usage, &g_children_usage);
     wzsh_console_settle_exit_reason(exit_code);
 
     DWORD notify = 0;
@@ -439,8 +405,7 @@ static void publish_exit(DWORD exit_code) {
     wzsh_proc_slot_t *slot = wzsh_shm_find_proc(g_my_pid);
     /* exec 先の zsh が既に終了を記録し、親が回収した後であれば slot は存在しない */
     if (slot && slot->state != WZSH_PROC_EXITED && slot->state != WZSH_PROC_SIGNALED) {
-        slot->utime_100ns = ut;
-        slot->stime_100ns = stm;
+        slot->usage = usage;
         if (!slot->term_sig && wzsh_exits_by_interrupt(slot)) slot->term_sig = SIGINT;
         mark_slot_exited(slot, exit_code);
         wzsh_interrupt_note_early_exit(slot);
@@ -595,6 +560,28 @@ static int wstr_put_batch_arg(wstr_t *w, const wchar_t *arg) {
         wstr_putc(w, L'"');
     }
     return 0;
+}
+
+/* .cmd / .bat のパスを追記する。cmd.exe は引用符の中でも %名前% を展開するため、引数と同じ方法で止める */
+static void wstr_put_batch_path(wstr_t *w, const wchar_t *path) {
+    wstr_putc(w, L'"');
+    for (; *path; path++) {
+        if (*path == L'%') wstr_puts(w, L"%%cd:~,");
+        wstr_putc(w, *path);
+    }
+    wstr_putc(w, L'"');
+}
+
+/*
+ * cmd.exe の /c の後ろに 1 つの引数で書かれたコマンドを追記する。
+ * cmd.exe は \" を引用符のエスケープと読まず、文字の \ と引用符の終わりとみなす。そのため、中身は変えない。
+ * 外側に付けた 1 組の引用符は、cmd.exe が外す。
+ */
+static void wstr_put_cmd_command(wstr_t *w, const wchar_t *command) {
+    int quote = !*command || wcspbrk(command, ARG_BREAKING_CHARS) != NULL;
+    if (quote) wstr_putc(w, L'"');
+    wstr_puts(w, command);
+    if (quote) wstr_putc(w, L'"');
 }
 
 /* POSIX PATH 文字列 (C:/a:/c/b:D:/c) を Win32 PATH 文字列 (C:\a;C:\b;D:\c) へ変換して追記する */
@@ -780,13 +767,35 @@ static int find_git_bash(const char *path_env, char *out, size_t cap) {
     return wzsh_access(out, F_OK);
 }
 
+/* Unix でプログラムを置く場所のパスか */
+static int is_unix_program_path(const char *path) {
+    static const char *const places[] = { "/bin/", "/sbin/", "/usr/", "/opt/" };
+    for (size_t i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
+        if (strncmp(path, places[i], strlen(places[i])) == 0) return 1;
+    }
+    return 0;
+}
+
+/*
+ * '/' で始まる解釈系を、書かれた場所のまま使えるか。/usr/bin などは、そのまま読むとドライブ直下のフォルダを指す。
+ * そこには一般ユーザーもフォルダを作れるため、使わない。使うと、他人が置いたプログラムを動かしてしまう。
+ */
+static int is_usable_as_written(const char *interp) {
+    wchar_t wpath[WZSH_PATH_CHARS];
+    int dfd = -1;
+    wzsh_path_to_win32(interp, wpath, WZSH_PATH_CHARS, &dfd);
+    /* /bin/sh や /usr/bin/zsh は、動作中の zsh を指す */
+    if (_wcsicmp(wpath, g_self_exe_w) == 0) return 1;
+    return !is_unix_program_path(interp) && wzsh_access(interp, F_OK) == 0;
+}
+
 /*
  * シバンに書かれた解釈系の実体を探す。/bin/bash や /usr/bin/python のような Unix の置き場所は
- * Windows に無いため、書かれた場所に無ければ PATH 上の同名コマンドを使う。
+ * Windows に無いため、PATH 上の同名コマンドを使う。ほかの場所も、書かれたとおりに無ければ同じにする。
  */
 static int find_script_interpreter(const char *interp, const char *path_env, char *out, size_t cap) {
     int is_absolute = interp[0] == '/' || (isalpha((unsigned char)interp[0]) && interp[1] == ':');
-    if (is_absolute && (interp[0] != '/' || wzsh_access(interp, F_OK) == 0)) {
+    if (is_absolute && (interp[0] != '/' || is_usable_as_written(interp))) {
         snprintf(out, cap, "%s", interp);
         return 0;
     }
@@ -903,7 +912,8 @@ static int resolve_win32_executable_file(const char *pathname, wchar_t *wresolve
         return 0;
     }
 
-    errno = ENOEXEC;
+    /* ENOEXEC を返すと、zsh は #! の無い台本とみなして中身を実行する。文書やデータでは、意図しない操作になる */
+    errno = wzsh_is_document(wresolved) ? EACCES : ENOEXEC;
     return -1;
 }
 
@@ -1116,8 +1126,19 @@ static char **build_env_for_command(char *const argv[], char *const envp[], cons
     return env;
 }
 
-/* 内蔵の env: 環境変数を調整し、コマンドへ置き換わる。戻るのは失敗したときだけである */
-static int exec_builtin_env(char *const argv_in[], char *const envp[], int from_shebang) {
+/* 内蔵の env がコマンドを起動できなかった理由を、GNU env と同じ形で示して終わる */
+static void __attribute__((noreturn)) exit_env_failure(const char *command, int err) {
+    /* 作業場所が長すぎるときは、断った側 (shim_long_cwd.c) が理由を示している */
+    int refused = err == ENAMETOOLONG && wzsh_cwd_is_too_long();
+    if (!refused) fprintf(stderr, "env: '%s': %s\n", command, wzsh_strerror(err));
+    wzsh_exit(err == ENOENT || refused ? 127 : 126);
+}
+
+/*
+ * 内蔵の env: 環境変数を調整し、コマンドへ置き換わる。扱えない指定なら EINVAL で戻る。
+ * コマンドを起動できないとき、is_final が真なら理由を示して終わり、偽なら errno を設定して戻る。
+ */
+static int exec_builtin_env(char *const argv_in[], char *const envp[], int from_shebang, int is_final) {
     char **argv = expand_env_split(argv_in);
     env_args_t args;
     if (!argv || parse_env_args(argv, &args) != 0) {
@@ -1145,10 +1166,24 @@ static int exec_builtin_env(char *const argv_in[], char *const envp[], int from_
         }
     }
     int saved_errno = errno;
+    if (is_final) exit_env_failure(*command ? *command : "env", saved_errno);
     free(new_env);
     if (argv != (char **)argv_in) free(argv);
     errno = saved_errno;
     return rc;
+}
+
+static int execve_depth(const char *pathname, char *const argv[], char *const envp[], int depth);
+
+/* /usr/bin/env の実行。内蔵の env が扱えない指定は、PATH にある env へ渡す */
+static int exec_env(char *const argv[], char *const envp[], int depth) {
+    char external[WZSH_PATH_BYTES];
+    exec_builtin_env(argv, envp, depth > 0, 1);
+    if (search_command_in_path("env", find_in_envp(envp, "PATH"), 0, external, sizeof(external)) == 0) {
+        return execve_depth(external, argv, envp, depth + 1);
+    }
+    fprintf(stderr, "env: unsupported option or invalid syntax (only -i, -u, -S and -- are available)\n");
+    wzsh_exit(125);
 }
 
 /*
@@ -1182,11 +1217,11 @@ static void backslash_procsubst_paths(wchar_t *arg) {
 /*
  * 外部プログラム向けに、相手が理解できない仮想パス引数 (/tmp/..., /dev/null, /dev/fd/N) を実パスへ変換する。
  * MSYS 製は自前の /dev/null を持ち、NUL を渡すと同じ名前の普通のファイルを作るため、/dev/null は変換しない。
- * 戻り値は free() で解放する。
+ * maps_drive が真なら、/c/... の形のパスも変換する (shim_drive_arg.c)。戻り値は free() で解放する。
  */
-static wchar_t *translate_arg(const char *arg, int is_shell, wzsh_exe_kind_t kind, int use_backslash) {
+static wchar_t *translate_arg(const char *arg, int is_shell, wzsh_exe_kind_t kind, int maps_drive, int use_backslash) {
     int is_null = kind == WZSH_EXE_NATIVE && strcmp(arg, "/dev/null") == 0;
-    int is_tmp = strcmp(arg, "/tmp") == 0 || strncmp(arg, "/tmp/", 5) == 0;
+    int is_path = strcmp(arg, "/tmp") == 0 || strncmp(arg, "/tmp/", 5) == 0 || (maps_drive && wzsh_is_drive_arg(arg));
     if (is_shell) return wzsh_utf8_dup_wide(arg);
     wchar_t *fd_name;
     if (wzsh_translate_fd_arg(arg, kind, use_backslash, &fd_name) != 0 || fd_name) return fd_name;
@@ -1197,7 +1232,7 @@ static wchar_t *translate_arg(const char *arg, int is_shell, wzsh_exe_kind_t kin
         }
         return file;
     }
-    if (!is_null && !is_tmp) {
+    if (!is_null && !is_path) {
         wchar_t *plain = wzsh_utf8_dup_wide(arg);
         if (plain) backslash_procsubst_paths(plain);
         return plain;
@@ -1207,23 +1242,47 @@ static wchar_t *translate_arg(const char *arg, int is_shell, wzsh_exe_kind_t kin
     if (!out) return NULL;
     int dfd = -1;
     wzsh_path_to_win32_as_is(arg, out, (int)cap, &dfd);
-    if (is_tmp && !use_backslash) {
+    if (is_path && !use_backslash) {
         for (wchar_t *p = out; *p; p++) if (*p == L'\\') *p = L'/';
     }
     return out;
 }
 
+/* 相手が理解できない書き方 (/c/... や /tmp/...) の arg0 が、起動する wapp を指すなら、その Win32 のパスを返す。違えば NULL */
+static wchar_t *native_argv0(const wchar_t *wapp, const char *arg0) {
+    if (arg0[0] != '/') return NULL;
+    wchar_t *path = (wchar_t *)malloc(WZSH_PATH_CHARS * sizeof(wchar_t));
+    if (!path) return NULL;
+    int dfd = -1;
+    wzsh_path_to_win32_as_is(arg0, path, WZSH_PATH_CHARS, &dfd);
+    size_t len = wcslen(path);
+    /* 拡張子は省いて書ける */
+    if (len && _wcsnicmp(path, wapp, len) == 0 && (!wapp[len] || wapp[len] == L'.')) return path;
+    free(path);
+    return NULL;
+}
+
 /*
  * argv[0] を決定する。cmd.exe 等はコマンドライン先頭のパスに含まれる '/' もスイッチと解釈するため、
  * 外部プログラムへ渡すときだけ '\\' 区切りへ直す。空なら実行ファイルのパスで代用する。
+ * argv[0] から自分の場所を求めるプログラム (python など) のため、/c/... は C:\... に直す。
+ * exec -a などで付けた、実行ファイルを指さない名前は変えない。
  */
 static wchar_t *make_argv0(const wchar_t *wapp, const char *arg0, int is_shell) {
     if (!arg0 || (!arg0[0] && !is_shell)) return _wcsdup(wapp);
-    wchar_t *w = wzsh_utf8_dup_wide(arg0);
+    wchar_t *w = is_shell ? NULL : native_argv0(wapp, arg0);
+    if (w) return w;
+    w = wzsh_utf8_dup_wide(arg0);
     for (wchar_t *p = w; p && *p && !is_shell; p++) {
         if (*p == L'/') *p = L'\\';
     }
     return w;
+}
+
+/* パスの最後の要素が name であるか */
+static int has_leaf(const wchar_t *path, const wchar_t *name) {
+    const wchar_t *leaf = wcsrchr(path, L'\\');
+    return _wcsicmp(leaf ? leaf + 1 : path, name) == 0;
 }
 
 /*
@@ -1231,9 +1290,22 @@ static wchar_t *make_argv0(const wchar_t *wapp, const char *arg0, int is_shell) 
  * cmd.exe の "for %i in (*)" や wsl.exe の "~" は、引用符が付くと意味が変わる。
  */
 static int reads_raw_cmdline(const wchar_t *wapp) {
-    const wchar_t *leaf = wcsrchr(wapp, L'\\');
-    leaf = leaf ? leaf + 1 : wapp;
-    return _wcsicmp(leaf, L"cmd.exe") == 0 || _wcsicmp(leaf, L"wsl.exe") == 0 || is_wsl_launcher(wapp);
+    return has_leaf(wapp, L"cmd.exe") || has_leaf(wapp, L"wsl.exe") || is_wsl_launcher(wapp);
+}
+
+/*
+ * cmd.exe の /c か /k の後ろに、コマンドが 1 つの引数で書かれていれば、その位置を返す。それ以外は 0 を返す。
+ * コマンドが複数の引数に分かれていれば、それぞれは cmd.exe が起動するプログラムへの引数である。
+ */
+static int find_cmd_command(const wchar_t *wapp, char *const argv[]) {
+    if (!has_leaf(wapp, L"cmd.exe") || !argv[0]) return 0;
+    for (int i = 1; argv[i] && argv[i][0] == '/'; i++) {
+        /* "/d/c" のように、続けて書いた形もある */
+        const char *last = strrchr(argv[i], '/');
+        if (_stricmp(last, "/c") != 0 && _stricmp(last, "/k") != 0) continue;
+        return argv[i + 1] && !argv[i + 2] ? i + 1 : 0;
+    }
+    return 0;
 }
 
 /*
@@ -1241,22 +1313,25 @@ static int reads_raw_cmdline(const wchar_t *wapp) {
  * git は、フックやエイリアスを付属の MSYS 製の sh で動かす。
  */
 static int runs_msys_children(const wchar_t *wapp) {
-    const wchar_t *leaf = wcsrchr(wapp, L'\\');
-    return _wcsicmp(leaf ? leaf + 1 : wapp, L"git.exe") == 0;
+    return has_leaf(wapp, L"git.exe");
 }
 
 /* PE 実行ファイル用のコマンドラインを組み立てる */
 static int build_pe_cmdline(wstr_t *w, const wchar_t *wapp, char *const argv[], int is_shell, wzsh_exe_kind_t kind) {
     int raw = reads_raw_cmdline(wapp);
+    int command = find_cmd_command(wapp, argv);
+    /* cmd.exe は '/' をスイッチと読み、WSL は /c/... を Linux の中のパスとみなす */
+    int maps_drive = kind == WZSH_EXE_NATIVE && !raw;
     errno = ENOMEM;
     wchar_t *arg = make_argv0(wapp, argv[0], is_shell);
-    for (int i = 1; arg; i++) {
-        wstr_put_arg(w, arg, !raw && arg_needs_guard(arg), kind != WZSH_EXE_NATIVE);
+    for (int i = 0; arg; ) {
+        if (command && i == command) wstr_put_cmd_command(w, arg);
+        else wstr_put_arg(w, arg, !raw && arg_needs_guard(arg), kind != WZSH_EXE_NATIVE);
         free(arg);
-        if (!argv[0] || !argv[i]) return 0;
+        if (!argv[0] || !argv[++i]) return 0;
         wstr_putc(w, L' ');
         errno = ENOMEM;
-        arg = translate_arg(argv[i], is_shell, kind, 0);
+        arg = translate_arg(argv[i], is_shell, kind, maps_drive, 0);
     }
     return -1;
 }
@@ -1265,12 +1340,11 @@ static int build_pe_cmdline(wstr_t *w, const wchar_t *wapp, char *const argv[], 
 static int build_batch_cmdline(wstr_t *w, const wchar_t *comspec, const wchar_t *wapp, char *const argv[]) {
     wstr_putc(w, L'"');
     wstr_puts(w, comspec);
-    wstr_puts(w, L"\" /e:ON /v:OFF /d /s /c \"\"");
-    wstr_puts(w, wapp);
-    wstr_putc(w, L'"');
+    wstr_puts(w, L"\" /e:ON /v:OFF /d /s /c \"");
+    wstr_put_batch_path(w, wapp);
     for (int i = 1; argv[0] && argv[i]; i++) {
         errno = ENOMEM;
-        wchar_t *arg = translate_arg(argv[i], 0, WZSH_EXE_NATIVE, 1);
+        wchar_t *arg = translate_arg(argv[i], 0, WZSH_EXE_NATIVE, 1, 1);
         if (!arg) return -1;
         wstr_putc(w, L' ');
         int rc = wstr_put_batch_arg(w, arg);
@@ -1472,9 +1546,9 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawn
     GetExitCodeProcess(hChild, &exit_code);
     WZSH_TRACE("exec-end", "win32_pid=%lu win32_code=0x%lx", (unsigned long)GetProcessId(hChild), (unsigned long)exit_code);
     exit_code = settle_program_exit(slot, exit_code, limit_sig);
-    if (!hWhole || !add_job_times(hWhole, &s_children_utime, &s_children_stime)) {
-        add_process_times(hChild, &s_children_utime, &s_children_stime);
-    }
+    wzsh_usage_t usage;
+    wzsh_usage_of_program(hChild, spawned->job, &usage);
+    wzsh_usage_add(&g_children_usage, &usage);
     wzsh_interrupt_note_program_end(hChild, spawned->job, hdr->app_path);
     CloseHandle(hChild);
     exit_with_code(exit_code);
@@ -1597,10 +1671,10 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
 
     /* /usr/bin/env または /bin/env の直接処理 */
     if (strcmp(pathname, "/usr/bin/env") == 0 || strcmp(pathname, "/bin/env") == 0) {
-        return exec_builtin_env(argv, envp ? envp : environ, depth > 0);
+        return exec_env(argv, envp ? envp : environ, depth);
     }
     /* コマンドが見つからない場合などは、エラー表示を含めて本来の env に任せる */
-    if (can_replace_external_env(pathname, argv)) exec_builtin_env(argv, envp ? envp : environ, 0);
+    if (can_replace_external_env(pathname, argv)) exec_builtin_env(argv, envp ? envp : environ, 0, 0);
 
     wchar_t wapp[WZSH_PATH_CHARS];
     int is_batch = 0, is_pe = 0;
@@ -1750,15 +1824,13 @@ static int match_wait_target(const wzsh_proc_slot_t *slot, pid_t target_pid) {
     return (pid_t)slot->pgid == -target_pid;
 }
 
-/* 直近に回収した子の CPU 時間 (wait3 の rusage 用) */
-static uint64_t s_last_utime, s_last_stime;
+/* 直近に回収した子の使用量 (wait3 の rusage 用) */
+static wzsh_usage_t s_last_usage;
 
-/* 終了したスロットを回収し、CPU 時間を累計へ移す（ロック保持前提） */
+/* 終了したスロットを回収し、使用量を累計へ移す（ロック保持前提） */
 static void consume_exited_slot(wzsh_proc_slot_t *slot) {
-    s_last_utime = slot->utime_100ns;
-    s_last_stime = slot->stime_100ns;
-    s_children_utime += s_last_utime;
-    s_children_stime += s_last_stime;
+    s_last_usage = slot->usage;
+    wzsh_usage_add(&g_children_usage, &s_last_usage);
     InterlockedExchange(&slot->in_use, 0);
 }
 
@@ -1856,13 +1928,9 @@ pid_t wzsh_waitpid(pid_t pid, int *status, int options) {
 }
 
 pid_t wzsh_wait3(int *status, int options, struct rusage *rusage) {
-    s_last_utime = s_last_stime = 0;
+    ZeroMemory(&s_last_usage, sizeof(s_last_usage));
     pid_t pid = wzsh_waitpid(-1, status, options);
-    if (rusage) {
-        ZeroMemory(rusage, sizeof(*rusage));
-        ticks_to_timeval(s_last_utime, &rusage->ru_utime);
-        ticks_to_timeval(s_last_stime, &rusage->ru_stime);
-    }
+    if (rusage) wzsh_usage_to_rusage(&s_last_usage, rusage);
     return pid;
 }
 

@@ -121,12 +121,36 @@ static wzsh_proc_slot_t *slot_of_real_pid(DWORD pid) {
     return NULL;
 }
 
+/* 一覧から番号 pid のプロセスを探す。無ければ NULL を返す */
+static const nt_process_t *find_in_snapshot(const char *snapshot, HANDLE pid) {
+    for (const char *p = snapshot;;) {
+        const nt_process_t *raw = (const nt_process_t *)(const void *)p;
+        if (raw->pid == pid) return raw;
+        if (!raw->next_offset) return NULL;
+        p += raw->next_offset;
+    }
+}
+
 /*
- * zsh から見える番号と親子関係を埋める。一覧に出すべきでないプロセスなら 0 を返す。
+ * raw の親の実 PID を返す。親が終わっていれば 0 を返す。
+ * Windows では、親が終わっても子が持つ親の番号は変わらず、その番号は無関係なプロセスに割り当てられうる。
+ * 子より後に作られたプロセスは、親ではない。System だけは、先に作られた子より新しい時刻を持つため、時刻を比べない。
+ */
+static DWORD living_parent_pid(const char *snapshot, const nt_process_t *raw) {
+    enum { SYSTEM_PID = 4 };
+    DWORD ppid = (DWORD)(uintptr_t)raw->parent_pid;
+    const nt_process_t *parent = find_in_snapshot(snapshot, raw->parent_pid);
+    if (!parent) return 0;
+    return ppid == SYSTEM_PID || parent->create_time.QuadPart <= raw->create_time.QuadPart ? ppid : 0;
+}
+
+/*
+ * zsh から見える番号と親子関係を埋める。ppid は、親の実 PID (親が終わっていれば 0) である。
+ * 一覧に出すべきでないプロセスなら 0 を返す。
  * 外部プログラムを待つだけの exec ラッパは、その外部プログラム自身として 1 行にまとめる。
  */
-static int resolve_identity(const nt_process_t *raw, wzsh_process_t *out) {
-    DWORD pid = (DWORD)(uintptr_t)raw->pid, ppid = (DWORD)(uintptr_t)raw->parent_pid;
+static int resolve_identity(const nt_process_t *raw, DWORD ppid, wzsh_process_t *out) {
+    DWORD pid = (DWORD)(uintptr_t)raw->pid;
     if (pid == 0) return 0;
     int visible = 1;
     wzsh_shm_lock();
@@ -153,9 +177,9 @@ static int is_broker(const wzsh_process_t *p) {
 }
 
 /* 実プロセス 1 つを一覧の 1 行へ変換する。一覧に出さないものは 0 を返す */
-static int describe_process(const nt_process_t *raw, int what, wzsh_process_t *out) {
+static int describe_process(const nt_process_t *raw, DWORD ppid, int what, wzsh_process_t *out) {
     ZeroMemory(out, sizeof(*out));
-    if (!resolve_identity(raw, out)) return 0;
+    if (!resolve_identity(raw, ppid, out)) return 0;
     out->started = (uint64_t)raw->create_time.QuadPart;
     out->name = nt_string_dup(&raw->image_name);
     if (!out->name) return 0;
@@ -203,7 +227,7 @@ int wzsh_list_processes(int what, wzsh_process_t **out) {
     char *p = snapshot;
     for (int i = 0; i < count; i++) {
         const nt_process_t *raw = (const nt_process_t *)(void *)p;
-        if (describe_process(raw, what, &list[used])) used++;
+        if (describe_process(raw, living_parent_pid(snapshot, raw), what, &list[used])) used++;
         else release_process(&list[used]);
         p += raw->next_offset;
     }

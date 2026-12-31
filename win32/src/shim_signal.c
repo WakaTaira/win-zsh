@@ -564,6 +564,11 @@ static void terminate_win32_pid(DWORD target_pid, UINT code) {
 
 /* 共有メモリ管理外のネイティブ Win32 プロセスに対する kill */
 static int signal_native_process(DWORD target_pid, int sig) {
+    /* PID は 4 の倍数である。OpenProcess は端数を切り捨てるため、打ち間違えた番号でも近くの別のプロセスを開いてしまう */
+    if (target_pid % 4 != 0) {
+        errno = ESRCH;
+        return -1;
+    }
     DWORD access = PROCESS_QUERY_LIMITED_INFORMATION;
     if (sig != 0) access |= PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME;
     HANDLE hProc = wzsh_open_process(access, target_pid);

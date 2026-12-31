@@ -319,6 +319,8 @@ static void init_self_paths(void) {
     }
     wzsh_remember_own_image();
     init_sysconf_dir();
+    wzsh_temp_dir_init();
+    wzsh_account_init();
     wzsh_win32_to_posix(g_self_exe_w, g_self_exe_posix, sizeof(g_self_exe_posix));
 
     /* zsh.exe のフォルダを基準に、配布物、開発ツリーの順に探す。開発ツリーの本家も functions と scripts を持つ */
@@ -467,28 +469,43 @@ static int create_session(const wzsh_session_start_t *start) {
     return 0;
 }
 
-/* Windows のセミコロン区切り PATH を zsh 用のコロン区切り＋スラッシュ正規化へ変換する */
+/*
+ * Windows の PATH の 1 要素 [p, end) を out へ写し、書いた後の位置を返す。
+ * cmd.exe と同じく、フォルダ名を囲む引用符を外す。ファイル名に " は使えないため、途中にあるものも除いてよい。
+ */
+static char *copy_path_element(const char *p, const char *end, char *out) {
+    while (p < end && (*p == ' ' || *p == '"')) p++;
+    while (end > p && (end[-1] == ' ' || end[-1] == '"')) end--;
+    for (; p < end; p++) {
+        if (*p != '"') *out++ = *p == '\\' ? '/' : *p;
+    }
+    return out;
+}
+
+/*
+ * Windows のセミコロン区切り PATH を zsh 用のコロン区切り＋スラッシュ正規化へ変換する。
+ * 空の要素は除く。zsh では現在のフォルダを意味し、末尾に ; があるだけで、そこに置かれたプログラムが動いてしまう。
+ */
 static void normalize_path_env(void) {
     const char *raw_path = getenv("PATH");
     if (!raw_path || !*raw_path) return;
 
-    size_t len = strlen(raw_path);
-    char *out = (char *)malloc(len * 2 + 64);
+    char *out = (char *)malloc(strlen(raw_path) + 2);
     if (!out) return;
 
-    size_t o = 0;
+    char *tail = out;
     const char *p = raw_path;
     while (*p) {
-        if (*p == ';') {
-            if (o > 0 && out[o - 1] != ':') out[o++] = ':';
-            p++;
-            continue;
+        const char *end = p + strcspn(p, ";");
+        char *start = tail > out ? tail + 1 : tail;     /* 2 つ目からは、: を挟む */
+        char *next = copy_path_element(p, end, start);
+        if (next > start) {
+            if (start > tail) *tail = ':';
+            tail = next;
         }
-        char c = (*p == '\\') ? '/' : *p;
-        out[o++] = c;
-        p++;
+        p = *end ? end + 1 : end;
     }
-    out[o] = '\0';
+    *tail = '\0';
     wzsh_setenv("PATH", out, 1);
     free(out);
 }

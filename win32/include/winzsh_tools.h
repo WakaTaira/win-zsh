@@ -18,7 +18,7 @@ int wzsh_flock(int fd, int operation);
 #define WZSH_PS_OWNER   2       /* mine を取得する */
 
 typedef struct {
-    int pid, ppid;              /* zsh から見える番号 ($! や kill の対象と一致する) */
+    int pid, ppid;              /* zsh から見える番号 ($! や kill の対象と一致する)。親が終わっていれば ppid は 0 か 1 */
     int mine;                   /* このシェルと同じ利用者のプロセスか */
     uint64_t started;           /* 開始時刻 (100ns 単位) */
     char *name;                 /* 実行ファイル名 (UTF-8) */

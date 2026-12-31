@@ -42,6 +42,8 @@ class Slot(C.Structure):
         ("fifo_waiting", C.c_int),
         ("utime", C.c_uint64),
         ("stime", C.c_uint64),
+        ("peak_memory", C.c_uint64),
+        ("page_faults", C.c_uint64),
         ("rlimits", C.c_uint64 * 20),
         ("start_time", C.c_uint64),
         ("write_status", C.c_uint64),
