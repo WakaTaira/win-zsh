@@ -249,6 +249,26 @@ static void join_mapped(wchar_t *wout, int wout_cap, const wchar_t *head, const 
     for (int i = 0; wout[i]; i++) if (wout[i] == L'/') wout[i] = L'\\';
 }
 
+/* 付属のファイルを指す /usr/local/share/zsh/functions/... などのパスなら、/usr/local/share/zsh より後ろを返す */
+static const char *bundled_file(const char *path) {
+    static const char base[] = "/usr/local/share/zsh";
+    static const char *const folders[] = { "/functions", "/scripts", "/help" };
+    if (strncmp(path, base, sizeof(base) - 1) != 0) return NULL;
+    const char *rest = path + sizeof(base) - 1;
+    for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); i++) {
+        size_t len = strlen(folders[i]);
+        if (strncmp(rest, folders[i], len) == 0 && (rest[len] == '\0' || rest[len] == '/')) return rest;
+    }
+    return NULL;
+}
+
+/* /c または /c/... の形で、そのドライブが実在するか */
+int wzsh_is_drive_mount(const char *path) {
+    if (path[0] != '/' || !isalpha((unsigned char)path[1]) || (path[2] != '/' && path[2] != '\0')) return 0;
+    char root[] = { path[1], ':', '\\', '\0' };
+    return GetDriveTypeA(root) != DRIVE_NO_ROOT_DIR;
+}
+
 /*
  * POSIX / Windows 混在パスを Win32 の UTF-16 パスまたは特殊デバイス種別へ変換する。使えない文字は置き換えない。
  * ワイルドカードや区切りとしての記号を含みうる文字列 (外部プログラムへの引数、PATH の要素) に使う。
@@ -306,11 +326,10 @@ wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wo
         return WZSH_PATH_NORMAL;
     }
 
-    /* /usr/local/share/zsh/functions(/...) -> バンドルされた Functions ディレクトリ */
-    if (strncmp(posix_path, "/usr/local/share/zsh/functions", 30) == 0 &&
-        (posix_path[30] == '\0' || posix_path[30] == '/')) {
+    const char *bundled = bundled_file(posix_path);
+    if (bundled) {
         char mapped[WZSH_PATH_BYTES];
-        snprintf(mapped, sizeof(mapped), "%s%s", g_share_functions_posix, posix_path + 30);
+        snprintf(mapped, sizeof(mapped), "%s%s", g_share_zsh_posix, bundled);
         wzsh_utf8_to_wide(mapped, wout, wout_cap);
         for (int i = 0; wout[i]; i++) if (wout[i] == L'/') wout[i] = L'\\';
         return WZSH_PATH_NORMAL;
@@ -330,18 +349,15 @@ wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wo
     }
 
     /* /c/... 〜 /z/... 仮想ドライブマウント (実在ドライブの場合のみ) */
-    if (posix_path[0] == '/' && isalpha((unsigned char)posix_path[1]) &&
-        (posix_path[2] == '/' || posix_path[2] == '\0')) {
+    if (wzsh_is_drive_mount(posix_path)) {
         wchar_t drv_root[4] = { (wchar_t)toupper((unsigned char)posix_path[1]), L':', L'\\', L'\0' };
-        if (GetDriveTypeW(drv_root) != DRIVE_NO_ROOT_DIR) {
-            if (posix_path[2] == '\0') {
-                wcsncpy(wout, drv_root, wout_cap - 1);
-            } else {
-                drv_root[2] = L'\0';
-                join_mapped(wout, wout_cap, drv_root, posix_path + 3);
-            }
-            return WZSH_PATH_NORMAL;
+        if (posix_path[2] == '\0') {
+            wcsncpy(wout, drv_root, wout_cap - 1);
+        } else {
+            drv_root[2] = L'\0';
+            join_mapped(wout, wout_cap, drv_root, posix_path + 3);
         }
+        return WZSH_PATH_NORMAL;
     }
 
     /* 通常の Windows パス / 相対パス / UNC パス */
@@ -786,6 +802,24 @@ int wzsh_has_win32_executable(const char *posix_path) {
         }
     }
     return 0;
+}
+
+static int compare_suffix(const void *key, const void *entry) {
+    return _stricmp((const char *)key, *(const char *const *)entry);
+}
+
+/*
+ * 名前の拡張子から、決して実行できないファイルか判定する。PATH のフォルダからコマンドの表を作るときに使う。
+ * System32 には DLL などが数千個ある。スクリプトは #! があればどの拡張子でも動くため、除くものだけを並べる。
+ */
+int wzsh_is_data_name(const char *name) {
+    /* 二分探索のため、名前の順に並べる */
+    static const char *const suffixes[] = {
+        "acm", "ax", "cpl", "dat", "dll", "drv", "efi", "gif", "ico", "ini", "json", "log", "mfl", "mof",
+        "msc", "mui", "nls", "ocx", "png", "ps1xml", "psd1", "psm1", "rdp", "shim", "sys", "tlb", "tsp", "uce", "xml",
+    };
+    const char *dot = strrchr(name, '.');
+    return dot && bsearch(dot + 1, suffixes, sizeof(suffixes) / sizeof(*suffixes), sizeof(*suffixes), compare_suffix);
 }
 
 int wzsh_chmod(const char *path, mode_t mode) {

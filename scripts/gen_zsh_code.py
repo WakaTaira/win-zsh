@@ -9,16 +9,17 @@ gen_zsh_code.py - autoconf / awk / sed / sh 不要の本家 zsh コード生成�
 4. シグナル名テーブル (signames.c, sigcount.h)
 5. エラー名テーブル (errnames.c, errcount.h)
 6. 静的リンクモジュール登録コード (bltinmods.list, zshxmods.h, zshpaths.h, version.h, patchlevel.h)
-7. CMake 取り込み用ソース一覧 (generated_sources.cmake) および share/zsh/functions ステージング
+7. CMake 取り込み用ソース一覧 (generated_sources.cmake) および share/zsh (付属関数、台本、説明) の配置
 """
 
 from __future__ import annotations
 import argparse
-import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+from gen_help import help_topics
 
 # サードパーティ外部Cライブラリ依存やLinux固有カーネル機能モジュールのみ除外。
 # ビルドの構成によって外すものは --exclude で受け取る
@@ -648,42 +649,46 @@ def generate_config_modules(
 
 
 # --- 7. Functions / Completion ステージング (compinit 即時動作保証) ---
-def stage_zsh_functions(zsh_root: Path, share_fn_dir: Path) -> None:
-    share_fn_dir.mkdir(parents=True, exist_ok=True)
-    stamp = share_fn_dir / ".staged_stamp"
-    # git HEAD が同じなら再コピーを省略して高速化
-    head_sha = "unknown-lf"
-    try:
-        p = subprocess.run(
-            ["git", "-C", str(zsh_root), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if p.returncode == 0:
-            head_sha = p.stdout.strip() + "-lf"
-    except Exception:
-        pass
-
-    if stamp.exists() and stamp.read_text(encoding="utf-8").strip() == head_sha:
-        return
-
+def function_sources(zsh_root: Path) -> dict[str, Path]:
+    """配布する付属関数の名前と、本家の作業ツリーでの場所を返す。"""
     skip_names = {".distfiles", ".cvsignore", ".gitignore", "Makefile.in"}
-    for top_sub in ("Functions", "Completion"):
-        base = zsh_root / top_sub
-        if not base.exists():
-            continue
-        for root, _, files in os.walk(base):
-            for fn in files:
-                if fn in skip_names or fn.endswith(".zwc"):
-                    continue
-                src_f = Path(root) / fn
-                if src_f.is_file():
-                    dst_f = share_fn_dir / fn
-                    raw = src_f.read_bytes().replace(b"\r\n", b"\n")
-                    dst_f.write_bytes(raw)
+    return {
+        path.name: path
+        for top_sub in ("Functions", "Completion")
+        for path in (zsh_root / top_sub).rglob("*")
+        if path.name not in skip_names and path.suffix != ".zwc" and path.is_file()
+    }
 
-    stamp.write_text(head_sha + "\n", encoding="utf-8")
+
+def stage_files(contents: dict[str, bytes], folder: Path) -> None:
+    """folder の中のファイルを、contents の名前と中身に合わせる。改行は LF にそろえる。
+
+    パッチは作業ツリーに当てるだけなので、本家のコミットの番号では変更を見分けられない。毎回、中身を比べる。
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, content in contents.items():
+        content = content.replace(b"\r\n", b"\n")
+        staged = folder / name
+        if not staged.is_file() or staged.read_bytes() != content:
+            staged.write_bytes(content)
+    # 本家から消えたものを残すと、古いものが検査され、配布物にも入る
+    for staged in folder.iterdir():
+        if staged.is_file() and staged.name not in contents:
+            staged.unlink()
+
+
+def stage_zsh_functions(zsh_root: Path, folder: Path) -> None:
+    sources = function_sources(zsh_root)
+    stage_files({name: path.read_bytes() for name, path in sources.items()}, folder)
+
+
+def stage_share(zsh_root: Path, share_dir: Path) -> None:
+    """付属関数、初回の起動で読む台本 (zsh/newuser モジュール)、run-help の説明を share_dir に置く。"""
+    stage_zsh_functions(zsh_root, share_dir / "functions")
+    newuser = (zsh_root / "Scripts" / "newuser").read_bytes()
+    stage_files({"newuser": newuser}, share_dir / "scripts")
+    topics = help_topics(zsh_root)
+    stage_files({n: t.encode("utf-8") for n, t in topics.items()}, share_dir / "help")
 
 
 def main() -> int:
@@ -742,7 +747,8 @@ def main() -> int:
     write_if_changed(
         gen_src / "zshpaths.h",
         '#define MODULE_DIR "/usr/local/lib/zsh"\n'
-        '#define FPATH_DIR "/usr/local/share/zsh/functions"\n',
+        '#define FPATH_DIR "/usr/local/share/zsh/functions"\n'
+        '#define SCRIPT_DIR "/usr/local/share/zsh/scripts"\n',
     )
 
     # signames.c / errnames.c / ZLE リスト
@@ -790,8 +796,8 @@ def main() -> int:
     generate_mdh_files(ordered_mods, out_dir)
     generate_bltinmods_and_xmods(ordered_mods, gen_src)
 
-    # Functions / Completion を share/zsh/functions へフラット展開 (FPATH_DIR 単一パスで即検索可能)
-    stage_zsh_functions(zsh_root, args.share_dir.resolve())
+    # Functions / Completion は 1 つのフォルダへ平らに置く (FPATH_DIR だけで見つかる)
+    stage_share(zsh_root, args.share_dir.resolve())
 
     # CMake 用ソースリスト出力
     cmake_lines = ["set(ZSH_GENERATED_SOURCES"]

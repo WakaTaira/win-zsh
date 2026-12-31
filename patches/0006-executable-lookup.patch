@@ -3,7 +3,7 @@
 実行ビットの代わりに拡張子 (.exe .com .cmd .bat) でコマンドを見つける。
 
   Src/exec.c  +4 -0
-  Src/hashtable.c  +17 -6
+  Src/hashtable.c  +22 -6
 
 diff --git a/Src/exec.c b/Src/exec.c
 index 5b4370441..257cc7742 100644
@@ -26,10 +26,22 @@ index 5b4370441..257cc7742 100644
  
  /**/
 diff --git a/Src/hashtable.c b/Src/hashtable.c
-index 75b06c4ad..a74c3001e 100644
+index 75b06c4ad..38e77c8bc 100644
 --- a/Src/hashtable.c
 +++ b/Src/hashtable.c
-@@ -683,13 +683,24 @@ hashdir(char **dirp)
+@@ -653,6 +653,11 @@ hashdir(char **dirp)
+     pathptr = pathbuf + dirlen + 1;
+ 
+     while ((fn = zreaddir(dir, 1))) {
++#ifdef _WIN32
++	/* System32 holds thousands of files which can't be executed. */
++	if (wzsh_is_data_name(fn))
++	    continue;
++#endif
+ 	if (!cmdnamtab->getnode(cmdnamtab, fn)) {
+ 	    char *fname = ztrdup(fn);
+ 	    struct stat statbuf;
+@@ -683,13 +688,24 @@ hashdir(char **dirp)
  		zsfree(fname);
  	}
  #if defined(_WIN32) || defined(__CYGWIN__)

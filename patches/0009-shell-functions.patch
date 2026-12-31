@@ -2,12 +2,76 @@
 
 付属シェル関数の絶対パス判定で C:/ 形式を認める。
 
+  Completion/Base/Utility/_comp_locale  +7 -9
+  Completion/Base/Utility/_set_command  +8 -0
   Completion/Base/Widget/_correct_filename  +1 -1
-  Completion/Unix/Type/_path_files  +1 -1
+  Completion/Linux/Command/_pidof  +1 -2
+  Completion/Unix/Command/_git  +3 -0
+  Completion/Unix/Command/_npm  +3 -0
+  Completion/Unix/Command/_rsync  +5 -0
+  Completion/Unix/Command/_ssh  +2 -1
+  Completion/Unix/Type/_absolute_command_paths  +1 -1
+  Completion/Unix/Type/_groups  +3 -1
+  Completion/Unix/Type/_hosts  +6 -2
+  Completion/Unix/Type/_path_commands  +19 -1
+  Completion/Unix/Type/_path_files  +10 -1
+  Completion/Unix/Type/_pids  +6 -2
+  Completion/Unix/Type/_ports  +6 -3
+  Completion/Unix/Type/_process_names  +5 -0
+  Completion/Zsh/Command/_cd  +1 -1
+  Completion/Zsh/Command/_run-help  +1 -1
+  Completion/compdump  +3 -1
+  Completion/compinstall  +65 -19
+  Functions/Calendar/calendar_lockfiles  +3 -1
   Functions/MIME/zsh-mime-handler  +1 -1
   Functions/Misc/relative  +1 -1
+  Functions/Misc/run-help  +3 -2
+  Functions/Newuser/zsh-newuser-install  +43 -23
+  Functions/VCS_Info/VCS_INFO_check_com  +1 -1
   Functions/VCS_Info/VCS_INFO_quilt  +1 -1
 
+diff --git a/Completion/Base/Utility/_comp_locale b/Completion/Base/Utility/_comp_locale
+index e55338b97..698c0a617 100644
+--- a/Completion/Base/Utility/_comp_locale
++++ b/Completion/Base/Utility/_comp_locale
+@@ -7,14 +7,12 @@
+ # This exports new locale settings, so should only
+ # be run in a subshell.  A typical use is in a $(...).
+ 
+-local ctype
++# This does not ask locale(1), which only repeats what the parameters say.
++# Running it is slow on Windows, and it is often not installed.  Without any
++# setting, the encoding is UTF-8 there.
+ 
+-if ctype=${${(f)"$(locale 2>/dev/null)"}:#^LC_CTYPE=*}; then
+-    unset -m LC_\*
+-    [[ -n $ctype ]] && eval export $ctype
+-else
+-    ctype=${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}
+-    unset -m LC_\*
+-    export LC_CTYPE=$ctype
+-fi
++local ctype=${LC_ALL:-${LC_CTYPE:-${LANG:-C.UTF-8}}}
++
++unset -m LC_\*
++export LC_CTYPE=$ctype
+ export LANG=C
+diff --git a/Completion/Base/Utility/_set_command b/Completion/Base/Utility/_set_command
+index 6b4910889..da2032369 100644
+--- a/Completion/Base/Utility/_set_command
++++ b/Completion/Base/Utility/_set_command
+@@ -29,3 +29,11 @@ else
+   _comp_command2="$commands[$command]"
+   _comp_command="$_comp_command1"
+ fi
++
++# On Windows, git.exe is completed in the same way as git.
++command="${${(Q)command}:t}"
++if [[ $OSTYPE = winnt* && $command = ?*.(#i)(exe|com|cmd|bat) &&
++      -z "$_comps[$command]" ]]; then
++  _comp_command="${command:r}"
++  _comp_command2="$_comp_command"
++fi
 diff --git a/Completion/Base/Widget/_correct_filename b/Completion/Base/Widget/_correct_filename
 index 3150ffcdb..72a68ef37 100644
 --- a/Completion/Base/Widget/_correct_filename
@@ -21,8 +85,176 @@ index 3150ffcdb..72a68ef37 100644
    testcmd=1
  elif [[ $file = \=* ]]; then
    [[ -n $WIDGET ]] && PREFIX="$PREFIX[2,-1]"
+diff --git a/Completion/Linux/Command/_pidof b/Completion/Linux/Command/_pidof
+index fdafd507d..f90cd8dd0 100644
+--- a/Completion/Linux/Command/_pidof
++++ b/Completion/Linux/Command/_pidof
+@@ -52,8 +52,7 @@ esac
+ 
+ case $state in
+   procnames)
+-    # Handle defunct processes and "avahi-daemon:"
+-    _wanted process-names expl process compadd ${${${${${(@)${(f)"$(ps -N --ppid 2 -p 2 o args=)"}%% *}##*/}%:}#\[}%]} && ret=0
++    _process_names -a && ret=0
+   ;;
+ esac
+ 
+diff --git a/Completion/Unix/Command/_git b/Completion/Unix/Command/_git
+index d5717eacb..7e3b7fb2b 100644
+--- a/Completion/Unix/Command/_git
++++ b/Completion/Unix/Command/_git
+@@ -8148,6 +8148,9 @@ __git_tree_files () {
+ 
+ (( $+functions[__git_remote_repositories] )) ||
+ __git_remote_repositories () {
++  # C:/ is a drive, not a host.
++  [[ $PREFIX == [A-Za-z]:/* ]] && return 1
++
+   if compset -P ssh://; then
+     if compset -P 1 '*/'; then
+       _remote_files -h ${${${IPREFIX#*//}#*@}%/} -W / -/ -- ssh
+diff --git a/Completion/Unix/Command/_npm b/Completion/Unix/Command/_npm
+index c05f61c51..e69c8e444 100644
+--- a/Completion/Unix/Command/_npm
++++ b/Completion/Unix/Command/_npm
+@@ -3,10 +3,13 @@
+ # Node Package Manager completion, letting npm do all the completion work
+ 
+ if (( $+commands[npm] )); then
++  # On Windows, npm supports completion only when it seems to run in Git Bash.
++  [[ $OSTYPE = winnt* ]] && local -x MSYSTEM=MINGW64
+   eval "$(NPM_CONFIG_UPDATE_NOTIFIER=false npm completion)"
+   # Monkey-patch their function to prevent update checks
+   functions[_npm_completion]="
+     local -x NPM_CONFIG_UPDATE_NOTIFIER=false;
++    [[ \$OSTYPE = winnt* ]] && local -x MSYSTEM=MINGW64;
+     ${functions[_npm_completion]}
+   "
+ 
+diff --git a/Completion/Unix/Command/_rsync b/Completion/Unix/Command/_rsync
+index d6748f0f5..18d673324 100644
+--- a/Completion/Unix/Command/_rsync
++++ b/Completion/Unix/Command/_rsync
+@@ -89,6 +89,11 @@ _rsync_debug() {
+ }
+ 
+ _rsync_files() {
++  # C:/ is a drive, not a host.
++  if [[ $PREFIX = [A-Za-z]:/* ]]; then
++    _files
++    return
++  fi
+   _alternative "files:file:_files" "remote-files:remote file:_rsync_remote_files"
+ }
+ 
+diff --git a/Completion/Unix/Command/_ssh b/Completion/Unix/Command/_ssh
+index 99878c5bc..c7274f0f5 100644
+--- a/Completion/Unix/Command/_ssh
++++ b/Completion/Unix/Command/_ssh
+@@ -789,7 +789,8 @@ _ssh () {
+       fi
+       ;;
+     file)
+-      if compset -P 1 '[^./][^/]#:'; then
++      # C:/ is a drive, not a host, for scp too.
++      if [[ $PREFIX != [A-Za-z]:/* ]] && compset -P 1 '[^./][^/]#:'; then
+         _remote_files -- ssh ${(kv)~opt_args[(I)-[FP1246]]/-P/-p} && ret=0
+       elif compset -P 1 '*@'; then
+         suf=( -S '' )
+diff --git a/Completion/Unix/Type/_absolute_command_paths b/Completion/Unix/Type/_absolute_command_paths
+index 0d52ff851..d142a7414 100644
+--- a/Completion/Unix/Type/_absolute_command_paths
++++ b/Completion/Unix/Type/_absolute_command_paths
+@@ -20,7 +20,7 @@ _typed-in_absolute_command_paths() {
+   # TODO: the description "full path to an executable" and tag in the caller are ignored by _path_files
+   if [[ -z $PREFIX ]]; then
+     _path_files -/ -g '*(-*)' -P / -W /
+-  elif [[ $PREFIX[1] == / ]]; then
++  elif [[ $PREFIX == (/|[A-Za-z]:/)* ]]; then
+     _path_files -/ -g '*(-*)' -W /
+   else
+     return 1
+diff --git a/Completion/Unix/Type/_groups b/Completion/Unix/Type/_groups
+index c5e5aaf83..7ac37be5a 100644
+--- a/Completion/Unix/Type/_groups
++++ b/Completion/Unix/Type/_groups
+@@ -15,7 +15,9 @@ if ! zstyle -a ":completion:${curcontext}:" groups groups; then
+       elif (( ${+commands[getent]} )); then
+         : ${(A)_cache_groups:=${${(f)"$(_call_program groups getent group 2>/dev/null)"}%%:*}}
+       else
+-        : ${(A)_cache_groups:=${${${(f)"$(</etc/group)"}%%:*}:#+}}
++        # There is no such file on Windows.
++        [[ -r /etc/group ]] &&
++            : ${(A)_cache_groups:=${${${(f)"$(</etc/group)"}%%:*}:#+}}
+ 	if (( ${+commands[ypcat]} )) &&
+ 	    tmp=$(_call_program groups ypcat group.byname 2>/dev/null); then
+           _cache_groups+=( ${${(f)tmp}%%:*} ) # If you use YP
+diff --git a/Completion/Unix/Type/_hosts b/Completion/Unix/Type/_hosts
+index 0548036b6..f6dfabc86 100644
+--- a/Completion/Unix/Type/_hosts
++++ b/Completion/Unix/Type/_hosts
+@@ -2,7 +2,10 @@
+ 
+ # avoid calling variable "hosts", it's an obvious candidate for use in
+ #  zstyle -e '*' hosts 'reply=($hosts)'
+-local expl _hosts tmp useip
++local expl _hosts tmp useip hostsfile=/etc/hosts
++
++[[ $OSTYPE = winnt* ]] &&
++    hostsfile=${SYSTEMROOT:-${SystemRoot:-C:/Windows}}/System32/drivers/etc/hosts
+ 
+ if ! zstyle -a ":completion:${curcontext}:hosts" hosts _hosts; then
+   if (( $+_cache_hosts == 0 )); then
+@@ -21,7 +24,8 @@ if ! zstyle -a ":completion:${curcontext}:hosts" hosts _hosts; then
+       # tested _cache_hosts doesn't exist.
+       _cache_hosts=(${(s: :)${(ps:\t:)${(f)~~"$(_call_program hosts getent hosts 2>/dev/null)"}##${~ipstrip}}})
+     else
+-      _cache_hosts=(${(s: :)${(ps:\t:)${${(f)~~"$(</etc/hosts)"}%%\#*}##${~ipstrip}}})
++      [[ -r $hostsfile ]] && tmp=${"$(<$hostsfile)"//$'\r'/}
++      _cache_hosts=(${(s: :)${(ps:\t:)${${(f)~~tmp}%%\#*}##${~ipstrip}}})
+       if (( ${+commands[ypcat]} )) &&
+     	tmp=$(_call_program hosts ypcat hosts.byname 2>/dev/null); then
+         _cache_hosts+=( ${=${(f)tmp}##${~ipstrip}} ) # If you use YP
+diff --git a/Completion/Unix/Type/_path_commands b/Completion/Unix/Type/_path_commands
+index 489c47c71..282193759 100644
+--- a/Completion/Unix/Type/_path_commands
++++ b/Completion/Unix/Type/_path_commands
+@@ -54,6 +54,24 @@ _call_whatis() {
+   esac
+ }
+ 
++# Add the names of commands.  On Windows foo.exe can be run as foo, too, and both
++# are hashed.  Offer only the latter, unless the suffix is being typed.
++_path_commands_names() {
++  if [[ $OSTYPE != winnt* || $PREFIX = *.(#i)(|e|ex|exe|c|co|com|cm|cmd|b|ba|bat) ]]
++  then
++    compadd "$@" -k commands
++    return
++  fi
++  local name
++  local -a names dups
++  compadd -O names "$@" -k commands
++  for name in ${(M)names:#?*.(#i)(exe|com|cmd|bat)}; do
++    (( $+commands[${name:r}] )) && dups+=( $name )
++  done
++  names=( ${names:|dups} )
++  compadd "$@" -a names
++}
++
+ _path_commands() {
+ local need_desc expl ret=1
+ 
+@@ -100,7 +118,7 @@ if [[ -n $need_desc ]]; then
+     compadd "$@" -ld descs -a dcmds && ret=0
+   _wanted commands expl 'external command' compadd "$@" -a cmds && ret=0
+ else
+-  _wanted commands expl 'external command' compadd "$@" -k commands && ret=0
++  _wanted commands expl 'external command' _path_commands_names "$@" && ret=0
+ fi
+ # TODO: this is called from '_command_names -e' which is typically used in
+ # contexts (such as _env) that don't accept directory names.  Should this
 diff --git a/Completion/Unix/Type/_path_files b/Completion/Unix/Type/_path_files
-index d46dcbe5a..d3428bb5a 100644
+index d46dcbe5a..0d3f20827 100644
 --- a/Completion/Unix/Type/_path_files
 +++ b/Completion/Unix/Type/_path_files
 @@ -81,7 +81,7 @@ if (( $#prepaths )); then
@@ -34,6 +266,302 @@ index d46dcbe5a..d3428bb5a 100644
      prepaths=( "${tmp1%/}/" )
    else
      prepaths=( ${(P)^tmp1%/}/ )
+@@ -340,6 +340,15 @@ else
+     donepath="$match[1]"
+     prepaths=( '' )
+ 
++  elif [[ "$pre" = (#b)([A-Za-z]:/|/[A-Za-z]/|//[^/]##/[^/]##/)* &&
++          -d "${(Q)match[1]}" ]]; then
++    # Drives (`C:/' and `/c/') and shares (`//server/share/') don't show up
++    # in any directory listing, so they too are paths already handled.
++
++    pre="$pre[${#match[1]}+1,-1]"
++    orig="$orig[${#match[1]}+1,-1]"
++    donepath="$match[1]"
++    prepaths=( '' )
+   elif [[ "$pre[1]" = / ]]; then
+     # If it is a absolute path name, we remove the first slash and put it in
+     # `donepath' meaning that we treat it as the path that was already handled.
+diff --git a/Completion/Unix/Type/_pids b/Completion/Unix/Type/_pids
+index d1523fc43..474633724 100644
+--- a/Completion/Unix/Type/_pids
++++ b/Completion/Unix/Type/_pids
+@@ -16,14 +16,18 @@ elif [[ "$PREFIX$SUFFIX" = ([%-]*|[0-9]#) ]]; then
+   match="(*[[:blank:]]|)${PREFIX}[0-9]#${SUFFIX}[[:blank:]]*"
+ else
+   all=(-P "$IPREFIX" -S "$ISUFFIX" -U)
+-  match="*[[:blank:]]*[[/[:blank:]]$PREFIX*$SUFFIX*"
++  # names of programs are case-insensitive on Windows
++  match="*[[:blank:]]*[[/[:blank:]](#i)$PREFIX*$SUFFIX*"
+   nm="$compstate[nmatches]"
+ fi
+ 
+ while _tags; do
+   if _requested processes; then
+     while _next_label processes expl 'process ID'; do
+-      out=( "${(@f)$(_call_program $curtag ps 2>/dev/null)}" )
++      # ps from MSYS shows process IDs of its own, which kill does not know, so
++      # use the builtin pgrep.  The first line takes the place of the header.
++      out=( "${(@f)$(_call_program $curtag \
++          "print -n '\n '; builtin pgrep -l -u $UID -d \$'\n ' ." 2>/dev/null)}" )
+       desc="$out[1]"
+       out=( "${(@M)out[2,-1]:#${~match}}" )
+ 
+diff --git a/Completion/Unix/Type/_ports b/Completion/Unix/Type/_ports
+index 8c8da531e..b2d08bb4f 100644
+--- a/Completion/Unix/Type/_ports
++++ b/Completion/Unix/Type/_ports
+@@ -1,10 +1,13 @@
+ #autoload
+ 
+-local expl ports
++local expl ports servicesfile=/etc/services
++
++[[ $OSTYPE = winnt* ]] &&
++    servicesfile=${SYSTEMROOT:-${SystemRoot:-C:/Windows}}/System32/drivers/etc/services
+ 
+ if ! zstyle -a ":completion:${curcontext}:" ports ports; then
+-  (( $+_cache_ports )) ||
+-      : ${(A)_cache_ports:=${${(M)${${(f)"$(</etc/services)"}:#\#*}#*/tcp}%%[ 	]*}}
++  (( $+_cache_ports )) || [[ ! -r $servicesfile ]] ||
++      : ${(A)_cache_ports:=${${(M)${${(f)"$(<$servicesfile)"}:#\#*}#*/tcp}%%[ 	]*}}
+ 
+   ports=( "$_cache_ports[@]" )
+ fi
+diff --git a/Completion/Unix/Type/_process_names b/Completion/Unix/Type/_process_names
+index 4f184ccb7..2fec34eb8 100644
+--- a/Completion/Unix/Type/_process_names
++++ b/Completion/Unix/Type/_process_names
+@@ -34,6 +34,11 @@ case $OSTYPE in
+ 	       ${${${(M)names:#\[*]}#\[}%]} )
+     fi
+     ;;
++  (winnt*)
++    # the builtin pgrep finds native programs too, unlike ps from MSYS
++    names=( ${${(f)"$(_call_program $tagname builtin pgrep -l -u $UID .)"}#* } )
++    set -- "$@" -M 'm:{a-zA-Z}={A-Za-z}'
++    ;;
+   (*)
+     # ignore -t option
+     opts+=(-o comm=)
+diff --git a/Completion/Zsh/Command/_cd b/Completion/Zsh/Command/_cd
+index 9ca846c8f..52fce9f46 100644
+--- a/Completion/Zsh/Command/_cd
++++ b/Completion/Zsh/Command/_cd
+@@ -63,7 +63,7 @@ else
+     fi
+   fi
+ 
+-  if [[ $PREFIX != (\~|/|./|../)* && $IPREFIX != ../* ]]; then
++  if [[ $PREFIX != (\~|/|[A-Za-z]:/|./|../)* && $IPREFIX != ../* ]]; then
+     local tmpcdpath alt
+ 
+     alt=()
+diff --git a/Completion/Zsh/Command/_run-help b/Completion/Zsh/Command/_run-help
+index 81adc4d84..18de5e899 100644
+--- a/Completion/Zsh/Command/_run-help
++++ b/Completion/Zsh/Command/_run-help
+@@ -1,6 +1,6 @@
+ #compdef run-help
+ local d expl
+-local HELPDIR=${HELPDIR:-@runhelpdir@}
++local HELPDIR=${HELPDIR:-/usr/local/share/zsh/help}
+ [[ -d $HELPDIR ]] && {
+ 	d=($HELPDIR/*(:t))
+ 	(($#d)) && d+=('.' ':') && _wanted commands expl 'command' compadd -a d
+diff --git a/Completion/compdump b/Completion/compdump
+index f089b9bdf..480d2d03a 100644
+--- a/Completion/compdump
++++ b/Completion/compdump
+@@ -135,7 +135,9 @@ print "typeset -gUa _comp_assocs" >& $_d_fd
+ print "_comp_assocs=( ${(qq)_comp_assocs} )" >& $_d_fd
+ exec {_d_fd}>&-
+ 
+-mv -f -- $_d_file ${_d_file%.$HOST.$$}
++# There may be no mv command on Windows.
++zmodload -F zsh/files b:zf_mv
++zf_mv -f -- $_d_file ${_d_file%.$HOST.$$}
+ 
+ unfunction compdump
+ autoload -Uz compdump
+diff --git a/Completion/compinstall b/Completion/compinstall
+index 2e4b2f4e9..f170db3ba 100644
+--- a/Completion/compinstall
++++ b/Completion/compinstall
+@@ -3,7 +3,7 @@
+ emulate -L zsh
+ setopt extendedglob
+ 
+-zmodload -F zsh/files b:zf_ln || return 1
++zmodload -F zsh/files b:zf_ln b:zf_rm || return 1
+ 
+ local key
+ local compcontext=-default-
+@@ -32,6 +32,7 @@ typeset endline='# End of lines added by compinstall'
+ typeset ifile line fpath_line compinit_args opt detect basic line2
+ typeset -A styles
+ typeset match mbegin mend warn_unknown warn_old warn_comment output
++typeset -a before_lines section_lines after_lines
+ integer lines_found
+ 
+ while getopts "do" opt; do
+@@ -61,7 +62,41 @@ done
+ #
+ 
+ __ci_test_ifile() {
+-  [[ -f $1 ]] && grep "$endline" $1 >/dev/null 2>&1
++  [[ -f $1 && "$(<$1)" = *"$endline"* ]]
++}
++
++# Split the file $1 into the lines added by compinstall and those before
++# and after.  Fail if there are none of the former.
++# This doesn't use grep and sed as they may be missing on Windows.
++__ci_split_file() {
++  local line where=before
++
++  before_lines=()
++  section_lines=()
++  after_lines=()
++
++  for line in "${(@f)$(<$1)}"; do
++    if [[ $where != section && $line = [[:blank:]]#"$startline"* ]]; then
++      where=section
++    fi
++    case $where in
++      (before)
++      before_lines+=("$line")
++      ;;
++
++      (section)
++      section_lines+=("$line")
++      [[ $line = [[:blank:]]#"$endline"* ]] && where=after
++      ;;
++
++      (after)
++      after_lines+=("$line")
++      ;;
++    esac
++  done
++
++  # If the end is missing we can't tell which lines are ours.
++  [[ $where = after ]]
+ }
+ 
+ local foundold=false
+@@ -111,9 +146,18 @@ if [[ -n $basic ]]; then
+   return
+ fi
+ 
++# clear may be missing on Windows, as zsh-newuser-install notes for Cygwin
++if ! ( clear >/dev/null 2>/dev/null ); then
++  if zmodload zsh/termcap 2>/dev/null; then
++    clear() { echotc cl; }
++  else
++    clear() { print -n "\e[H\e[J"; }
++  fi
++fi
++
+ local newifile=$ifile
+ if [[ $foundold = true ]]; then
+-  if [[ $newifile != [~/]* ]]; then
++  if [[ $newifile != ([~/]|[A-Za-z]:/)* ]]; then
+     newifile=${ZDOTDIR:-~}/$newifile
+     print "[Existing completion definition file is not absolute path:
+ updating to $newifile]"
+@@ -123,7 +167,7 @@ If you want me to read these, just hit return.  Otherwise, edit the file
+ name to look for definitions somewhere else, or delete the whole line
+ in order not to use existing definitions."
+   vared -ch -p 'file> ' newifile
+-  if [[ -n $newifile && $newifile != [/~]* ]]; then
++  if [[ -n $newifile && $newifile != ([/~]|[A-Za-z]:/)* ]]; then
+     newifile=$PWD/$newifile
+     print "[Not absolute path: updating to $newifile]"
+   fi
+@@ -136,7 +180,7 @@ are exactly the form in which compinstall inserted them.  If you leave
+ the line as it is, or empty, I won't search."
+   while true;  do
+     vared -ch -p 'file> ' newifile || break
+-    if [[ -n $newifile && $newifile != [/~]* ]]; then
++    if [[ -n $newifile && $newifile != ([/~]|[A-Za-z]:/)* ]]; then
+       newifile=$PWD/$newifile
+       print "[Not absolute path: updating to $newifile]"
+     fi
+@@ -155,7 +199,7 @@ fi
+ ifile=${~newifile}
+ 
+ if [[ $foundold = true ]]; then
+-  sed -n "/^[ 	]*$startline/,/^[ 	]*$endline/p" $ifile |
++  __ci_split_file $ifile && print -rl -- "$section_lines[@]" |
+   # We can't use the default read behaviour to handle continuation lines
+   # since it messes up internal backslashes.
+   while read -r line; do
+@@ -1952,7 +1996,7 @@ if [[ -z $ifile || -d $ifile ]] ||
+    print "Enter file to save in (~ will be expanded), or return to abort:"
+    ifile=
+    vared -ch -p 'file> ' ifile
+-   if [[ $ifile != [/~]* ]]; then
++   if [[ $ifile != ([/~]|[A-Za-z]:/)* ]]; then
+      ifile=$PWD/$ifile
+      print "[Not absolute path; updating to $ifile]"
+    fi
+@@ -1979,28 +2023,30 @@ future use."
+     __ci_newline || return 1
+   fi
+   #
+-  # Now use sed to update the file.
++  # Now update the file.
+   #
++  lines=()
+   if [[ -f $ifile ]]; then
+-    cp $ifile ${ifile}\~ &&
++    lines=("$(<$ifile)")
++    print -r -- "$lines[1]" >${ifile}\~ &&
+     print "Copied old file to ${ifile}~."
++  fi
++  if [[ -f $ifile ]] && __ci_split_file $ifile; then
++    lines=("$before_lines[@]" "$(<$tmpout)" "$after_lines[@]")
+   else
+-    touch $ifile
++    lines+=("$(<$tmpout)")
+   fi
+-  if { { grep "$endline" $ifile >/dev/null 2>&1 &&
+-         sed -e "/^[ 	]*$endline/r $tmpout
+-/^[ 	]*$startline/,/^[ 	]*$endline/d" $ifile >>${tmpout}x } || 
+-        { cp $ifile ${tmpout}x && cat $tmpout >>${tmpout}x } } &&
+-  cp ${tmpout}x $ifile && rm -f ${tmpout}x; then
++  if print -rl -- "$lines[@]" >${tmpout}x &&
++  print -r -- "$(<${tmpout}x)" >$ifile; then
+     print "\nSuccessfully added compinstall lines to $ifile."
+-    rm -f $tmpout
++    zf_rm -f $tmpout
+   else
+     print "\nFailure adding lines to $ifile.  Lines left in \`$tmpout'"
+   fi
+-  rm -f ${tmpout}x
++  zf_rm -f ${tmpout}x
+ elif read -q key'?Print them to stdout instead ([y]es, [n]o)? '; then
+-  cat $tmpout
+-  rm -f $tmpout
++  print -r -- "$(<$tmpout)"
++  zf_rm -f $tmpout
+ fi
+ 
+ if read -q key'?Set new styles for immediate use ([y]es, [n]o)? '; then
+diff --git a/Functions/Calendar/calendar_lockfiles b/Functions/Calendar/calendar_lockfiles
+index 93fbce060..86f5e83b2 100644
+--- a/Functions/Calendar/calendar_lockfiles
++++ b/Functions/Calendar/calendar_lockfiles
+@@ -10,7 +10,9 @@ integer lockattempts=4 loadtried
+ for file; do
+   lockfile=$file.lockfile
+   for (( i = 0; i <= lockattempts; i++ )); do
+-    if ln -s $file $lockfile >/dev/null 2>&1; then
++    # Not ln -s: on Windows it may be missing, or need privileges, or copy the
++    # file, which doesn't necessarily exist yet.
++    if ( setopt noclobber; : >$lockfile ) 2>/dev/null; then
+       lockfiles+=($lockfile)
+       break
+     fi
 diff --git a/Functions/MIME/zsh-mime-handler b/Functions/MIME/zsh-mime-handler
 index 288a0796d..ef6e1233f 100644
 --- a/Functions/MIME/zsh-mime-handler
@@ -60,6 +588,190 @@ index 432f2e2da..9491a2299 100644
  [[ -f $1 ]] && 3=$1:t 1=$1:h
  [[ -d $1 && -d ${2:=$PWD} ]] || return 1
  [[ $1 -ef $2 ]] && print ${3:-.} && return
+diff --git a/Functions/Misc/run-help b/Functions/Misc/run-help
+index d52c1b032..00abb5b3b 100644
+--- a/Functions/Misc/run-help
++++ b/Functions/Misc/run-help
+@@ -10,7 +10,7 @@
+ 
+ emulate -RL zsh
+ 
+-local HELPDIR="${HELPDIR:-@runhelpdir@}"
++local HELPDIR="${HELPDIR:-/usr/local/share/zsh/help}"
+ 
+ [[ $1 == "." ]] && 1="dot"
+ [[ $1 == ":" ]] && 1="colon"
+@@ -29,7 +29,8 @@ then
+     return 0
+ elif [[ -n "${HELPDIR:-}" && -r $HELPDIR/$1 && $1 != compctl ]]
+ then
+-    ${=PAGER:-more} $HELPDIR/$1
++    # The default pager on Windows doesn't understand every path zsh does.
++    ${=PAGER:-more} <$HELPDIR/$1
+     return $?
+ fi
+ 
+diff --git a/Functions/Newuser/zsh-newuser-install b/Functions/Newuser/zsh-newuser-install
+index 9e911d07c..d25d667fb 100644
+--- a/Functions/Newuser/zsh-newuser-install
++++ b/Functions/Newuser/zsh-newuser-install
+@@ -57,6 +57,8 @@ local -A default_options
+ # not understood.  These are retained but moved out of that section
+ # with a message.
+ local -a unparsed
++# Lines of .zshrc before and after the section edited.
++local -a before_lines after_lines
+ # Lines used in submenus: the setting to output in a form
+ # that can be exeucuted (an assignment, setopt or unsetopt), a brief message
+ # about the setting, and the state copied from and to state_parameters or
+@@ -127,6 +129,9 @@ Use the argument -f if you want to force the function to be run again." >&2
+   fi
+ fi
+ 
++# There may be no rm on Windows.
++zmodload -F zsh/files b:zf_rm || return 1
++
+ # start of try block for tidy-up in always block
+ {
+ 
+@@ -137,26 +142,44 @@ fi
+ # All internal functions start with __zni_.  These will be removed
+ # when the main function exits.
+ 
+-# Read existing lines from .zshrc, if any.
++# Read existing lines from .zshrc, if any.  The lines of the section edited
++# go in reply, the others in before_lines and after_lines.
++# This doesn't use grep and sed as they may be missing on Windows.
+ __zni_retrieve_lines() {
+-  local line
++  local line where=before
+ 
+   reply=()
++  before_lines=()
++  after_lines=()
+ 
+   lines_found=0
+ 
+   [[ -f $zd/.zshrc ]] || return 1
+ 
+-  grep "$startline" $zd/.zshrc 1>/dev/null 2>&1 || return 1
++  for line in "${(@f)$(<$zd/.zshrc)}"; do
++    if [[ $where != section && $line = [[:blank:]]#"$startline"* ]]; then
++      where=section
++    fi
++    case $where in
++      (before)
++      before_lines+=("$line")
++      ;;
+ 
+-  lines_found=1
++      (section)
++      reply+=("${line%%[[:blank:]]##}")
++      [[ $line = [[:blank:]]#"$endline"* ]] && where=after
++      ;;
+ 
+-  sed -n "/^[	]*$startline/,/^[	]*$endline/p" $zd/.zshrc |
+-  while read -r line; do
+-    reply+=($line)
++      (after)
++      after_lines+=("$line")
++      ;;
++    esac
+   done
+ 
+-  return 0
++  # If the end is missing we can't tell which lines are ours.
++  [[ $where = after ]] || return 1
++
++  lines_found=1
+ }
+ 
+ 
+@@ -445,7 +468,7 @@ $ldisp${(l.$COLUMNS-${#ldisp}-${#rdisp}-1.):-}$rdisp"
+ 	if [[ -s $tmpfile-man-options ]]; then
+ 	  perl -ne 's/^(\s*)([A-Z]+)_?([A-Z]*)_?([A-Z]*)(\s*\(.+\)|\s*\<.+\>)*\s*$/\L$1$2$3$4\n/ and "'$match[2]'" =~ /^(|no)\L$2$3$4$/ and $print = 1 and next; next unless $print; exit if /^\s*$/; print; ' <$tmpfile-man-options >$tmpfile-man 2>/dev/null
+ 	else
+-	  rm -f $tmpfile-man
++	  zf_rm -f $tmpfile-man
+ 	fi
+ 	while true; do
+ 	  clear
+@@ -501,7 +524,7 @@ $default_options[$match[2]])
+ 	if [[ -s $tmpfile-man-param ]]; then
+ 	  perl -ne 's/^(\s*)([A-Z]+)(\s*\<.+\>)*\s*$/$1$2\n/ and "$2" eq "'$match[1]'" and $print = 1; next unless $print; exit if /^\s*$/; print;' <$tmpfile-man-param >$tmpfile-man 2>/dev/null
+ 	else
+-	  rm -f $tmpfile-man
++	  zf_rm -f $tmpfile-man
+         fi
+ 	if [[ -s $tmpfile-man ]]; then
+ 	  print -n Variable
+@@ -765,21 +788,18 @@ __zni_save() {
+   if (( ${#unparsed} )); then
+     print "# The following lines were read by $myname.
+ # They were moved here as they could not be understood.
+-# $(date)
++# ${(%):-%D{%c\}}
+ ${(F)unparsed}
+ # End of lines moved by $myname." >>$tmpfile
+   fi
+ 
+-  if grep "$startline"  $zd/.zshrc 1>/dev/null 2>&1; then
+-    # Found the start line; replace the section.
+-    # We could this by reading the lines in zsh, but in case
+-    # the .zshrc is huge it's perhaps better to use sed.
+-    sed -e "/^[		]*$endline/r $tmpfile
+-/^[	]*$startline/,/^[	]*$endline/d" $zd/.zshrc >${tmpfile}.repl &&
+-    cp ${tmpfile}.repl $zd/.zshrc
++  if __zni_retrieve_lines; then
++    # Found the section; replace it.
++    print -rl -- "$before_lines[@]" "$(<$tmpfile)" "$after_lines[@]" \
++      >$zd/.zshrc
+   else
+-    # No current start marker; just append.
+-    cat $tmpfile >>$zd/.zshrc
++    # No current section; just append.
++    print -r -- "$(<$tmpfile)" >>$zd/.zshrc
+   fi
+ }
+ 
+@@ -977,7 +997,7 @@ You can:
+     ;;
+ 
+     (2)
+-    cp /etc/zsh/newuser.zshrc.recommended $zd/.zshrc
++    print -r -- "$(</etc/zsh/newuser.zshrc.recommended)" >$zd/.zshrc
+     source $zd/.zshrc
+     return 0
+     ;;
+@@ -1067,7 +1087,7 @@ ${install_state[options]:+  ($install_state[options].)}
+     clear
+     if (( save )); then
+       if [[ -f $zd/.zshrc ]]; then
+-	cp $zd/.zshrc $zd/.zshrc.zni &&
++	print -r -- "$(<$zd/.zshrc)" >$zd/.zshrc.zni &&
+ 	print -r "Copied old '$zdmsg/.zshrc' to '$zdmsg/.zshrc.zni'.
+ "
+       fi
+@@ -1115,5 +1135,5 @@ done
+   # Tidy up: always executed unless the shell is stopped dead
+   # in its tracks.
+   unfunction -m $myname __zni_\*
+-  rm -f $tmpfile*
++  zf_rm -f $tmpfile*
+ }
+diff --git a/Functions/VCS_Info/VCS_INFO_check_com b/Functions/VCS_Info/VCS_INFO_check_com
+index 1b86593a1..0b40b1ecd 100644
+--- a/Functions/VCS_Info/VCS_INFO_check_com
++++ b/Functions/VCS_Info/VCS_INFO_check_com
+@@ -5,7 +5,7 @@
+ setopt localoptions NO_shwordsplit
+ 
+ case $1 in
+-    (/*)
++    ((/|[A-Za-z]:/)*)
+         [[ -x $1 ]] && return 0
+         ;;
+     (*)
 diff --git a/Functions/VCS_Info/VCS_INFO_quilt b/Functions/VCS_Info/VCS_INFO_quilt
 index ce5b41f24..98af41071 100644
 --- a/Functions/VCS_Info/VCS_INFO_quilt

@@ -36,7 +36,8 @@ int g_is_forked_child = 0;
 
 wchar_t g_self_exe_w[MAX_PATH];
 char g_self_exe_posix[MAX_PATH * 3];
-char g_share_functions_posix[WZSH_PATH_BYTES];
+/* 付属の functions、scripts、help を置いたフォルダ。見つからなければ、対応付けをしないのと同じになる */
+char g_share_zsh_posix[WZSH_PATH_BYTES] = "/usr/local/share/zsh";
 wchar_t g_sysconf_dir_w[MAX_PATH];
 
 wzsh_child_handle_t *g_children;
@@ -285,7 +286,6 @@ void wzsh_notify_pid_event(DWORD target_pid) {
     }
 }
 
-/* 実行ファイル自身のパスと付属 Functions ディレクトリ位置を解決する */
 /* 全利用者共通の起動ファイルを置く場所を、zsh.exe の場所 (<設置先>/bin) から決める */
 static void init_sysconf_dir(void) {
     wchar_t rel[MAX_PATH + 16];
@@ -295,20 +295,22 @@ static void init_sysconf_dir(void) {
     if (n == 0 || n >= MAX_PATH) g_sysconf_dir_w[0] = L'\0';
 }
 
-/* zsh.exe のフォルダから見た rel が実在すれば、付属の関数の場所に決めて 1 を返す */
-static int use_functions_dir(const wchar_t *rel) {
+/* zsh.exe のフォルダから見た rel に付属関数があれば、付属のファイルの場所に決めて 1 を返す */
+static int use_share_dir(const wchar_t *rel) {
     /* zsh.exe のパスは 260 文字未満でも、組み立てたパスはそれを超えることがある */
     wchar_t joined[WZSH_PATH_CHARS], full[WZSH_PATH_CHARS];
     const wchar_t *leaf = wcsrchr(g_self_exe_w, L'\\');
     int dir_len = leaf ? (int)(leaf - g_self_exe_w) : 0;
-    _snwprintf(joined, WZSH_PATH_CHARS, L"%.*ls\\%ls", dir_len, g_self_exe_w, rel);
+    _snwprintf(joined, WZSH_PATH_CHARS, L"%.*ls\\%ls\\functions", dir_len, g_self_exe_w, rel);
     DWORD len = GetFullPathNameW(joined, WZSH_PATH_CHARS, full, NULL);
     if (len == 0 || len >= WZSH_PATH_CHARS) return 0;
     if (GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES) return 0;
-    wzsh_win32_to_posix(full, g_share_functions_posix, sizeof(g_share_functions_posix));
+    *wcsrchr(full, L'\\') = L'\0';
+    wzsh_win32_to_posix(full, g_share_zsh_posix, sizeof(g_share_zsh_posix));
     return 1;
 }
 
+/* 実行ファイル自身のパスと、付属のファイルの場所を決める */
 static void init_self_paths(void) {
     if (GetModuleFileNameW(NULL, g_self_exe_w, MAX_PATH) >= MAX_PATH) {
         /* 途中で切れた場所からは、付属の関数や設定を見つけられない */
@@ -319,13 +321,11 @@ static void init_self_paths(void) {
     init_sysconf_dir();
     wzsh_win32_to_posix(g_self_exe_w, g_self_exe_posix, sizeof(g_self_exe_posix));
 
-    /* zsh.exe のフォルダを基準に、配布物、開発ツリーの順に探す */
-    static const wchar_t *const places[] = { L"share\\zsh\\functions", L"..\\share\\zsh\\functions",
-                                             L"..\\upstream\\zsh\\Functions" };
+    /* zsh.exe のフォルダを基準に、配布物、開発ツリーの順に探す。開発ツリーの本家も functions と scripts を持つ */
+    static const wchar_t *const places[] = { L"share\\zsh", L"..\\share\\zsh", L"..\\upstream\\zsh" };
     for (size_t i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
-        if (use_functions_dir(places[i])) return;
+        if (use_share_dir(places[i])) return;
     }
-    strcpy(g_share_functions_posix, "/usr/local/share/zsh/functions");
 }
 
 /* コンソールウィンドウが接続されているか判定する */

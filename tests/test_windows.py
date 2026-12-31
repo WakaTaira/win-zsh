@@ -2068,6 +2068,16 @@ x=($PWD/top/**/f(N)); print $#x; [[ $a = $(pwd -P) ]] && print same"""
         check(in_dir(exe, folder, script).stdout.split(), ["12", "same"] * 2)
 
 
+def test_glob_ignoring_case_from_drive(exe: Path) -> None:
+    """大文字と小文字を区別しない照合でも、/c/ で始まるパスを C:/ と同じように探すこと。"""
+    root = Path(os.environ["SystemRoot"]).as_posix()
+    for head in (root[:2], f"/{root[0].lower()}"):
+        script = f"setopt extendedglob; print -r -- (#i){head}{root[2:].swapcase()}/system32/WHOAM?.exe"
+        done = zsh(exe, "-fc", script)
+        expected = f"{head}{root[2:]}/system32/whoami.exe\n"
+        check((done.stdout.lower(), done.stderr), (expected.lower(), ""))
+
+
 def test_oversized_names_are_refused(exe: Path) -> None:
     """扱える長さを超える名前を、途中で切った別の名前とみなさないこと。"""
     script = """zmodload zsh/files; print keep > a; long=./${(l:4094::/:)}a
@@ -2287,6 +2297,84 @@ def test_crlf_at_buffer_boundary(exe: Path) -> None:
         script.write_text(text, newline="\r\n")
         done = zsh(exe, "-f", script.as_posix())
     check(done.stdout.splitlines(), [f"{n - 2} a" for n in lengths])
+
+
+def test_functions_accept_drive_paths(exe: Path) -> None:
+    """付属関数が、C:/ で始まるパスも絶対パスとして扱うこと。"""
+    with work_dir() as work:
+        script = "mkdir -p a/b c; autoload -Uz relative; relative $PWD/a/b $PWD/c"
+        done = in_dir(exe, work, script)
+        check((done.stdout, done.stderr), ("../a/b\n", ""))
+
+
+def test_vcs_info_accepts_drive_paths(exe: Path) -> None:
+    """vcs_info の command に指定した C:/ で始まるパスを、使えるコマンドと認めること。"""
+    script = (
+        "autoload -Uz VCS_INFO_check_com; "
+        "for c in $(whence -p whoami) whoami C:/missing/whoami; do VCS_INFO_check_com $c; print $?; done"
+    )
+    done = zsh(exe, "-fc", script)
+    check((done.stdout, done.stderr), ("0\n0\n1\n", ""))
+
+
+def test_calendar_starts_without_files(exe: Path) -> None:
+    """予定のファイルがまだ無くても calendar_add と calendar -d が使え、ロックのファイルを残さないこと。"""
+    with work_dir() as home:
+        script = (
+            "zmodload -F zsh/files b:rm b:mv; autoload -Uz calendar calendar_add; "
+            "calendar_add '2030/01/02 10:00 Dentist' && calendar -d 2029/12/31 2030/01/05"
+        )
+        done = zsh(exe, "-fc", script, HOME=home, ZDOTDIR=home)
+        check((done.returncode, done.stderr), (0, ""))
+        check("Dentist" in done.stdout, True)
+        check(sorted(os.listdir(home)), ["calendar", "calendar.old"])
+
+
+def test_command_table_has_no_data_files(exe: Path) -> None:
+    """DLL などの実行できないファイルをコマンドの表に入れず、拡張子付きの名前は残すこと。"""
+    with work_dir() as work:
+        for name in ("a.dll", "b.DAT", "c.exe", "d.cmd", "e.py", "f.dll.exe", "dll"):
+            Path(work, name).write_bytes(b"")
+        done = in_dir(exe, work, "path=($PWD); print -r -- ${(ok)commands}")
+        names = "c c.exe d d.cmd dll e.py f.dll f.dll.exe".split()
+        check(done.stdout.split(), names)
+
+
+def test_run_help_shows_builtins(exe: Path) -> None:
+    """man も PAGER も無くても、run-help が付属の説明を表示すること。"""
+    system = str(Path(os.environ["SystemRoot"], "System32"))
+    script = r"autoload -Uz run-help; \run-help pwd; \run-help -l"
+    for pager in ("", "more.com"):
+        done = zsh(exe, "-fc", script, PATH=system, PAGER=pager, HELPDIR="")
+        check(done.stdout.split("\n")[0].rstrip("\r"), "pwd [ -rLP ]")
+        check(("colon" in done.stdout, done.stderr), (True, ""))
+
+
+def test_compinit_without_external_commands(exe: Path) -> None:
+    """mv などの外部コマンドが無くても、compinit が結果を保存し、次の起動で使えること。"""
+    with work_dir() as home:
+        system = str(Path(os.environ["SystemRoot"], "System32"))
+        script = "autoload -Uz compinit; compinit -u; print $+_comps[ls]"
+        for _ in range(2):
+            done = zsh(exe, "-fc", script, PATH=system, HOME=home, ZDOTDIR=home)
+            check((done.stdout, done.stderr), ("1\n", ""))
+            check(os.listdir(home), [".zcompdump"])
+
+
+def test_completion_locale(exe: Path) -> None:
+    """補完が外部コマンドを呼ぶ前に、locale を起動せずに文字の扱いを決めること。"""
+    script = (
+        "locale() { print -u2 started }; unset LANG LC_ALL LC_CTYPE; "
+        'eval "$SETTING"; autoload -Uz _comp_locale; _comp_locale; '
+        'x=日本; print -r -- $LC_CTYPE $LANG "$LC_ALL" $#x'
+    )
+    for setting, expected in (
+        ("", "C.UTF-8 C  2\n"),
+        ("LANG=ja_JP.UTF-8", "ja_JP.UTF-8 C  2\n"),
+        ("LANG=ja_JP.UTF-8 LC_ALL=C", "C C  6\n"),
+    ):
+        done = zsh(exe, "-fc", script, SETTING=setting)
+        check((setting, done.stdout, done.stderr), (setting, expected, ""))
 
 
 def test_build_scripts(exe: Path) -> None:

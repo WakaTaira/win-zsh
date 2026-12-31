@@ -1,4 +1,4 @@
-# 配布用の zip (bin/zsh.exe、share/zsh/functions/、ライセンス) を作る。版名はリリースのタグから v を除いたもの
+# 配布用の zip (bin/zsh.exe、share/zsh/ の付属関数と説明、ライセンス) を作る。版名はリリースのタグから v を除いたもの
 param(
     [Parameter(Mandatory)][string]$Version,
     [string]$BuildDir = "build",
@@ -13,6 +13,16 @@ $stage = Join-Path $source "package"
 $zip = Join-Path $source "win-zsh-$Version-x64.zip"
 # GPL の補完関数。本家の LICENCE が認めるとおり、配布物からは除く
 $gplFunctions = "_darcs", "_osc", "_qdbus", "_zypper"
+
+# フォルダの中の付属関数を「名前 中身のハッシュ」の一覧にする。写すときに改行を LF にそろえるため、CR は除いて比べる
+function Get-FunctionList([string[]]$Folder) {
+    $files = Get-ChildItem $Folder -File -Recurse -Exclude (@(".distfiles", ".cvsignore", ".gitignore", "Makefile.in", "*.zwc") + $gplFunctions)
+    foreach ($file in $files) {
+        $text = [IO.File]::ReadAllText($file.FullName, [Text.Encoding]::Latin1).Replace("`r`n", "`n")
+        $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::Latin1.GetBytes($text))
+        "$($file.Name) $([Convert]::ToHexString($hash))"
+    }
+}
 
 $zsh = Join-Path $source "bin\zsh.exe"
 $pcreLicense = Join-Path $source "licenses\LICENSE-pcre2"
@@ -30,7 +40,16 @@ $functions = Join-Path $stage "share\zsh\functions"
 New-Item -ItemType Directory -Force $bin, $functions | Out-Null
 
 Copy-Item $zsh $bin
-Copy-Item (Join-Path $source "share\zsh\functions\*") $functions -Recurse -Exclude ($gplFunctions + ".staged_stamp")
+Copy-Item (Join-Path $source "share\zsh\functions\*") $functions -Recurse -Exclude $gplFunctions
+# 初回の起動で読む台本と、run-help の説明。無ければ止まる
+Copy-Item (Join-Path $source "share\zsh\scripts"), (Join-Path $source "share\zsh\help") (Split-Path $functions) -Recurse
+# 古いビルドの関数を配布しない。パッチを当てた今の作業ツリーと、過不足なく一致することを確かめる
+$originals = "Functions", "Completion" | ForEach-Object { Join-Path $root $ZshRoot $_ }
+$different = Compare-Object @(Get-FunctionList $originals) @(Get-FunctionList $functions)
+if ($different) {
+    $names = $different.InputObject | ForEach-Object { ($_ -split " ")[0] } | Sort-Object -Unique
+    throw "付属関数が本家の作業ツリーと一致しない。ビルドし直すこと: $($names -join ', ')"
+}
 Copy-Item (Join-Path $root "LICENSE") $stage
 Copy-Item ([IO.Path]::Combine($root, $ZshRoot, "LICENCE")) (Join-Path $stage "LICENSE-zsh")
 # 組み込んだライブラリのライセンス。CMake の構成時に置かれる (cmake/pcre2.cmake)

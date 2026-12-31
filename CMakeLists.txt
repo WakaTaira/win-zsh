@@ -12,7 +12,7 @@ set(WIN32_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/win32/include")
 # win-zsh 専用のモジュール (構成は本家と同じ Src/<分類>/*.mdd)
 set(WIN32_MODULE_DIR "${CMAKE_SOURCE_DIR}/win32/modules")
 set(GEN_DIR "${CMAKE_BINARY_DIR}/generated")
-set(SHARE_FN_DIR "${CMAKE_BINARY_DIR}/share/zsh/functions")
+set(SHARE_DIR "${CMAKE_BINARY_DIR}/share/zsh")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
@@ -30,7 +30,7 @@ execute_process(
             --win32-inc "${WIN32_INCLUDE_DIR}"
             --extra-root "${WIN32_MODULE_DIR}"
             --out-dir "${GEN_DIR}"
-            --share-dir "${SHARE_FN_DIR}"
+            --share-dir "${SHARE_DIR}"
             --cc "${CMAKE_C_COMPILER}"
             ${GEN_EXCLUDES}
     RESULT_VARIABLE GEN_RC

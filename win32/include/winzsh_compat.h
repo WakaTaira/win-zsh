@@ -184,6 +184,8 @@ size_t wzsh_root_length(const char *path);
 size_t wzsh_crlf_to_lf(char *text, size_t len);
 int wzsh_is_drive_colon(const char *start, const char *colon_pos);
 int wzsh_has_win32_executable(const char *posix_path);
+int wzsh_is_drive_mount(const char *path);
+int wzsh_is_data_name(const char *name);
 char *wzsh_alloc_namedpipe_path(void);
 
 /* zsh/zpty 用の擬似端末 */

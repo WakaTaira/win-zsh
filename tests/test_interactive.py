@@ -349,6 +349,140 @@ def test_completion_of_command_and_path(s: Session) -> None:
     run(s, "print -r -- ${PWD:t}; cd ..", r"\n日本語 フォルダ")
 
 
+def keep_completed_line(s: Session) -> None:
+    """Ctrl-X Ctrl-S で、行の内容を実行せずに変数 COMPLETED へ取るようにする。画面では長い行が折り返されるため。"""
+    widget = "_keep() { COMPLETED=$BUFFER; BUFFER= }; zle -N _keep"
+    run(s, f"{widget}; bindkey '^X^S' _keep; print OK", r"\nOK")
+
+
+def expect_completed(s: Session, line: str, expected: str) -> None:
+    s.send(line + "\t\x18\x13")
+    run(s, f"[[ $COMPLETED == {expected!r} ]]; print rc=$?", r"\nrc=0")
+
+
+def test_completion_of_drive_paths(s: Session) -> None:
+    keep_completed_line(s)
+    run(s, "cdpath=(~); print OK", r"\nOK")
+    work = (AREA / "work").as_posix()
+    for folder in (work, f"/{work[0].lower()}{work[2:]}"):
+        expect_completed(s, f"cat {folder}/alpha_o", f"cat {folder}/alpha_one/")
+        expect_completed(s, f"cd {folder}/alpha_o", f"cd {folder}/alpha_one/")
+        expect_completed(s, f'cat "{folder}/alpha_o', f'cat "{folder}/alpha_one/')
+        # 途中のフォルダの名前は省略できる
+        short = folder.removesuffix("/work") + "/wor/alpha_o"
+        expect_completed(s, f"cat {short}", f"cat {folder}/alpha_one/")
+
+
+def test_completion_of_drive_paths_ignoring_case(s: Session) -> None:
+    """大文字と小文字を区別しない設定でも、/c/ で始まるパスを補完すること。"""
+    keep_completed_line(s)
+    run(s, "setopt nocaseglob; print OK", r"\nOK")
+    work = (AREA / "work").as_posix()
+    for folder in (work, f"/{work[0].lower()}{work[2:]}"):
+        expect_completed(s, f"cat {folder}/alpha_o", f"cat {folder}/alpha_one/")
+
+
+def test_completion_of_one_letter_folder(s: Session) -> None:
+    """/U/Pub の U は、そのドライブが無ければ、これまでどおりフォルダ名の省略とみなすこと。"""
+    if Path("U:/").exists():
+        return
+    keep_completed_line(s)
+    run(s, "cd ${SystemDrive:-$SYSTEMDRIVE}/; print OK", r"\nOK")
+    expect_completed(s, "cat /U/Pub", "cat /Users/Public/")
+
+
+def test_completion_of_parent_directory(s: Session) -> None:
+    run(s, "mkdir -p side_a && cd alpha_one && print OK", r"\nOK")
+    s.mark()
+    s.send("cd ../side_\t")
+    expect(s, "side_a/")
+    s.send("\r")
+    run(s, "print -r -- at=${PWD:t}; cd ~/work", r"\nat=side_a")
+
+
+def test_completion_of_process_ids(s: Session) -> None:
+    """kill の補完が、MSYS の番号ではなく、kill が受け付ける番号を入れること。"""
+    program = AREA / "winzsh_target.exe"
+    shutil.copy(Path(os.environ["SystemRoot"], "System32", "PING.EXE"), program)
+    keep_completed_line(s)
+    run(s, "~/winzsh_target -n 60 127.0.0.1 >/dev/null & print OK", r"\nOK")
+    # 起動の途中は、まだこの名前で一覧に出ない
+    listed = '"$(builtin pgrep -l winzsh_target)" == *"$! winzsh_target"*'
+    wait = f"until [[ {listed} ]] {{ zselect -t 5 }}"
+    run(s, f"zmodload zsh/zselect; {wait}; print LISTED", r"\nLISTED", 30)
+    # 名前の大文字と小文字は区別しない
+    for word in ("winzsh_tar", "WINZSH_tar"):
+        s.send(f"kill {word}\t\x18\x13")
+        run(s, "print rc=$(( ${COMPLETED#kill } != $! ))", r"\nrc=0")
+    s.send("pidof winzsh_tar\t\x18\x13")
+    run(s, "print -r -- ${COMPLETED}end", r"\npidof winzsh_target end")
+    run(s, "kill $!; print OK", r"\nOK")
+
+
+def test_completion_of_command_names(s: Session) -> None:
+    """拡張子の有無だけが違う名前を重ねて出さず、1 つに決まること。拡張子を打ち始めれば、それも補完すること。"""
+    keep_completed_line(s)
+    expect_completed(s, "whoam", "whoami ")
+    expect_completed(s, "whoami.e", "whoami.exe ")
+
+
+def test_completion_for_command_with_suffix(s: Session) -> None:
+    """git.exe のように拡張子を付けても、付けないときと同じ補完関数を使うこと。"""
+    keep_completed_line(s)
+    run(s, "_probe() { compadd found }; compdef _probe winzsh_probe; print OK", r"\nOK")
+    for name in ("winzsh_probe", "winzsh_probe.exe", '"C:/a b/winzsh_probe.CMD"'):
+        expect_completed(s, f"{name} f", f"{name} found ")
+    # 拡張子付きの名前で登録されていれば、それを使う
+    run(s, "_own() { compadd first }; compdef _own winzsh_probe.exe; print OK", r"\nOK")
+    expect_completed(s, "winzsh_probe.exe f", "winzsh_probe.exe first ")
+
+
+def test_completion_of_drives_does_not_connect(s: Session) -> None:
+    """scp などの C:/ を、C というホストとみなして ssh で接続しないこと。"""
+    keep_completed_line(s)
+    run(s, "ssh() { print -r -- $* >> ~/connected }; print OK", r"\nOK")
+    work = (AREA / "work").as_posix()
+    for command in ("scp", "rsync", "git clone"):
+        line = f"{command} {work}/alpha_o"
+        expect_completed(s, line, f"{command} {work}/alpha_one/")
+    check_connection = "[[ -e ~/connected ]]; print connected=$?"
+    run(s, check_connection, r"\nconnected=1")
+    expect_completed(s, "scp example:/x", "scp example:/x")
+    run(s, check_connection, r"\nconnected=0")
+
+
+def test_completion_of_network_names(s: Session) -> None:
+    """ホスト名とポートを Windows のファイルから取ること。グループの一覧が無くても、エラーを出さないこと。"""
+    etc = AREA / "windows/System32/drivers/etc"
+    etc.mkdir(parents=True)
+    hosts = "# comment\r\n127.0.0.1  winzsh-one alias\r\n::1\twinzsh-two # note\r\n"
+    (etc / "hosts").write_text(hosts, "utf-8", newline="")
+    (etc / "services").write_text("# comment\nwinzshd  9/tcp\n", "utf-8")
+    keep_completed_line(s)
+    for kind in ("hosts", "ports", "groups"):
+        body = f"local SYSTEMROOT=~/windows; _{kind}"
+        define = f"_try_{kind}() {{ {body} }}; compdef _try_{kind} try_{kind}"
+        run(s, f"{define}; print OK", r"\nOK")
+    expect_completed(s, "try_hosts winzsh-o", "try_hosts winzsh-one ")
+    expect_completed(s, "try_hosts winzsh-t", "try_hosts winzsh-two ")
+    expect_completed(s, "try_ports winz", "try_ports winzshd ")
+    s.mark()
+    s.send("try_groups x\t\x18\x13print -r -- kept=$COMPLETED\r")
+    expect(s, r"\nkept=try_groups x")
+    assert "no such file" not in s.text(), s.text()[-600:]
+
+
+def test_completion_of_npm(s: Session) -> None:
+    """npm は、Windows では Git Bash の中と判断したときだけ補完に応じるため、そう見せて呼ぶこと。"""
+    keep_completed_line(s)
+    script = "_npm_completion() { compadd run-$MSYSTEM }"
+    npm = f"[[ $MSYSTEM = MINGW64 ]] && print -r '{script}'"
+    run(s, f"npm() {{ {npm} }}; hash npm=$ZSH_ARGZERO; print OK", r"\nOK")
+    for _ in range(2):
+        expect_completed(s, "npm run", "npm run-MINGW64 ")
+    run(s, "print rc=$+MSYSTEM", r"\nrc=0")
+
+
 def test_menu_selection(s: Session) -> None:
     s.mark()
     s.send("cd alpha_\t\t")
@@ -1316,6 +1450,106 @@ print("SAME" if mode() == before else "CHANGED", flush=True)
         expect(outer, "SAME", 20)
 
 
+def start_as_new_user(exe: str, home: Path) -> Session:
+    env = dict(os.environ, HOME=home.as_posix(), ZDOTDIR=home.as_posix())
+    # 案内が、Windows に無い cat や sed に頼らずに設定を書けることも確かめる
+    env["PATH"] = str(Path(os.environ["SystemRoot"], "System32"))
+    return Session(exe, ["-i"], env=env, cwd=str(home))
+
+
+def test_new_user_is_guided(s: Session) -> None:
+    """設定ファイルが無ければ最初の設定の案内が始まり、選んだ内容が .zshrc に入ること。"""
+    exe, home = os.environ["WINZSH_TESTED_EXE"], AREA / "new_user"
+    home.mkdir()
+    with start_as_new_user(exe, home) as new:
+        expect(new, "configuration function for new users.*in parentheses ---", 30)
+        new.send("q")
+        enter(new, "print READY", r"\nREADY")
+        assert os.listdir(home) == [], os.listdir(home)
+    with start_as_new_user(exe, home) as new:
+        expect(new, "in parentheses ---", 30)
+        for key, shown in (
+            ("1", r"\(1\)  Configure settings for history.*in parentheses ---"),
+            ("1", "History configuration.*in parentheses ---"),
+            ("0", "Unsaved changes.*in parentheses ---"),
+            ("0", "The function will not be run in future"),
+        ):
+            new.mark()
+            new.send(key)
+            expect(new, shown, 30)
+        assert "command not found" not in new.text(), new.text()[-600:]
+    assert "HISTSIZE=1000\n" in (home / ".zshrc").read_text("utf-8")
+    with start_as_new_user(exe, home) as new:
+        enter(new, "print READY", r"\nREADY")
+        assert "new users" not in new.text(), new.text()[-600:]
+
+
+def follow_guide(s: Session, steps: tuple[tuple[str, str], ...]) -> None:
+    """キーを順に送り、そのたびに期待する表示を待つ。"""
+    for key, shown in steps:
+        s.mark()
+        s.send(key)
+        expect(s, shown, 30)
+        assert "command not found" not in s.text(), s.text()[-600:]
+
+
+def test_new_user_can_edit_again(s: Session) -> None:
+    """案内での値の編集と、やり直し (-f) と compinstall での保存が、前の設定と利用者の行を保つこと。"""
+    exe, home = os.environ["WINZSH_TESTED_EXE"], AREA / "edited_user"
+    home.mkdir()
+    rc = home / ".zshrc"
+    menu = r".*in parentheses ---"
+    main_menu = r"\(1\)  Configure settings for history" + menu
+    save = (("0", "Unsaved changes" + menu), ("0", "Copied old"))
+    again = "autoload -Uz zsh-newuser-install; zsh-newuser-install -f\r"
+    with start_as_new_user(exe, home) as new:
+        expect(new, "in parentheses ---", 30)
+        follow_guide(
+            new,
+            (
+                ("1", main_menu),
+                ("1", "History configuration" + menu),
+                ("1", "HISTSIZE> 1000"),
+                ("\x152000\r", "HISTSIZE=2000" + menu),
+                ("0", "Unsaved changes" + menu),
+                ("4", "Common shell options" + menu),
+                ("1", "Type a key ---"),
+                ("s", "setopt autocd" + menu),
+                ("0", "Unsaved changes" + menu),
+                ("0", "The function will not be run in future"),
+            ),
+        )
+    rc.write_text(f"alias a='b  c'\n\n{rc.read_text('utf-8')}# \\n %d 後\n", "utf-8")
+    with start_as_new_user(exe, home) as new:
+        enter(new, "print READY", r"\nREADY")
+        edit = (
+            ("1", r"HISTSIZE=2000 *\(saved\)" + menu),
+            ("1", "HISTSIZE> 2000"),
+            ("\x153000\r", "HISTSIZE=3000" + menu),
+        )
+        follow_guide(new, ((again, main_menu), *edit, *save))
+        # 2 回目は、前に加えた区間を置き換える
+        for _ in range(2):
+            follow_guide(
+                new,
+                (
+                    ("autoload -Uz compinstall; compinstall\r", "file> "),
+                    ("\r", "Hit newline"),
+                    ("\r", "Hit newline"),
+                    ("\r", "main menu.*Hit choice ---"),
+                    ("0", "Save new settings to"),
+                    ("y", "Successfully added.*immediate use"),
+                    ("n", r"[%#] "),
+                ),
+            )
+    text = rc.read_text("utf-8")
+    assert text.startswith("alias a='b  c'\n\n# Lines configured by"), text
+    assert "HISTSIZE=3000\nSAVEHIST=1000\nsetopt autocd\n# End of" in text, text
+    assert "# \\n %d 後\n" in text, text
+    for mark in ("# Lines configured by", "# End of lines conf", "\ncompinit\n"):
+        assert text.count(mark) == 1, text
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("exe", nargs="?", default=str(ROOT / "build" / "bin" / "zsh.exe"))
@@ -1324,6 +1558,7 @@ def main() -> int:
     ensure_offscreen()
     sys.stdout.reconfigure(encoding="utf-8")
     prepare_area()
+    os.environ["WINZSH_TESTED_EXE"] = str(Path(args.exe).resolve())
     os.environ["PATH"] = (
         str(Path(args.exe).resolve().parent) + os.pathsep + os.environ["PATH"]
     )

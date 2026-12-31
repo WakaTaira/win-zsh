@@ -334,7 +334,7 @@ extern int g_is_forked_child;
 extern int g_is_broker;             /* Spawn Broker として動いている */
 extern wchar_t g_self_exe_w[MAX_PATH];
 extern char g_self_exe_posix[MAX_PATH * 3];
-extern char g_share_functions_posix[WZSH_PATH_BYTES];
+extern char g_share_zsh_posix[WZSH_PATH_BYTES];
 extern wchar_t g_sysconf_dir_w[MAX_PATH];
 int wzsh_is_app_exec_link(const wchar_t *wpath);
 time_t wzsh_console_last_input(void);

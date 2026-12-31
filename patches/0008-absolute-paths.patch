@@ -6,7 +6,7 @@
   Src/Zle/compctl.c  +1 -1
   Src/builtin.c  +55 -11
   Src/exec.c  +20 -15
-  Src/glob.c  +8 -0
+  Src/glob.c  +16 -0
   Src/hashtable.c  +1 -1
   Src/hist.c  +52 -21
   Src/prompt.c  +6 -0
@@ -328,10 +328,22 @@ index 5b4370441..257cc7742 100644
  	else
  	    us = ztrdup(s);
 diff --git a/Src/glob.c b/Src/glob.c
-index 89dc6859b..2660eab99 100644
+index 89dc6859b..2f6d0fc97 100644
 --- a/Src/glob.c
 +++ b/Src/glob.c
-@@ -814,6 +869,14 @@ parsepat(char *str)
+@@ -810,10 +865,26 @@ parsepat(char *str)
+     if (!pathbuf)
+ 	pathbuf = zalloc(pathbufsz = PATH_MAX+1);
+     DPUTS(pathbufcwd, "BUG: glob changed directory");
++#ifdef _WIN32
++    /* No listing of / shows the drives, so /c/ can't be matched as a name */
++    if (wzsh_is_drive_mount(str) && str[2] == '/') {
++	memcpy(pathbuf, str, 3);
++	pathbuf[pathpos = 3] = '\0';
++	str += 3;
++    } else
++#endif
+     if (*str == '/') {		/* pattern has absolute path */
  	str++;
  	pathbuf[0] = '/';
  	pathbuf[pathpos = 1] = '\0';
@@ -347,10 +359,10 @@ index 89dc6859b..2660eab99 100644
  	pathbuf[pathpos = 0] = '\0';
  
 diff --git a/Src/hashtable.c b/Src/hashtable.c
-index 75b06c4ad..a74c3001e 100644
+index 75b06c4ad..38e77c8bc 100644
 --- a/Src/hashtable.c
 +++ b/Src/hashtable.c
-@@ -1579,7 +1590,7 @@ dircache_set(char **name, char *value)
+@@ -1579,7 +1595,7 @@ dircache_set(char **name, char *value)
  	 * As the function path has been resolved to a particular
  	 * location, we'll store it as an absolute path.
  	 */

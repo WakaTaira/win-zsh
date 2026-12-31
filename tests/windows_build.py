@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PCRE2 の取得 (cmake/pcre2.cmake)、リソースの変換 (cmake/windres.cmake)、ビルドと配布と設置の台本 (scripts/) を検査する。
+"""PCRE2 の取得 (cmake/pcre2.cmake)、リソースの変換 (cmake/windres.cmake)、付属関数の配置、ビルドと配布と設置の台本 (scripts/) を検査する。
 
 PCRE2 の取得は、pcre2.cmake の写しだけを読み込む小さなプロジェクトで試す。外部のネットワークには接続しない。
 
@@ -27,6 +27,11 @@ from pathlib import Path
 from peer import remove_tree, until, work_dir
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from gen_help import help_topics  # noqa: E402
+from gen_zsh_code import stage_share, stage_zsh_functions  # noqa: E402
+
 BUILD = ROOT / "build"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ARCHIVE = "pcre2-10.50.tar.bz2"
@@ -220,11 +225,11 @@ def build_folder(program: Path) -> Iterator[Path]:
     """program を zsh.exe とするビルドフォルダの模型を build/ の中に作る。"""
     folder = Path(tempfile.mkdtemp(prefix="package-test-", dir=BUILD))
     try:
-        for name in ("bin", "licenses", "share/zsh/functions"):
+        for name in ("bin", "licenses"):
             (folder / name).mkdir(parents=True)
         shutil.copy(program, folder / "bin" / "zsh.exe")
         (folder / "licenses" / "LICENSE-pcre2").write_text("license", "utf-8")
-        (folder / "share/zsh/functions/_sample").write_text("#autoload\n", "utf-8")
+        stage_share(ROOT / "upstream" / "zsh", folder / "share/zsh")
         yield folder
     finally:
         until(lambda: remove_tree(str(folder)), f"{folder} を使うプロセスの終了")
@@ -254,7 +259,11 @@ def package_requires_working_pcre(exe: Path) -> None:
         check(code, 0)
         with zipfile.ZipFile(result) as archive:
             names = {name.replace("\\", "/") for name in archive.namelist()}
-        check({"bin/zsh.exe", "LICENSE-pcre2"} <= names, True)
+        shared = {
+            f"share/zsh/{n}"
+            for n in ("functions/compinit", "help/cd", "scripts/newuser")
+        }
+        check(({"bin/zsh.exe", "LICENSE-pcre2"} | shared) - names, set())
     # 古い zsh.exe の代わりに、zmodload を実行できず失敗を返すプログラムを置く
     with build_folder(
         Path(os.environ["SystemRoot"], "System32", "where.exe")
@@ -297,10 +306,56 @@ def install_retires_old_zsh(exe: Path) -> None:
         old = [p.read_text() for p in bin_dir.glob("zsh.exe.old-*")]
         check((old, len(list(bin_dir.iterdir()))), (["current"], 2))
         check((bin_dir / "zsh.exe").read_bytes(), exe.read_bytes())
-        check(Path(prefix, "share/zsh/functions/_sample").exists(), True)
+        check(Path(prefix, "share/zsh/functions/compinit").exists(), True)
+
+
+def functions_follow_source(exe: Path) -> None:
+    """二度目に写すときも、本家の作業ツリーでの変更、追加、削除が反映されること。"""
+    with work_dir() as work:
+        source, share = Path(work, "zsh"), Path(work, "share")
+        (source / "Functions/Misc").mkdir(parents=True)
+        (source / "Completion/Unix").mkdir(parents=True)
+        edited, removed = source / "Functions/Misc/edited", source / "Completion/_old"
+        edited.write_bytes(b"one\r\ntwo\r\n")
+        removed.write_bytes(b"#autoload\n")
+        stage_zsh_functions(source, share)
+        check((share / "edited").read_bytes(), b"one\ntwo\n")
+        edited.write_bytes(b"one\nchanged\n")
+        removed.unlink()
+        (source / "Completion/Unix/_new").write_bytes(b"#autoload\n")
+        stage_zsh_functions(source, share)
+        check({path.name for path in share.iterdir()}, {"edited", "_new"})
+        check((share / "edited").read_bytes(), b"one\nchanged\n")
+
+
+def package_refuses_stale_functions(exe: Path) -> None:
+    """付属関数が本家の作業ツリーと違うビルドからは、zip を作らないこと。"""
+    with build_folder(exe) as folder:
+        functions = folder / "share/zsh/functions"
+        (functions / "relative").write_text("stale\n", "utf-8")
+        code, result = package(folder)
+        check((code != 0, result.exists()), (True, False))
+        stage_zsh_functions(ROOT / "upstream" / "zsh", functions)
+        (functions / "_removed_upstream").write_text("#autoload\n", "utf-8")
+        code, result = package(folder)
+        check((code != 0, result.exists()), (True, False))
+
+
+def help_covers_builtins(exe: Path) -> None:
+    """本家の文書から作った run-help の説明に、組み込みコマンドがそろい、yodl のマクロが残らないこと。"""
+    topics = help_topics(ROOT / "upstream" / "zsh")
+    check({"cd", "dot", "colon", "print", "typeset", "zstyle"} - topics.keys(), set())
+    check(topics["cd"].startswith("cd [ -qsLP ] [ arg ]\ncd [ -qsLP ] old new\n"), True)
+    # 「... と同じ」とだけ書かれたものは、相手の説明を表示する
+    check(topics["which"], topics["whence"])
+    left = r"\b(tt|var|em|x?item|sitem|ifn?zman|noderef|example|[A-Z]+)\([^ )]*\)"
+    found = {name: re.findall(left, text) for name, text in topics.items()}
+    check({name: hits for name, hits in found.items() if hits}, {})
 
 
 CHECKS = (
+    functions_follow_source,
+    help_covers_builtins,
     stalled_download_ends,
     broken_download_is_not_kept,
     broken_archive_is_explained,
@@ -309,6 +364,7 @@ CHECKS = (
     package_requires_working_pcre,
     failed_install_keeps_zsh,
     install_retires_old_zsh,
+    package_refuses_stale_functions,
 )
 
 
