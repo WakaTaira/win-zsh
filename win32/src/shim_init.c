@@ -71,16 +71,35 @@ int wzsh_is_win32_pid_alive(DWORD pid) {
 }
 
 /*
+ * 自分を表す値を返す。共有メモリに、ロックなどの持ち主として書く。上位 32 ビットには生成時刻の一部を入れ、
+ * 持ち主が強制終了された後に、同じ PID を得た別のプロセスと見分ける。
+ */
+LONG64 wzsh_owner_id(void) {
+    static volatile LONG64 s_id;
+    FILETIME created = {0}, exited, kernel, user;
+    if ((DWORD)s_id == g_real_pid) return s_id;     /* fork した子では、写し取った値と食い違う */
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    return s_id = (LONG64)((uint64_t)created.dwLowDateTime << 32 | g_real_pid);
+}
+
+/* wzsh_owner_id() の値が指すプロセスが、まだ動いているか */
+int wzsh_is_owner_alive(LONG64 id) {
+    DWORD pid = (DWORD)id, born = (DWORD)((uint64_t)id >> 32);
+    return born ? (DWORD)wzsh_process_start_time(pid) == born : wzsh_is_win32_pid_alive(pid);
+}
+
+/*
  * 共有メモリのスピンロックを獲得する。
  * ロック保持中に強制終了されたプロセスがあってもセッション全体が停止しないよう、
  * 一定回数待っても取れない場合は保持者の生存を確認し、死亡していれば奪取する。
  */
 static void acquire_shm_lock(void) {
+    LONG64 me = wzsh_owner_id();
     for (unsigned spins = 1; ; spins++) {
-        LONG owner = InterlockedCompareExchange(&g_shm->lock, (LONG)g_real_pid, 0);
+        LONG64 owner = InterlockedCompareExchange64(&g_shm->lock, me, 0);
         if (owner == 0) return;
-        if (spins % 4096 == 0 && !wzsh_is_win32_pid_alive((DWORD)owner)) {
-            if (InterlockedCompareExchange(&g_shm->lock, (LONG)g_real_pid, owner) == owner) return;
+        if (spins % 4096 == 0 && !wzsh_is_owner_alive(owner)) {
+            if (InterlockedCompareExchange64(&g_shm->lock, me, owner) == owner) return;
         }
         if (spins % 64 == 0) SwitchToThread();
         else YieldProcessor();
@@ -97,7 +116,7 @@ void wzsh_shm_lock(void) {
 /* 共有メモリのスピンロックを解放する */
 void wzsh_shm_unlock(void) {
     if (!g_shm) return;
-    InterlockedExchange(&g_shm->lock, 0);
+    InterlockedExchange64(&g_shm->lock, 0);
     wzsh_priority_boost(0);
 }
 
@@ -453,8 +472,6 @@ static int create_session(const wzsh_session_start_t *start) {
     mapped->fg_pgid = g_my_pid;
     mapped->shell_pgid = g_my_pid;
     wcsncpy(mapped->shm_name, shm_name, 127);
-    _snwprintf(mapped->broker_pipe, 128, L"\\\\.\\pipe\\winzsh-broker-%lu-%llu",
-               (unsigned long)g_my_pid, (unsigned long long)GetTickCount64());
     mapped->no_ctty = start || wzsh_session_has_hidden_console();
     if (start) mapped->owner_handle = start->owner;
     mapped->magic = WZSH_SHM_MAGIC;

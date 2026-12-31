@@ -50,13 +50,39 @@ static BOOL create_broker_process(PROCESS_INFORMATION *pi) {
      * 優先度を指定しないと、BG_NICE などで下げた zsh が起動し直したときに、以後のすべてのプログラムが低い優先度を
      * 受け継ぐ。要求元の優先度が低い場合は、要求ごとに伝わる (wzsh_limits_fill_spawn)。
      */
-    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
-                             EXTENDED_STARTUPINFO_PRESENT | NORMAL_PRIORITY_CLASS, NULL,
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | NORMAL_PRIORITY_CLASS;
+    /*
+     * 閉じられた端末につながるプロセスは、始まる前に失敗する。端末の代わりに、見えないコンソールを持たせる。
+     * プログラムを端末から切り離して起動することは、要求ごとに伝わる (wzsh_broker_req_hdr_t の console_lost)。
+     */
+    if (g_shm->console_closing) flags |= CREATE_NO_WINDOW;
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, flags, NULL,
                              sysdir_len > 0 && sysdir_len < MAX_PATH ? sysdir : NULL,
                              &si.StartupInfo, pi);
     DeleteProcThreadAttributeList(attrList);
     HeapFree(GetProcessHeap(), 0, attrList);
     return ok;
+}
+
+/*
+ * 待ち受けの名前を決める。落ちた Broker と同じ名前は、その間に誰でも使えるようになっているため、
+ * 起動するたびに、推測できない新しい名前にする。
+ */
+static int renew_pipe_name(void) {
+    char token[WZSH_PIPE_TOKEN_CHARS];
+    if (wzsh_make_pipe_token(token) != 0) return -1;
+    wzsh_shm_lock();
+    _snwprintf(g_shm->broker_pipe, 128, L"\\\\.\\pipe\\winzsh-broker-%lu-%hs", (unsigned long)g_shm->root_pid, token);
+    wzsh_shm_unlock();
+    return 0;
+}
+
+/*
+ * 自分と、これから起動するプロセスが Ctrl-C を無視するかを切り替える。終了を求める通知の処理中は、OS が同じロックを
+ * 握ったまま待っており、呼ぶと戻らないため、何もしない。
+ */
+static void ignore_interrupts(BOOL on) {
+    if (!wzsh_console_is_terminating()) SetConsoleCtrlHandler(NULL, on);
 }
 
 /*
@@ -66,8 +92,8 @@ static BOOL create_broker_process(PROCESS_INFORMATION *pi) {
  */
 static int launch_broker(void) {
     PROCESS_INFORMATION pi;
-    SetConsoleCtrlHandler(NULL, TRUE);
-    if (!g_sentinel_read || !create_broker_process(&pi)) return -1;
+    ignore_interrupts(TRUE);
+    if (!g_sentinel_read || renew_pipe_name() != 0 || !create_broker_process(&pi)) return -1;
     g_shm->broker_pid = pi.dwProcessId;
     g_shm->broker_start_time = wzsh_process_start_time(pi.dwProcessId);
     CloseHandle(pi.hThread);
@@ -109,10 +135,10 @@ static int can_start_broker(void) {
 
 /* 起動し直す役を 1 プロセスに絞る。前の担当が途中で消えていれば引き継ぐ */
 static int claim_restart(void) {
-    LONG owner = InterlockedCompareExchange(&g_shm->broker_starter, (LONG)g_real_pid, 0);
+    LONG64 owner = InterlockedCompareExchange64(&g_shm->broker_starter, wzsh_owner_id(), 0);
     if (owner == 0) return 1;
-    return !wzsh_is_win32_pid_alive((DWORD)owner) &&
-           InterlockedCompareExchange(&g_shm->broker_starter, (LONG)g_real_pid, owner) == owner;
+    return !wzsh_is_owner_alive(owner) &&
+           InterlockedCompareExchange64(&g_shm->broker_starter, wzsh_owner_id(), owner) == owner;
 }
 
 /* Broker が落ちていれば起動し直す。他のプロセスが起動している最中なら任せる。起動に失敗したときだけ -1 を返す */
@@ -121,10 +147,10 @@ static int restart_broker(void) {
     int rc = 0;
     if (!is_broker_alive()) {
         rc = launch_broker();
-        SetConsoleCtrlHandler(NULL, FALSE);
+        ignore_interrupts(FALSE);
     }
     InterlockedExchange(&g_shm->broker_wanted, 0);
-    InterlockedExchange(&g_shm->broker_starter, 0);
+    InterlockedExchange64(&g_shm->broker_starter, 0);
     return rc;
 }
 
@@ -163,8 +189,8 @@ static int ask_for_restart(void) {
 
 /* 他のプロセスが、Broker を起動し直している最中か */
 static int is_other_restarting(void) {
-    DWORD owner = (DWORD)g_shm->broker_starter;
-    return owner != 0 && owner != g_real_pid && wzsh_is_win32_pid_alive(owner);
+    LONG64 owner = g_shm->broker_starter;
+    return owner != 0 && owner != wzsh_owner_id() && wzsh_is_owner_alive(owner);
 }
 
 /* 落ちた Broker の代わりを用意する。見込みがなければ -1 を返す。tries は、この呼び出し元が試みた回数である */
@@ -177,6 +203,26 @@ static int replace_dead_broker(int *tries) {
 }
 
 /*
+ * 今の Broker へ 1 度だけ接続を試みる。別の利用者が待ち受けていれば、何も送らずに切り、Broker が居ないものとして扱う。
+ * 自分の Broker は必ず接続を許すため、拒まれた場合も同じである。相手には、こちらの権限を借りることも許さない。
+ * 失敗時は GetLastError() に理由が残る。
+ */
+static HANDLE connect_once(wchar_t name[128]) {
+    wzsh_shm_lock();
+    wcsncpy(name, g_shm->broker_pipe, 128);
+    wzsh_shm_unlock();
+    HANDLE hPipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                               SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    if (hPipe != INVALID_HANDLE_VALUE) {
+        if (wzsh_is_trusted_server(hPipe)) return hPipe;
+        CloseHandle(hPipe);
+        SetLastError(ERROR_ACCESS_DENIED);
+    }
+    if (GetLastError() == ERROR_ACCESS_DENIED) SetLastError(ERROR_FILE_NOT_FOUND);
+    return INVALID_HANDLE_VALUE;
+}
+
+/*
  * Broker の名前付きパイプへ接続する。起動直後と混雑時は待って再試行し、落ちていれば起動し直す。
  * 頼まれた正規のプロセスは、長い計算の間は応じられない。そのため、起動し直しを待つ間は期限を設けず、
  * 頼める相手が居なくなるか、シグナルを受けて終了するまで待つ。
@@ -185,9 +231,9 @@ HANDLE wzsh_broker_connect(void) {
     if (!g_shm || !g_shm->broker_pipe[0]) return INVALID_HANDLE_VALUE;
     ULONGLONG deadline = GetTickCount64() + CONNECT_LIMIT_MS;
     int tries = 0;
+    wchar_t name[128];
     for (unsigned idle = 0;; idle++) {
-        HANDLE hPipe = CreateFileW(g_shm->broker_pipe, GENERIC_READ | GENERIC_WRITE,
-                                   0, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE hPipe = connect_once(name);
         if (hPipe != INVALID_HANDLE_VALUE) {
             s_connected_broker = g_shm->broker_start_time;
             return hPipe;
@@ -205,7 +251,7 @@ HANDLE wzsh_broker_connect(void) {
             wzsh_check_signals();
             deadline = GetTickCount64() + CONNECT_LIMIT_MS;
         }
-        if (err == ERROR_FILE_NOT_FOUND || !WaitNamedPipeW(g_shm->broker_pipe, 50)) wzsh_wait_poll_tick(idle);
+        if (err == ERROR_FILE_NOT_FOUND || !WaitNamedPipeW(name, 50)) wzsh_wait_poll_tick(idle);
     }
 }
 

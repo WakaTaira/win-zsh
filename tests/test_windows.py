@@ -39,6 +39,7 @@ import windows_close
 import windows_files
 import windows_mkfifo
 import windows_notify
+import windows_pipes
 import windows_trace
 import windows_watch
 from offscreen import ensure_offscreen
@@ -1267,6 +1268,12 @@ def test_helper_stops_only_the_same_process(exe: Path) -> None:
 def test_broker_restart(exe: Path) -> None:
     """Spawn Broker が落ちても、起動し直して外部コマンドを使い続けられること。"""
     for part in windows_broker.CHECKS:
+        run_part(part, exe)
+
+
+def test_pipe_names_and_access(exe: Path) -> None:
+    """パイプに推測できる名前を付けず、別の利用者に開かせないこと。"""
+    for part in windows_pipes.CHECKS:
         run_part(part, exe)
 
 

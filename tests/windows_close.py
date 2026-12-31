@@ -25,7 +25,7 @@ from peer import (
     terminate,
     until,
 )
-from windows_broker import brokers
+from windows_broker import brokers, kill_broker
 
 CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN = 2, 5, 6
 DETACHED_PROCESS = 0x8
@@ -278,6 +278,37 @@ while :; do zselect -t 2; done
         equal(t.received(), ["first", "second"])
 
 
+def check_close_without_broker(exe: Path) -> None:
+    """Broker が落ちたまま端末を閉じても、HUP の trap で外部プログラムを使え、履歴も保存されること。"""
+    with Terminal(exe, "-f", "-i") as t:
+        t.type("setopt rcs; HISTFILE=$LOG.hist SAVEHIST=9")
+        t.type(
+            "trap '$PY -c \"print(1)\" >> $LOG; print root end $? >> $LOG; exit' HUP; print root ready $$ >> $LOG"
+        )
+        t.wait_ready("root")
+        kill_broker(t.process)
+        t.close()
+        equal(t.received(), ["1", "root end 0"])
+        equal("root ready" in Path(f"{t.log}.hist").read_text("utf-8"), True)
+
+
+def check_broker_restart_after_close(exe: Path) -> None:
+    """端末が消えた後に Broker が落ちても、残った zsh が外部プログラムを使えること。"""
+    script = """
+trap 'print HUP >> $LOG' HUP
+$PY -c ''; print root ready $$ >> $LOG
+until [[ -e $LOG.go ]]; do :; done
+$PY -c 'print("external")' >> $LOG; print end $? >> $LOG
+"""
+    with Terminal(exe, "-f", "SCRIPT", script=script) as t:
+        t.wait_ready("root")
+        t.vanish()
+        until(lambda: "HUP" in t.lines(), "HUP が届かない")
+        kill_broker(t.process)
+        Path(f"{t.log}.go").touch()
+        equal(t.received(), ["HUP", "external", "end 0"])
+
+
 def check_lost_terminal(exe: Path) -> None:
     """端末が通知なしに消えても、どの zsh にも HUP がちょうど 1 回届くこと。
 
@@ -369,6 +400,8 @@ CHECKS = [
     check_close_reaches_subshells,
     check_close_notifies_once,
     check_broker_outlives_late_notice,
+    check_close_without_broker,
+    check_broker_restart_after_close,
     check_lost_terminal,
     check_lost_terminal_ends_input,
     check_close_while_idle,

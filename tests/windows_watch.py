@@ -14,7 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-from peer import work_dir
+from peer import Process, alive, descendants, identify, until, work_dir
+from windows_broker import brokers
 
 ROOT = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -53,11 +54,12 @@ def run(exe: Path, script: str) -> list[str]:
     return [line.rstrip() for line in out.decode("utf-8", "replace").splitlines()]
 
 
-def watch_pipes(pid: int) -> list[str]:
-    """zsh (pid) が始めた監視のうち、動いているもののパイプ名。"""
-    return [
-        n for n in os.listdir(r"\\.\pipe\\") if n.startswith(f"winzsh-watch-{pid}-")
-    ]
+def watchers(process: subprocess.Popen) -> list[Process]:
+    """zsh が始めた監視のプロセス。同じ zsh.exe で動く子孫のうち、Broker 以外が当たる。"""
+    root = identify(process.pid)
+    until(lambda: brokers(root), "Broker が居ない")
+    others = [root, *brokers(root)]
+    return [p for p in descendants(root) if p.image == root.image and p not in others]
 
 
 def test_events(exe: Path) -> None:
@@ -275,25 +277,22 @@ zfswatch -v fd w; exec {fd}<&-; zfswatch -u $fd 2>/dev/null; print $?
 
 def test_external_program_does_not_hold(exe: Path) -> None:
     """監視 FD を外部プログラムへ渡さず、閉じれば監視プロセスも終わること。"""
-    script = 'zfswatch -v fd w; "$PY" -c "import time;time.sleep(4)" & zfswatch -c $fd; print closed; read x\n'
+    script = 'zfswatch -v fd w; print ready; read x; "$PY" -c "import time;time.sleep(4)" & zfswatch -c $fd; print closed; read x\n'
     os.environ["PY"] = Path(sys.executable).as_posix()
     with work_dir() as work:
         Path(work, "w").mkdir()
         process = start(exe, work, script)
         try:
+            check(process.stdout.readline().strip(), b"ready")
+            [watcher] = watchers(process)
+            process.stdin.write(b"go\n")
+            process.stdin.flush()
             check(process.stdout.readline().strip(), b"closed")
-            check(wait_pipes(process.pid, 0), 0)
+            until(lambda: not alive(watcher), "監視プロセスが残る", 3)
         finally:
             process.kill()
             process.wait()
         time.sleep(4)
-
-
-def wait_pipes(pid: int, count: int) -> int:
-    deadline = time.monotonic() + 3
-    while len(watch_pipes(pid)) != count and time.monotonic() < deadline:
-        time.sleep(0.05)
-    return len(watch_pipes(pid))
 
 
 def test_watcher_ends_with_shell(exe: Path) -> None:
@@ -304,13 +303,13 @@ def test_watcher_ends_with_shell(exe: Path) -> None:
             process = start(exe, work, "zfswatch -v fd w; print ready; read x\n")
             try:
                 check(process.stdout.readline().strip(), b"ready")
-                check(len(watch_pipes(process.pid)), 1)
+                [watcher] = watchers(process)
                 if kill:
                     process.kill()
                 else:
                     process.stdin.close()
                 process.wait(10)
-                check(wait_pipes(process.pid, 0), 0)
+                until(lambda: not alive(watcher), "監視プロセスが残る", 3)
             finally:
                 process.kill()
 

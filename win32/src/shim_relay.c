@@ -9,7 +9,6 @@
  * どのセッションに属するかは、待ち受けている全 Broker へ順に尋ねる。担当でない Broker は「居ない」と答える。
  */
 #include "winzsh_internal.h"
-#include <sddl.h>
 
 #define RELAY_PIPE_DIR     L"\\\\.\\pipe\\"
 #define RELAY_PIPE_PREFIX  L"winzsh-kill-"
@@ -46,62 +45,10 @@ typedef struct {
 
 /* --- 受け手 (Broker) --- */
 
-/* トークンの情報を取得する。戻り値は free() で解放する */
-static void *query_own_token(TOKEN_INFORMATION_CLASS cls) {
-    HANDLE token;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return NULL;
-    DWORD size = 0;
-    GetTokenInformation(token, cls, NULL, 0, &size);
-    void *info = size ? malloc(size) : NULL;
-    if (info && !GetTokenInformation(token, cls, info, size, &size)) {
-        free(info);
-        info = NULL;
-    }
-    CloseHandle(token);
-    return info;
-}
-
-/*
- * 自分より低い整合性レベルからの書き込みを拒むラベルだけを持つ記述子を作る。
- * 昇格した zsh へ、同じ利用者の昇格していないプロセスがシグナルを送れないようにするためである。
- */
-static PSECURITY_DESCRIPTOR create_integrity_label(void) {
-    TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)query_own_token(TokenIntegrityLevel);
-    LPWSTR sid = NULL;
-    PSECURITY_DESCRIPTOR sd = NULL;
-    if (label && ConvertSidToStringSidW(label->Label.Sid, &sid)) {
-        wchar_t sddl[256];
-        _snwprintf(sddl, 256, L"S:(ML;;NW;;;%ls)", sid);
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL);
-        LocalFree(sid);
-    }
-    free(label);
-    return sd;
-}
-
-/*
- * 待ち受けパイプの権限を作る。名前付きパイプの既定の権限は全員に読み取りを許すため、
- * プロセスの既定の権限 (本人・管理者・SYSTEM) を明示する。作れなければ待ち受けない。
- */
-static int build_relay_security(SECURITY_DESCRIPTOR *sd) {
-    PSECURITY_DESCRIPTOR label = create_integrity_label();
-    TOKEN_DEFAULT_DACL *dacl = (TOKEN_DEFAULT_DACL *)query_own_token(TokenDefaultDacl);
-    PACL sacl = NULL;
-    BOOL present = FALSE, defaulted = FALSE;
-    if (!label || !dacl || !dacl->DefaultDacl) return -1;
-    if (!GetSecurityDescriptorSacl(label, &present, &sacl, &defaulted) || !present) return -1;
-    /* 記述子は dacl と sacl の領域を指し続けるため、どちらも Broker が終わるまで解放しない */
-    int ok = InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) &&
-             SetSecurityDescriptorDacl(sd, TRUE, dacl->DefaultDacl, FALSE) &&
-             SetSecurityDescriptorSacl(sd, TRUE, sacl, FALSE);
-    return ok ? 0 : -1;
-}
-
-static HANDLE create_relay_instance(const wchar_t *name, SECURITY_DESCRIPTOR *sd, DWORD extra_flags) {
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
-    return CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | extra_flags,
-                            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                            PIPE_UNLIMITED_INSTANCES, 256, 256, 0, &sa);
+/* 権限を用意できなければ失敗し、待ち受けない */
+static HANDLE create_relay_instance(const wchar_t *name, DWORD extra_flags) {
+    return wzsh_create_named_pipe(name, PIPE_ACCESS_DUPLEX | extra_flags, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
+                                  PIPE_UNLIMITED_INSTANCES, 256, FALSE);
 }
 
 static relay_result_t execute_request(const relay_request_t *req) {
@@ -131,15 +78,13 @@ static DWORD WINAPI serve_relay_client(LPVOID param) {
 
 static DWORD WINAPI relay_listener(LPVOID param) {
     (void)param;
-    static SECURITY_DESCRIPTOR sd;
     wchar_t name[128];
     _snwprintf(name, 128, RELAY_PIPE_DIR RELAY_PIPE_PREFIX L"%lu", GetCurrentProcessId());
-    if (build_relay_security(&sd) != 0) return 1;
     /* 同じ名前を先に作った者がいれば、その権限に従うことになるため待ち受けない */
-    HANDLE pipe = create_relay_instance(name, &sd, FILE_FLAG_FIRST_PIPE_INSTANCE);
+    HANDLE pipe = create_relay_instance(name, FILE_FLAG_FIRST_PIPE_INSTANCE);
     while (pipe != INVALID_HANDLE_VALUE) {
         BOOL connected = ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED;
-        HANDLE next = create_relay_instance(name, &sd, 0);
+        HANDLE next = create_relay_instance(name, 0);
         HANDLE thread = connected ? CreateThread(NULL, RELAY_THREAD_STACK, serve_relay_client, pipe, 0, NULL) : NULL;
         if (thread) CloseHandle(thread);
         else CloseHandle(pipe);
@@ -163,24 +108,6 @@ int wzsh_relay_start(const wchar_t *shm_name) {
 }
 
 /* --- 送り手 (fork した子の中でも動くよう、パイプとファイルの操作だけで行う) --- */
-
-/* 接続先のパイプを作ったのが自分と同じ利用者 (または同じ権限の管理者) であるか */
-int wzsh_is_trusted_server(HANDLE pipe) {
-    BYTE sd[512];
-    DWORD need = 0;
-    PSID owner = NULL;
-    BOOL defaulted = FALSE;
-    if (!GetKernelObjectSecurity(pipe, OWNER_SECURITY_INFORMATION, sd, sizeof(sd), &need) ||
-        !GetSecurityDescriptorOwner(sd, &owner, &defaulted) || !owner) {
-        return 0;
-    }
-    TOKEN_USER *user = (TOKEN_USER *)query_own_token(TokenUser);
-    TOKEN_OWNER *own = (TOKEN_OWNER *)query_own_token(TokenOwner);
-    int trusted = (user && EqualSid(owner, user->User.Sid)) || (own && EqualSid(owner, own->Owner));
-    free(user);
-    free(own);
-    return trusted;
-}
 
 /* 相手の待ち受けへ接続する。混んでいるときは期限まで待つ。失敗時は GetLastError() に理由が残る */
 static HANDLE connect_relay(const wchar_t *name, ULONGLONG deadline) {

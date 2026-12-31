@@ -539,8 +539,9 @@ static DWORD WINAPI serve_client_thread(LPVOID param) {
             if (hdr.console_lost) mark_console_lost();
             receive_spawn_request(hPipe, &hdr, &resp, &hProcess);
         } else {
-            resp.win32_err = hdr.op == WZSH_BROKER_REQ_FIFO_HOST ? wzsh_fifo_host_start(hdr.app_path)
-                                                                 : apply_job_operation(hdr.job_key, hdr.op, hdr.sig);
+            resp.win32_err = hdr.op == WZSH_BROKER_REQ_FIFO_HOST    ? wzsh_fifo_host_start(hdr.app_path)
+                             : hdr.op == WZSH_BROKER_REQ_FIFO_GUARD ? wzsh_fifo_guard_start(hdr.job_key)
+                                                                    : apply_job_operation(hdr.job_key, hdr.op, hdr.sig);
         }
         /* 要求元は応答を待っているため、ここで開けば PID が別のプロセスを指すことはない */
         HANDLE hWrapper = hProcess ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
@@ -559,9 +560,8 @@ static DWORD WINAPI serve_client_thread(LPVOID param) {
 }
 
 static HANDLE create_broker_pipe_instance(const wchar_t *pipe_name, DWORD extra_flags) {
-    return CreateNamedPipeW(pipe_name, PIPE_ACCESS_DUPLEX | extra_flags,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                            PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, NULL);
+    return wzsh_create_named_pipe(pipe_name, PIPE_ACCESS_DUPLEX | extra_flags, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE,
+                                  PIPE_UNLIMITED_INSTANCES, 65536, FALSE);
 }
 
 /* スロットが指すラッパと中身を開き、先代の Broker が担っていた制御と見張りを引き継ぐ */
@@ -628,6 +628,7 @@ int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val) {
     }
 
     take_over_programs();
+    wzsh_fifo_guard_all();
     wzsh_hangup_watch_console();
     wzsh_session_broker_init();
 
@@ -677,5 +678,14 @@ int wzsh_broker_call_fifo_host(const wchar_t *name) {
     ZeroMemory(&hdr, sizeof(hdr));
     hdr.op = WZSH_BROKER_REQ_FIFO_HOST;
     wcsncpy(hdr.app_path, name, WZSH_PATH_CHARS - 1);
+    return call_simple(&hdr);
+}
+
+/* 自分の Broker に、fifo_holds の index 番に記した FIFO の、世話役が消えないかを見張らせる */
+int wzsh_broker_call_fifo_guard(DWORD index) {
+    wzsh_broker_req_hdr_t hdr;
+    ZeroMemory(&hdr, sizeof(hdr));
+    hdr.op = WZSH_BROKER_REQ_FIFO_GUARD;
+    hdr.job_key = index;
     return call_simple(&hdr);
 }

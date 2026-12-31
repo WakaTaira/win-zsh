@@ -36,6 +36,9 @@ K32.QueryFullProcessImageNameW.argtypes = [
     ct.POINTER(wt.DWORD),
 ]
 SYNCHRONIZE, PROCESS_TERMINATE, QUERY_LIMITED = 0x100000, 1, 0x1000
+SUSPEND_RESUME = 0x800
+NT = ct.WinDLL("ntdll")
+NT.NtSuspendProcess.argtypes = NT.NtResumeProcess.argtypes = [wt.HANDLE]
 
 
 class ProcessEntry(ct.Structure):
@@ -143,6 +146,40 @@ def terminate(process: Process) -> bool:
         return done
     finally:
         K32.CloseHandle(handle)
+
+
+@contextlib.contextmanager
+def _opened(process: Process, access: int) -> Iterator[int]:
+    """プロセスのハンドルを開く。PID が別のプロセスに再利用されていれば失敗する。"""
+    access |= SYNCHRONIZE | QUERY_LIMITED
+    handle = K32.OpenProcess(access, False, process.pid)
+    try:
+        if not handle or _describe(handle, process.pid) != process:
+            raise AssertionError(f"既に終わっている: {process}")
+        yield handle
+    finally:
+        if handle:
+            K32.CloseHandle(handle)
+
+
+@contextlib.contextmanager
+def suspended(process: Process) -> Iterator[None]:
+    """その間だけ、プロセスの全スレッドを止める。"""
+    with _opened(process, SUSPEND_RESUME) as handle:
+        if NT.NtSuspendProcess(handle) != 0:
+            raise AssertionError(f"一時停止できない: {process}")
+        try:
+            yield
+        finally:
+            NT.NtResumeProcess(handle)
+
+
+def cpu_seconds(process: Process) -> float:
+    """プロセスがこれまでに使った CPU 時間。"""
+    times = [ct.c_uint64() for _ in range(4)]
+    with _opened(process, 0) as handle:
+        K32.GetProcessTimes(handle, *map(ct.byref, times))
+    return (times[2].value + times[3].value) / 1e7
 
 
 def terminate_tree(root: Process | None) -> None:

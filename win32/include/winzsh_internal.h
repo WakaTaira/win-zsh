@@ -219,9 +219,20 @@ typedef struct {
     unsigned char line[4096];
 } wzsh_pty_t;
 
+/*
+ * 読み書き両用で開いたままの FIFO (shim_mkfifo.c)。世話役の Broker が消えたときに、セッションの Broker がここから端を
+ * 受け取って引き継ぐ。
+ */
+#define WZSH_MAX_FIFO_HOLDS 16
+typedef struct {
+    LONG64 holder;                  /* 開いた zsh (wzsh_owner_id。0 = 未使用) */
+    uint64_t read_end, write_end;   /* holder の中で有効なハンドル */
+    wchar_t name[80];               /* 世話役が待ち受けるパイプの名前 */
+} wzsh_fifo_hold_t;
+
 typedef struct {
     uint32_t magic;
-    volatile LONG lock;             /* 0 = 未取得、それ以外 = 保持者の実 PID */
+    volatile LONG64 lock;           /* 0 = 未取得、それ以外 = 保持者 (wzsh_owner_id) */
     volatile LONG fifo_seq;
     DWORD root_pid;
     DWORD console_owner_pid;
@@ -236,7 +247,7 @@ typedef struct {
     uint64_t sentinel_read;         /* 同じく読み取り端。Broker を起動し直すときに渡す */
     volatile DWORD broker_pid;
     volatile uint64_t broker_start_time;    /* broker_pid の生成時刻。PID の再利用を見分ける */
-    volatile LONG broker_starter;   /* Broker を起動し直している zsh の実 PID (0 = なし) */
+    volatile LONG64 broker_starter; /* Broker を起動し直している zsh (wzsh_owner_id。0 = なし) */
     volatile LONG broker_wanted;    /* 自分では起動できない zsh が、起動し直しを求めている */
     volatile LONG no_ctty;          /* setsid で始めたセッション。見えないコンソールを制御端末とみなさない */
     uint64_t owner_handle;          /* このセッションを待っている setsid のハンドル (無ければ 0)。代表のプロセスの中で有効な値 */
@@ -249,10 +260,11 @@ typedef struct {
     volatile LONG64 last_interrupt; /* 最後に端末の Ctrl-C が届いた時刻 (GetTickCount64) */
     volatile int console_tio_ready; /* console_tio を初期化済み */
     struct termios console_tio;     /* コンソールの端末設定。同じ端末を使う全 zsh プロセスが共有する */
-    wchar_t broker_pipe[128];
+    wchar_t broker_pipe[128];       /* Broker を起動するたびに変わる。ロックを取って読み書きする */
     wchar_t shm_name[128];
     uint32_t pty_serial;
     wzsh_pty_t ptys[WZSH_MAX_PTYS];
+    wzsh_fifo_hold_t fifo_holds[WZSH_MAX_FIFO_HOLDS];
     volatile LONG procs_used;       /* 使用中のスロットは全てこの番号より前にある */
     LONG procs_committed;
     wzsh_proc_slot_t procs[];
@@ -279,6 +291,7 @@ typedef enum {
     WZSH_BROKER_REQ_NOTIFY  = 6,    /* Job の全員へ、シグナルに当たる制御イベントを届ける (shim_notify.c) */
     WZSH_BROKER_REQ_NOTIFY_PID = 7, /* 同じことを、job_key に入れた PID のプロセス 1 つへ行う */
     WZSH_BROKER_REQ_FIFO_HOST = 8,  /* app_path に入れた名前の FIFO の世話を始める (shim_mkfifo.c) */
+    WZSH_BROKER_REQ_FIFO_GUARD = 9, /* job_key に入れた番号の fifo_holds の、世話役が消えないかを見張る */
     WZSH_BROKER_REQ_LOGINS  = 5,    /* 応答は shim_logins.c が送る */
     WZSH_BROKER_REQ_SOCKET  = 64    /* 続けて wzsh_socket_req_t を送る (winzsh_socket_rpc.h) */
 } wzsh_broker_op_t;
@@ -452,6 +465,9 @@ void wzsh_fifo_release(int fd);
 HANDLE wzsh_fd_write_handle(int fd);
 DWORD wzsh_fifo_host_start(const wchar_t *name);
 int wzsh_broker_call_fifo_host(const wchar_t *name);
+int wzsh_broker_call_fifo_guard(DWORD index);
+DWORD wzsh_fifo_guard_start(DWORD index);
+void wzsh_fifo_guard_all(void);
 
 /* --- 外部プログラムへの INT・HUP・TERM (shim_notify.c) --- */
 int wzsh_signal_is_notifiable(int sig);
@@ -498,7 +514,6 @@ void wzsh_notify_drain(void);
 void wzsh_fifo_host_drain(void);
 void wzsh_fifo_adopt_write_ends(void);
 void wzsh_fifo_give_write_ends(wzsh_broker_req_hdr_t *hdr);
-int wzsh_is_trusted_server(HANDLE pipe);
 
 /* --- 起動先の種類 (shim_msys.c) --- */
 typedef enum {
@@ -563,6 +578,8 @@ void wzsh_fd_rebind_console_after_fork(void);
 void wzsh_close_parent_pending_fifos(void);
 int wzsh_release_pending_fifo_by_path(const char *path);
 int wzsh_is_win32_pid_alive(DWORD pid);
+LONG64 wzsh_owner_id(void);
+int wzsh_is_owner_alive(LONG64 id);
 uint64_t wzsh_process_start_time(DWORD pid);
 void wzsh_release_created_fifos(void);
 void wzsh_release_orphaned_fifos(void);
@@ -618,7 +635,17 @@ ssize_t wzsh_socket_report_failure(DWORD err, int writing);
 void wzsh_socket_on_close(int fd);
 void wzsh_socket_close_all(void);
 
-int wzsh_create_pipe_pair(const wchar_t *name, HANDLE *out_read, HANDLE *out_write);
+/* --- パイプの作成と、名前付きパイプの権限 (shim_pipe_open.c) --- */
+enum {
+    WZSH_PIPE_INHERIT = 1,          /* 両端を継承できるようにする */
+    WZSH_PIPE_ASYNC_WRITER = 2      /* 書き込み側を非同期用に開き、読み手が閉じたことを読み取りの失敗で知れるようにする */
+};
+#define WZSH_PIPE_TOKEN_CHARS 33
+int wzsh_create_pipe_pair(int flags, HANDLE *out_read, HANDLE *out_write);
+SECURITY_DESCRIPTOR *wzsh_pipe_security(void);
+HANDLE wzsh_create_named_pipe(const wchar_t *name, DWORD open_mode, DWORD pipe_mode, DWORD instances, DWORD quota, int inherit);
+int wzsh_is_trusted_server(HANDLE pipe);
+int wzsh_make_pipe_token(char out[WZSH_PIPE_TOKEN_CHARS]);
 void wzsh_wait_poll_tick(unsigned idle);
 
 /* --- 中断できるパイプ書き込み (shim_pipe.c) --- */
@@ -694,6 +721,7 @@ void wzsh_console_return_input(void);
 void wzsh_console_prepare_for_program(int is_shell);
 void wzsh_console_reassert_modes(void);
 void wzsh_console_reset_after_child(void);
+int wzsh_console_is_terminating(void);
 LONG wzsh_console_wait_ctrl_handler(void);
 int wzsh_console_was_interrupted(LONG since);
 void wzsh_console_begin_read(void);

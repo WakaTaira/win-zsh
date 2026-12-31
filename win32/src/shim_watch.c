@@ -461,18 +461,9 @@ static int open_dirs(watcher_t *w, int *failed) {
 
 /* 結果を流すパイプを作る。書き込み側を w->pipe に置き、読み取り側を返す */
 static HANDLE create_event_pipe(watcher_t *w) {
-    static LONG seq;
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    wchar_t name[128];
-    _snwprintf(name, 128, L"\\\\.\\pipe\\winzsh-watch-%lu-%ld-%llu", (unsigned long)g_real_pid, (long)++seq,
-               (unsigned long long)GetTickCount64());
-    w->pipe = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                               PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, &sa);
-    if (w->pipe == INVALID_HANDLE_VALUE) {
-        w->pipe = NULL;
-        return INVALID_HANDLE_VALUE;
-    }
-    return CreateFileW(name, GENERIC_READ, 0, &sa, OPEN_EXISTING, 0, NULL);
+    HANDLE reader;
+    if (wzsh_create_pipe_pair(WZSH_PIPE_INHERIT | WZSH_PIPE_ASYNC_WRITER, &reader, &w->pipe) != 0) return INVALID_HANDLE_VALUE;
+    return reader;
 }
 
 /* 監視プロセスの準備完了を待つ。先に終了した場合は 0 を返す */

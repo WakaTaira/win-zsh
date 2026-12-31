@@ -75,17 +75,8 @@ ssize_t wzsh_device_write(wzsh_fd_type_t type, size_t count) {
  * 読み取り側を out_read に置き、書き込み側を返す。
  */
 HANDLE wzsh_device_feed_create(HANDLE *out_read) {
-    wchar_t name[96];
-    _snwprintf(name, 96, L"\\\\.\\pipe\\winzsh-dev-%lu-%llu", (unsigned long)GetCurrentProcessId(),
-               (unsigned long long)GetTickCount64());
-    HANDLE hWrite = CreateNamedPipeW(name, PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
-                                     PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                                     1, WZSH_FEED_CHUNK, WZSH_FEED_CHUNK, 0, NULL);
-    if (hWrite == INVALID_HANDLE_VALUE) return NULL;
-    *out_read = CreateFileW(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
-    if (*out_read != INVALID_HANDLE_VALUE) return hWrite;
-    CloseHandle(hWrite);
-    return NULL;
+    HANDLE hWrite;
+    return wzsh_create_pipe_pair(WZSH_PIPE_ASYNC_WRITER, out_read, &hWrite) == 0 ? hWrite : NULL;
 }
 
 /* 1 回分を書き込む。相手が読み終えるか、プロセスが終了するまで待つ。続けられなければ 0 を返す */

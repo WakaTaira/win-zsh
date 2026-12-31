@@ -10,14 +10,27 @@ Linux と同じになるべき振る舞いは tests/compat の io_mkfifo* で確
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
-from peer import work_dir
+from peer import (
+    Peer,
+    Process,
+    cpu_seconds,
+    identify,
+    suspended,
+    terminate,
+    until,
+    work_dir,
+)
+from windows_broker import brokers, kill_broker
+from windows_pipes import PIPES, K32, create_pipe
 
 ROOT = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -99,6 +112,101 @@ def test_host_exits_while_in_use(exe: Path) -> None:
         time.sleep(0.3)
         check(output(start(exe, work, "print two > p; print sent"), 10), ["sent"])
         check(output(server), ["one two"])
+
+
+@contextlib.contextmanager
+def doomed_host(exe: Path, work: str) -> Iterator[Process]:
+    """FIFO の p を作って 1 行目を書く、世話役のセッション。強制終了すれば、Broker も一緒に消える。"""
+    host = subprocess.Popen(
+        [str(exe), "--headless", "-fc", "mkfifo p; print first > p; sleep 60"],
+        cwd=work,
+        stdin=subprocess.DEVNULL,
+        creationflags=NO_WINDOW,
+    )
+    root = identify(host.pid)
+    try:
+        until(lambda: Path(work, "p").exists(), "FIFO ができない")
+        yield root
+    finally:
+        terminate(root)
+        host.wait()
+
+
+def test_host_is_killed(exe: Path) -> None:
+    """最初に開いた zsh が強制終了されても、両用で開いたままの zsh へ、新しい書き手がつながること。"""
+    with work_dir() as work:
+        with doomed_host(exe, work):
+            script = """
+exec 3<>p; read -u3 a; print $a > ready; read -t 20 -u3 b; print $a $b
+exec 3>&-; print last > p & read c < p; print $c
+"""
+            server = start(exe, work, script)
+            until(lambda: Path(work, "ready").exists(), "1 行目が届かない")
+            time.sleep(0.2)
+        time.sleep(0.2)
+        writer = start(exe, work, "print second > p; print sent")
+        check(
+            [output(writer, 10), output(server)], [["sent"], ["first second", "last"]]
+        )
+
+
+def host_pipes(fifo: Path) -> list[str]:
+    """FIFO の世話役が待ち受けているパイプの名前。末尾はファイル番号である。"""
+    number = f"-{fifo.stat().st_ino:032x}"
+    names = os.listdir(PIPES)
+    return [n for n in names if n.startswith("winzsh-mkfifo-") and n.endswith(number)]
+
+
+def replace_host(host: Process, fifo: Path) -> int:
+    """世話役を強制終了し、誰もつなげないパイプを同じ名前で作る。"""
+    [name] = host_pipes(fifo)
+    terminate(host)
+    until(lambda: not host_pipes(fifo), "世話役が消えない")
+    return create_pipe(name, "D:(D;;GA;;;WD)")
+
+
+def test_name_is_taken(exe: Path) -> None:
+    """世話役の消えた FIFO の名前を他人のパイプが占めても、CPU を使い続けないこと。空けば引き継ぐこと。"""
+    with work_dir() as work, doomed_host(exe, work) as host:
+        script = "exec 3<>p; read -u3 a; print $a > ready; read -t 60 -u3 b; print $b"
+        server = start(exe, work, script)
+        until(lambda: Path(work, "ready").exists(), "1 行目が届かない")
+        fifo, session = Path(work, "p"), identify(server.pid)
+        until(lambda: brokers(session), "Broker が居ない")
+        [broker] = brokers(session)
+        # 名前を占める前に引き継がれないよう、その間だけ見張りを止める
+        with suspended(broker):
+            pipe = replace_host(host, fifo)
+        try:
+            used = cpu_seconds(broker)
+            time.sleep(2)
+            used = cpu_seconds(broker) - used
+        finally:
+            K32.CloseHandle(pipe)
+        until(lambda: host_pipes(fifo), "引き継がれない")
+        check(output(start(exe, work, "print second > p; print sent"), 10), ["sent"])
+        check(output(server), ["second"])
+        if used > 0.5:
+            raise AssertionError(f"Broker が 2 秒間に CPU を {used:.2f} 秒使った")
+
+
+def test_own_broker_is_lost(exe: Path) -> None:
+    """自分の Broker が落ちても、両用で開いた FD へ、自分の子と別の zsh の両方からつながること。"""
+    script = """
+cd ${LOG:h}; mkfifo p; exec 3<>p; print ready
+until [[ -e go ]]; do sleep 0.02; done
+( print child > p ) & read -t 10 -u3 x; print got $x; wait
+read -t 10 -u3 x; print got $x; exec 3>&-; print end
+"""
+    with Peer(exe, script) as peer:
+        peer.wait_line("ready")
+        kill_broker(peer.process)
+        work = peer.log.parent
+        Path(work, "go").touch()
+        check(peer.wait_line("got "), "child")
+        check(output(start(exe, str(work), "print other > p; print sent")), ["sent"])
+        peer.wait_line("end")
+        check([s for s in peer.lines() if "got" in s], ["got child", "got other"])
 
 
 def test_next_reader(exe: Path) -> None:

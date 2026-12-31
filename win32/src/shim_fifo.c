@@ -46,11 +46,12 @@ static LONG next_seq(void) {
     return g_shm ? InterlockedIncrement(&g_shm->fifo_seq) : (LONG)GetTickCount();
 }
 
-/* プロセス置換用のユニークな //./pipe/... パスを生成して返す */
+/* プロセス置換用のユニークな //./pipe/... パスを生成して返す。乱数を得られなくても、作成時に名前の重なりを検出する */
 char *wzsh_alloc_namedpipe_path(void) {
     static char buf[128];
-    snprintf(buf, sizeof(buf), WZSH_PROCSUBST_PREFIX "%lu-%ld-%llu",
-             (unsigned long)g_my_pid, (long)next_seq(), (unsigned long long)GetTickCount64());
+    char token[WZSH_PIPE_TOKEN_CHARS] = "";
+    wzsh_make_pipe_token(token);
+    snprintf(buf, sizeof(buf), WZSH_PROCSUBST_PREFIX "%lu-%ld-%s", (unsigned long)g_my_pid, (long)next_seq(), token);
     return buf;
 }
 
@@ -82,12 +83,14 @@ static void remember_created(const wchar_t *name) {
     }
 }
 
-/* すべてのインスタンスを待ち受け状態で作る。1 つも作れなければ -1 を返す */
+/*
+ * すべてのインスタンスを待ち受け状態で作る。1 つも作れなければ -1 を返す。
+ * 同じ名前を先に作った者がいれば、その権限に従うことになるため失敗させる。
+ */
 static int create_servers(pending_fifo_t *f, const wchar_t *name) {
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     for (int k = 0; k < FIFO_INSTANCES; k++) {
-        HANDLE h = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                    FIFO_INSTANCES, FIFO_BUFFER_SIZE, FIFO_BUFFER_SIZE, 0, &sa);
+        HANDLE h = wzsh_create_named_pipe(name, PIPE_ACCESS_DUPLEX | (k == 0 ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+                                          PIPE_TYPE_BYTE | PIPE_READMODE_BYTE, FIFO_INSTANCES, FIFO_BUFFER_SIZE, TRUE);
         f->server[k] = h == INVALID_HANDLE_VALUE ? NULL : h;
         if (k == 0 && !f->server[0]) {
             wzsh_win32_err_to_errno(GetLastError());
@@ -151,7 +154,8 @@ int wzsh_release_pending_fifo_by_path(const char *path) {
 /* 待ち受け中の全インスタンスへ空の接続を行う。待つ側は本命が来ないと分かり、EOF / EPIPE へ進む */
 static void release_waiter(created_fifo_t *f) {
     for (int i = 0; i < FIFO_INSTANCES; i++) {
-        HANDLE h = CreateFileW(f->name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE h = CreateFileW(f->name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                               SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
         if (h == INVALID_HANDLE_VALUE) break;
         CloseHandle(h);
     }

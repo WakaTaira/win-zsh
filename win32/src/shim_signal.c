@@ -82,6 +82,11 @@ static volatile LONG s_ctrl_handlers;       /* 動いているハンドラの数
 static volatile LONG s_ctrl_events;         /* ハンドラが動き始めた回数 */
 static volatile LONG s_terminating;         /* 終了を求める通知が届いた。ハンドラは終了まで戻らない */
 
+/* 端末のクローズなどの通知を処理している最中か。この間はコンソールのハンドラの設定を変えられない */
+int wzsh_console_is_terminating(void) {
+    return s_terminating != 0;
+}
+
 /* fork の前に呼ぶ。Ctrl-C の配送はすぐに終わるため、待ってから fork する。戻り値は wzsh_console_was_interrupted() へ渡す */
 LONG wzsh_console_wait_ctrl_handler(void) {
     LONG events = s_ctrl_events;
@@ -290,6 +295,8 @@ static void apply_default_action(int sig) {
     wzsh_exit_unflushed(128 + sig);
 }
 
+static unsigned s_handler_runs;             /* 登録済みハンドラを実行した回数 */
+
 /* 登録済みハンドラを、sigaction の指定どおりのマスクで実行する */
 static void run_handler(int sig) {
     struct wzsh_sigaction act = s_actions[sig];
@@ -298,6 +305,7 @@ static void run_handler(int sig) {
     if (!(act.sa_flags & SA_NODEFER)) s_blocked_mask |= SIGBIT(sig);
     if (act.sa_flags & SA_RESETHAND) s_actions[sig].sa_handler = SIG_DFL;
     if (sig == SIGINT) wzsh_interrupt_note_handler_run();
+    s_handler_runs++;
     act.sa_handler(sig);
     s_blocked_mask = saved_mask;
 }
@@ -507,7 +515,11 @@ int wzsh_peek_console_ctrl_z(void) {
     return 0;
 }
 
-/* sigsuspend() 実装: 指定マスクでシグナルまたは子プロセス状態変化まで待機 */
+/*
+ * sigsuspend() 実装: 指定マスクでシグナルまたは子プロセス状態変化まで待機する。
+ * ジョブを止める処理は、Broker を起動し直す間にもシグナルを配送する。そこで動いたハンドラも、待機を終える理由とする。
+ * 見落とすと、zsh は既に受け取った SIGCHLD を待ち続ける。
+ */
 int wzsh_sigsuspend(const sigset_t *mask) {
     sigset_t old_mask = s_blocked_mask;
     ULONGLONG old_hold = s_hold_sigchld_until;
@@ -516,11 +528,12 @@ int wzsh_sigsuspend(const sigset_t *mask) {
         s_blocked_mask = *mask & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
     }
 
+    unsigned runs = s_handler_runs;
     ULONGLONG wait_start = GetTickCount64();
     for (;;) {
         wzsh_console_note_wait(wait_start);
         wzsh_peek_console_ctrl_z();
-        if (check_one_signal() > 0) {
+        if (s_handler_runs != runs || check_one_signal() > 0) {
             break;
         }
         wzsh_release_orphaned_fifos();

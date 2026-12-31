@@ -329,6 +329,29 @@ def check_interactive(exe: Path) -> None:
         equal(s.wait("status=130", 10), True)
 
 
+def check_interactive_stop(exe: Path) -> None:
+    """前面のプログラムやサブシェルを動かす間に Broker が落ちても、Ctrl-Z でプロンプトへ戻れること。"""
+    from conpty import Session
+
+    env = os.environ | {"PY": Path(sys.executable).as_posix()}
+    env |= {"UP": "import time;print('U'+'P',flush=True);time.sleep(60)"}
+    for line in ("$PY -c $UP", "( $PY -c $UP; : )", "$ZSH_EXE -fc '$PY -c $UP; :'"):
+        env["ZSH_EXE"] = exe.as_posix()
+        with Session(str(exe), ["-f", "-i"], env=env) as s:
+            s.wait(r"[%#]\s", 20)
+            s.mark()
+            s.send(line + "\r")
+            equal((line, s.wait("UP", 10)), (line, True))
+            kill_broker(identify(s.pid))
+            s.mark()
+            s.send("\x1a")
+            equal((line, s.wait(r"suspended[\s\S]*[%#]\s", 10)), (line, True))
+            s.mark()
+            s.send("print status=$?; kill -9 %1\r")
+            equal((line, s.wait("status=148", 10)), (line, True))
+            s.wait("killed", 5)
+
+
 CHECKS = [
     check_next_commands,
     check_requests_in_flight,
@@ -341,4 +364,5 @@ CHECKS = [
     check_without_starter,
     check_headless_lifetime,
     check_interactive,
+    check_interactive_stop,
 ]

@@ -13,6 +13,9 @@
  * 読み手が全員閉じても書き手が残っていれば、次の読み手へ同じパイプを渡す。読み手のいない間に書かれたら、Linux と同じく
  * 書き手を失敗させるために閉じる。気付くのは書かれた後のため、失敗するのは次の書き込みからになる。
  *
+ * 世話役の Broker は、その zsh が --headless で強制終了されると一緒に消える。読み書き両用で開いた zsh は両端を持ち
+ * 続けているため、自分のセッションの共有メモリに記しておき、自分の Broker がそこから端を受け取って世話役を引き継ぐ。
+ *
  * Linux との違いが 2 つある。書き手が全員閉じると、読み手が開いたままの端は、その後に新しい書き手が来てもつながらない。
  * また、全員が 1 つのファイルオブジェクトを共有するため、誰かが読み書きで待つ間、同じ側の他の者は待たされ、中断もできない。
  */
@@ -217,6 +220,50 @@ static int request_ends(const wchar_t *name, const fifo_request_t *request, fifo
     return got;
 }
 
+/* --- 両用で開いたままの FIFO の控え --- */
+
+/* 空きを 1 つ選んで記録し、その番号を返す。空きが無ければ -1 を返す（ロック保持前提） */
+static int store_hold(const wzsh_fifo_hold_t *hold) {
+    for (int i = 0; i < WZSH_MAX_FIFO_HOLDS; i++) {
+        wzsh_fifo_hold_t *at = &g_shm->fifo_holds[i];
+        if (at->holder && wzsh_is_owner_alive(at->holder)) continue;
+        *at = *hold;
+        return i;
+    }
+    return -1;
+}
+
+/*
+ * 両用で開いた FIFO を記録し、世話役が消えたときに引き継ぐよう自分の Broker に頼む。FD の読み取り側は dup で番号が
+ * 変わるため、別に 1 つ持つ。継承させないため、fork した子が閉じ忘れることはない。
+ */
+static void remember_hold(const wchar_t *name, const fifo_reply_t *ends) {
+    wzsh_fifo_hold_t hold = { .holder = wzsh_owner_id(), .write_end = ends->write_end };
+    HANDLE copy = NULL, self = GetCurrentProcess();
+    if (!DuplicateHandle(self, (HANDLE)(uintptr_t)ends->read_end, self, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+    hold.read_end = (uint64_t)(uintptr_t)copy;
+    wcsncpy(hold.name, name, sizeof(hold.name) / sizeof(hold.name[0]) - 1);
+    wzsh_shm_lock();
+    int index = store_hold(&hold);
+    wzsh_shm_unlock();
+    if (index < 0) CloseHandle(copy);
+    else wzsh_broker_call_fifo_guard((DWORD)index);
+}
+
+/* write_end を持つ記録を消す。Broker が端を受け取っている間に番号が使い回されないよう、閉じる前に呼ぶ */
+static void forget_hold(HANDLE write_end) {
+    uint64_t copy = 0;
+    wzsh_shm_lock();
+    for (int i = 0; i < WZSH_MAX_FIFO_HOLDS && !copy; i++) {
+        wzsh_fifo_hold_t *at = &g_shm->fifo_holds[i];
+        if (at->holder != wzsh_owner_id() || at->write_end != (uint64_t)(uintptr_t)write_end) continue;
+        copy = at->read_end;
+        at->holder = 0;
+    }
+    wzsh_shm_unlock();
+    if (copy) CloseHandle((HANDLE)(uintptr_t)copy);
+}
+
 /* FIFO の目印を開き、FD を返す。path が目印でなければ WZSH_FIFO_NOT_MINE を返す */
 int wzsh_open_fifo_file(const wchar_t *path, int flags, int cloexec) {
     wchar_t name[128];
@@ -239,7 +286,10 @@ int wzsh_open_fifo_file(const wchar_t *path, int flags, int cloexec) {
         return -1;
     }
     wzsh_fd_register(fd, WZSH_FD_PIPE, cloexec, flags);
-    if (ends.read_end) g_fd_meta[fd].fifo_write = (HANDLE)(uintptr_t)ends.write_end;
+    if (ends.read_end && ends.write_end) {
+        g_fd_meta[fd].fifo_write = (HANDLE)(uintptr_t)ends.write_end;
+        remember_hold(name, &ends);
+    }
     return fd;
 }
 
@@ -251,6 +301,7 @@ void wzsh_fifo_release(int fd) {
     for (int i = 0; i < WZSH_MAX_FDS; i++) {
         if (g_fd_meta[i].fifo_write == h) return;
     }
+    forget_hold(h);
     CloseHandle(h);
 }
 
@@ -474,15 +525,19 @@ static void serve_clients(host_t *f) {
 }
 
 static HANDLE create_listener(const wchar_t *name, DWORD extra) {
-    return CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | extra,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                            PIPE_UNLIMITED_INSTANCES, 512, 512, 0, NULL);
+    return wzsh_create_named_pipe(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | extra, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE,
+                                  PIPE_UNLIMITED_INSTANCES, 512, FALSE);
 }
 
-/* 次の接続を待ち始める。既につながっていれば、待ちの完了と同じ状態にする */
+/*
+ * 次の接続を待ち始める。既につながっていれば、待ちの完了と同じ状態にする。待ち始める前につながって閉じられた場合も
+ * 同じである。その接続を片付けないと、次の接続を受けられない。
+ */
 static void start_listening(host_t *f) {
     ResetEvent(f->connecting.hEvent);
-    if (!ConnectNamedPipe(f->listener, &f->connecting) && GetLastError() == ERROR_PIPE_CONNECTED) SetEvent(f->connecting.hEvent);
+    if (ConnectNamedPipe(f->listener, &f->connecting)) return;
+    DWORD err = GetLastError();
+    if (err == ERROR_PIPE_CONNECTED || err == ERROR_NO_DATA) SetEvent(f->connecting.hEvent);
 }
 
 /*
@@ -517,12 +572,15 @@ static int wait_for_connection(host_t *f, HANDLE timer) {
 
 typedef struct {
     HANDLE listener;
+    HANDLE read_end, write_end;     /* 引き継いだ端。無ければ NULL */
     wchar_t name[128];
 } host_start_t;
 
 static DWORD WINAPI run_host(LPVOID param) {
     host_start_t *start = (host_start_t *)param;
-    host_t f = { .listener = start->listener, .active_at = GetTickCount64() };
+    int inherited = start->read_end != NULL;
+    host_t f = { .listener = start->listener, .active_at = GetTickCount64(), .read_end = start->read_end,
+                 .write_end = start->write_end, .had_reader = inherited, .had_writer = inherited };
     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     f.connecting.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     start_listening(&f);
@@ -553,6 +611,34 @@ static DWORD WINAPI run_host(LPVOID param) {
     return 0;
 }
 
+/* 端の複製を受け取る。片方でも受け取れなければ 0 を返す */
+static int take_ends(const wzsh_fifo_hold_t *hold, host_start_t *start) {
+    HANDLE holder = OpenProcess(PROCESS_DUP_HANDLE, FALSE, (DWORD)hold->holder), self = GetCurrentProcess();
+    if (!holder) return 0;
+    DuplicateHandle(holder, (HANDLE)(uintptr_t)hold->read_end, self, &start->read_end, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    DuplicateHandle(holder, (HANDLE)(uintptr_t)hold->write_end, self, &start->write_end, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    CloseHandle(holder);
+    if (start->read_end && start->write_end) return 1;
+    drop(&start->read_end);
+    drop(&start->write_end);
+    return 0;
+}
+
+/*
+ * 自分のセッションに同じ FIFO を両用で開いたままの zsh がいれば、その端を引き継ぐ。
+ * 受け取る前に閉じられて番号が使い回されないよう、ロックを取ったまま行う。
+ */
+static void take_over_ends(host_start_t *start) {
+    if (!g_shm) return;
+    wzsh_shm_lock();
+    for (int i = 0; i < WZSH_MAX_FIFO_HOLDS; i++) {
+        const wzsh_fifo_hold_t *hold = &g_shm->fifo_holds[i];
+        if (!hold->holder || wcscmp(hold->name, start->name) != 0 || !wzsh_is_owner_alive(hold->holder)) continue;
+        if (take_ends(hold, start)) break;
+    }
+    wzsh_shm_unlock();
+}
+
 /* FIFO の世話を始める。既に別の Broker が引き受けていれば、それも成功とみなす */
 DWORD wzsh_fifo_host_start(const wchar_t *name) {
     host_start_t *start = (host_start_t *)calloc(1, sizeof(*start));
@@ -564,6 +650,7 @@ DWORD wzsh_fifo_host_start(const wchar_t *name) {
         free(start);
         return err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY ? 0 : err;
     }
+    take_over_ends(start);
     HANDLE thread = CreateThread(NULL, 0, run_host, start, 0, NULL);
     if (thread) {
         CloseHandle(thread);
@@ -571,6 +658,96 @@ DWORD wzsh_fifo_host_start(const wchar_t *name) {
     }
     DWORD err = GetLastError();
     CloseHandle(start->listener);
+    drop(&start->read_end);
+    drop(&start->write_end);
     free(start);
     return err;
+}
+
+/* --- 世話役の見張り (Broker の中で動く) --- */
+
+#define GUARD_INTERVAL_MS 1000      /* 見張りをやめてよいかを調べる間隔と、調べ直す間隔の上限 */
+
+typedef struct {
+    int index;
+    wzsh_fifo_hold_t hold;
+} guard_t;
+
+/* 見張りを始めた時点の zsh が、同じ FIFO を開いたままであるか */
+static int is_still_held(const guard_t *g) {
+    wzsh_shm_lock();
+    const wzsh_fifo_hold_t *now = &g_shm->fifo_holds[g->index];
+    int same = now->holder == g->hold.holder && now->write_end == g->hold.write_end && wcscmp(now->name, g->hold.name) == 0;
+    wzsh_shm_unlock();
+    return same && wzsh_is_owner_alive(g->hold.holder);
+}
+
+/* 今の世話役の PID を返す。いないか、つなげずに分からなければ 0 を返す */
+static DWORD find_host(const wchar_t *name) {
+    ULONG pid = 0;
+    HANDLE h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    GetNamedPipeServerProcessId(h, &pid);
+    CloseHandle(h);
+    return pid;
+}
+
+/* 動いている世話役が消えるか、見張りが要らなくなるまで待つ。既に消えているか、調べられなければ、待たずに 0 を返す */
+static int watch_host(const guard_t *g, DWORD pid) {
+    HANDLE host = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : NULL;
+    int running = host && WaitForSingleObject(host, 0) == WAIT_TIMEOUT;
+    while (running && WaitForSingleObject(host, GUARD_INTERVAL_MS) == WAIT_TIMEOUT && is_still_held(g)) {
+    }
+    if (host) CloseHandle(host);
+    return running;
+}
+
+/*
+ * 別の Broker が世話役である間、消えるのを待つ。消えたら引き継ぐ。自分が世話役になれば終わる。
+ * 別の利用者のパイプが同じ名前を占めている間は、つなぐことも引き継ぐこともできない。調べ直す前に必ず待ち、続くほど
+ * 間隔を延ばす。最初の間隔が短いのは、世話役が消えた直後に、別のセッションより先に引き継ぐためである。
+ */
+static DWORD WINAPI run_guard(LPVOID param) {
+    guard_t *g = (guard_t *)param;
+    DWORD pause = 1;
+    while (is_still_held(g)) {
+        DWORD pid = find_host(g->hold.name);
+        if (pid == GetCurrentProcessId()) break;
+        if (watch_host(g, pid)) {
+            pause = 1;
+            continue;
+        }
+        wzsh_fifo_host_start(g->hold.name);
+        Sleep(pause);
+        pause = min(pause * 2, GUARD_INTERVAL_MS);
+    }
+    free(g);
+    return 0;
+}
+
+/* fifo_holds の index 番に記された FIFO の、世話役の見張りを始める */
+DWORD wzsh_fifo_guard_start(DWORD index) {
+    if (!g_shm || index >= WZSH_MAX_FIFO_HOLDS) return ERROR_INVALID_PARAMETER;
+    guard_t *g = (guard_t *)calloc(1, sizeof(*g));
+    if (!g) return ERROR_OUTOFMEMORY;
+    g->index = (int)index;
+    wzsh_shm_lock();
+    g->hold = g_shm->fifo_holds[index];
+    wzsh_shm_unlock();
+    HANDLE thread = CreateThread(NULL, 65536, run_guard, g, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread) {
+        CloseHandle(thread);
+        return 0;
+    }
+    DWORD err = GetLastError();
+    free(g);
+    return err;
+}
+
+/* 起動した Broker が、開いたままの FIFO の見張りを引き継ぐ。依頼と重なって二重に見張っても、引き継ぐのは一方だけである */
+void wzsh_fifo_guard_all(void) {
+    for (DWORD i = 0; g_shm && i < WZSH_MAX_FIFO_HOLDS; i++) {
+        if (g_shm->fifo_holds[i].holder) wzsh_fifo_guard_start(i);
+    }
 }

@@ -332,46 +332,13 @@ int wzsh_close(int fd) {
     return rc;
 }
 
-/* 指定名の名前付きパイプを作り、継承可能な読み取り側・書き込み側ハンドルの組を返す */
-int wzsh_create_pipe_pair(const wchar_t *name, HANDLE *out_read, HANDLE *out_write) {
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    *out_read = *out_write = NULL;
-    HANDLE hRead = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND,
-                                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                    1, WZSH_PIPE_UNIT, WZSH_PIPE_UNIT, 0, &sa);
-    if (hRead == INVALID_HANDLE_VALUE) {
-        wzsh_win32_err_to_errno(GetLastError());
-        return -1;
-    }
-    HANDLE hWrite = CreateFileW(name, GENERIC_WRITE, 0, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hWrite == INVALID_HANDLE_VALUE) {
-        DWORD err = GetLastError();
-        CloseHandle(hRead);
-        wzsh_win32_err_to_errno(err);
-        return -1;
-    }
-    *out_read = hRead;
-    *out_write = hWrite;
-    return 0;
-}
-
 int wzsh_pipe(int pipefd[2]) {
     if (!pipefd) {
         errno = EFAULT;
         return -1;
     }
-    /*
-     * kernelbase.dll!CreatePipe は初回呼び出し時に非継承ハンドルで \Device\NamedPipe\ を
-     * キャッシュするため、RtlCloneUserProcess 後の子プロセス内で ERROR_INVALID_HANDLE (EBADF) を起こす。
-     * CreateNamedPipeW + CreateFileW で直接フルパス指定することで任意階層の fork 子でも確実に動作させる。
-     */
-    static volatile LONG s_anon_seq = 0;
-    wchar_t pname[128];
-    LONG seq = InterlockedIncrement(&s_anon_seq);
-    _snwprintf(pname, 128, L"\\\\.\\pipe\\winzsh-anon-%lu-%ld-%llu",
-               (unsigned long)GetCurrentProcessId(), (long)seq, (unsigned long long)GetTickCount64());
     HANDLE hRead, hWrite;
-    if (wzsh_create_pipe_pair(pname, &hRead, &hWrite) != 0) return -1;
+    if (wzsh_create_pipe_pair(WZSH_PIPE_INHERIT, &hRead, &hWrite) != 0) return -1;
 
     int rfd = _open_osfhandle((intptr_t)hRead, _O_RDONLY | _O_BINARY);
     if (rfd < 0) {

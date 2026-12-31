@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """shmdump.py - 稼働中の win-zsh セッションの共有プロセステーブルを表示する診断ツール
 
-Slot、Shm、SpawnRequest は、win32/include/winzsh_internal.h の wzsh_proc_slot_t、wzsh_shm_t、
-wzsh_broker_req_hdr_t に一致させる必要がある。
+Slot、FifoHold、Shm、SpawnRequest は、win32/include/winzsh_internal.h の wzsh_proc_slot_t、
+wzsh_fifo_hold_t、wzsh_shm_t、wzsh_broker_req_hdr_t に一致させる必要がある。
 食い違いは、構造体の大きさを含む magic の照合で検出する。
 
 使い方: python tools/shmdump.py [root_pid ...]   (省略時は全 zsh.exe を走査)
@@ -104,10 +104,18 @@ class Pty(C.Structure):
     ]
 
 
+class FifoHold(C.Structure):
+    _fields_ = [
+        ("holder", C.c_int64),
+        ("ends", C.c_uint64 * 2),
+        ("name", C.c_wchar * 80),
+    ]
+
+
 class Shm(C.Structure):
     _fields_ = [
         ("magic", C.c_uint32),
-        ("lock", W.LONG),
+        ("lock", C.c_int64),
         ("fifo_seq", W.LONG),
         ("root_pid", W.DWORD),
         ("console_owner_pid", W.DWORD),
@@ -122,7 +130,7 @@ class Shm(C.Structure):
         ("sentinel_read", C.c_uint64),
         ("broker_pid", W.DWORD),
         ("broker_start_time", C.c_uint64),
-        ("broker_starter", W.LONG),
+        ("broker_starter", C.c_int64),
         ("broker_wanted", W.LONG),
         ("no_ctty", W.LONG),
         ("owner_handle", C.c_uint64),
@@ -139,6 +147,7 @@ class Shm(C.Structure):
         ("shm_name", C.c_wchar * 128),
         ("pty_serial", C.c_uint32),
         ("ptys", Pty * 16),
+        ("fifo_holds", FifoHold * 16),
         ("procs_used", W.LONG),
         ("procs_committed", W.LONG),
         ("procs", Slot * 0),
@@ -213,7 +222,7 @@ def dump(root):
     if not shm:
         return
     print(
-        f"== shm root={root} lock={shm.lock} console={shm.console_owner_pid} fg={shm.fg_pgid}"
+        f"== shm root={root} lock={shm.lock & 0xFFFFFFFF} console={shm.console_owner_pid} fg={shm.fg_pgid}"
     )
     for s in slots_of(shm):
         print(

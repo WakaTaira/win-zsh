@@ -12,7 +12,6 @@
  */
 #include "winzsh_internal.h"
 
-#define PTY_PIPE_PREFIX L"\\winzsh-pty-"
 
 /* このプロセスが保持する端点ハンドル。クローンされた子では同じ値がそのまま使える */
 typedef struct {
@@ -115,12 +114,9 @@ int wzsh_posix_openpt(int flags) {
     pty_local_t *l = &s_local[id % WZSH_MAX_PTYS];
     free(l->rx);
     ZeroMemory(l, sizeof(*l));
-    wchar_t name[128];
     HANDLE master_read = NULL;
-    _snwprintf(name, 128, L"\\\\.\\pipe%ls%lu-%d-in", PTY_PIPE_PREFIX, (unsigned long)g_shm->root_pid, id);
-    int ok = wzsh_create_pipe_pair(name, &l->slave_read, &l->master_write) == 0;
-    _snwprintf(name, 128, L"\\\\.\\pipe%ls%lu-%d-out", PTY_PIPE_PREFIX, (unsigned long)g_shm->root_pid, id);
-    ok = ok && wzsh_create_pipe_pair(name, &master_read, &l->slave_write) == 0;
+    int ok = wzsh_create_pipe_pair(WZSH_PIPE_INHERIT, &l->slave_read, &l->master_write) == 0 &&
+             wzsh_create_pipe_pair(WZSH_PIPE_INHERIT, &master_read, &l->slave_write) == 0;
     int fd = ok ? register_pty_fd(master_read, WZSH_FD_PTY_MASTER, id, 0, flags) : -1;
     if (fd < 0) {
         g_shm->ptys[id % WZSH_MAX_PTYS].id = 0;

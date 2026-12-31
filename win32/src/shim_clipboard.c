@@ -117,14 +117,6 @@ int wzsh_clipboard_take_failure(void) {
 
 /* --- FD としての読み書き --- */
 
-static int create_clip_pipe(HANDLE *out_read, HANDLE *out_write) {
-    static LONG seq;
-    wchar_t name[128];
-    _snwprintf(name, 128, L"\\\\.\\pipe\\winzsh-clip-%lu-%ld-%llu", (unsigned long)g_real_pid, (long)++seq,
-               (unsigned long long)GetTickCount64());
-    return wzsh_create_pipe_pair(name, out_read, out_write);
-}
-
 /* 内容の先頭が届くか、補助プロセスが終わるまで待つ。読めない場合は errno を設定して -1 を返す */
 static int wait_first_output(HANDLE hHelper, HANDLE hRead) {
     ULONGLONG deadline = GetTickCount64() + CLIP_TIMEOUT_MS;
@@ -158,7 +150,7 @@ static int adopt_pipe(HANDLE h, int crt_flags, int cloexec, int flags) {
 
 static int open_reader(int format, int cloexec, int flags) {
     HANDLE hRead, hWrite;
-    if (create_clip_pipe(&hRead, &hWrite) != 0) return -1;
+    if (wzsh_create_pipe_pair(WZSH_PIPE_INHERIT, &hRead, &hWrite) != 0) return -1;
     HANDLE hHelper = start_helper("get", format, NULL, hWrite);
     CloseHandle(hWrite);
     int rc = hHelper ? wait_first_output(hHelper, hRead) : -1;
@@ -182,7 +174,7 @@ static int open_writer(int format, int cloexec, int flags) {
         return -1;
     }
     HANDLE hRead, hWrite;
-    if (create_clip_pipe(&hRead, &hWrite) != 0) return -1;
+    if (wzsh_create_pipe_pair(WZSH_PIPE_INHERIT, &hRead, &hWrite) != 0) return -1;
     HANDLE hHelper = start_helper(append ? "append" : "set", format, hRead, NULL);
     int saved = errno;
     CloseHandle(hRead);
