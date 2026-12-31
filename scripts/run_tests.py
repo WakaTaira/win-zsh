@@ -27,10 +27,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# ztst.zsh が、検査の節を最後まで終えたときにだけ出す行。zsh が落ちたときや %prep の失敗では出ない
+FINISHED = re.compile(
+    r"^(ZTST_test: \d+ test\(s\) failed|.*: all tests successful\.)$", re.M
+)
 sys.path.insert(0, str(ROOT / "tests"))
 from offscreen import ensure_offscreen  # noqa: E402
 from peer import identify, terminate_tree  # noqa: E402
 from skips import skipped  # noqa: E402
+from test_compat import find_msys_bin  # noqa: E402
 
 
 def prepare_area(build: Path) -> tuple[Path, Path]:
@@ -98,30 +103,56 @@ def run_suite(
         "passed_cases": text.count("Test successful."),
         "last_test": (re.findall(r"^Running test: (.*)$", text, re.M) or [""])[-1],
         "failed_cases": re.findall(r"^Was testing: (.*)$", text, re.M),
+        # --stop-first では途中で止めるため、判定しない
+        "finished": args.stop_first or bool(FINISHED.search(text)),
     }
+
+
+def is_regression(result: dict, known: dict | None) -> bool:
+    """既知の失敗では説明できない結果かを返す。known は、そのスイートの既知の失敗 (無ければ None)。"""
+    if result["status"] == "pass":
+        return not result["finished"]
+    if not known or set(result["failed_cases"]) - set(known["cases"]):
+        return True
+    if result["status"] == "timeout":
+        return known["status"] != "timeout"
+    return not result["finished"]
+
+
+def describe_regression(result: dict, known: dict | None) -> object:
+    """回帰した検査の名前を返す。名前が分からないときは、最後に始めた検査を示す。"""
+    known_cases = known["cases"] if known else {}
+    new_cases = [c for c in result["failed_cases"] if c not in known_cases]
+    if new_cases or result["finished"]:
+        return new_cases or result["last_test"]
+    return f"途中で終わった (最後の検査: {result['last_test'] or 'なし'})"
+
+
+def print_improvements(result: dict, known: dict) -> None:
+    """既知の失敗のうち、成功するようになったものを知らせる。途中で終わったスイートでは分からない。"""
+    if result["status"] == "pass":
+        print(f"IMPROVED  {result['suite']}: 既知の失敗が解消している")
+    elif result["status"] == "fail" and result["finished"]:
+        fixed = [c for c in known["cases"] if c not in result["failed_cases"]]
+        if fixed:
+            print(f"IMPROVED  {result['suite']}: 失敗しなくなった {fixed}")
 
 
 def compare_expected(results: list[dict], path: Path) -> int:
     """既知の失敗と突き合わせ、新しく壊れたものだけを失敗とみなす。"""
-    expected = json.loads(path.read_text(encoding="utf-8"))["suites"]
+    expected = json.loads(path.read_text(encoding="utf-8"))
     bad = 0
     for r in results:
-        known = expected.get(r["suite"])
-        if r["status"] in ("pass", "skip"):
-            if known:
-                print(f"IMPROVED  {r['suite']}: 既知の失敗が解消している")
-            continue
-        known_cases = set(known["cases"]) if known else set()
-        new_cases = [c for c in r["failed_cases"] if c not in known_cases]
-        if (
-            not known
-            or new_cases
-            or (r["status"] == "timeout" and known["status"] != "timeout")
-        ):
+        name, known = r["suite"], expected["suites"].get(r["suite"])
+        if r["status"] == "skip":
+            if name not in expected["skips"]:
+                bad += 1
+                print(f"REGRESSED {name} (skip): 飛ばしてよい検査の一覧に無い")
+        elif is_regression(r, known):
             bad += 1
-            print(
-                f"REGRESSED {r['suite']} ({r['status']}): {new_cases or r['last_test']}"
-            )
+            print(f"REGRESSED {name} ({r['status']}): {describe_regression(r, known)}")
+        elif known:
+            print_improvements(r, known)
     print(f"新規の失敗: {bad}")
     return 1 if bad else 0
 
@@ -174,7 +205,11 @@ def main() -> int:
             str(build / "bin"),
             str(build / "bin" / "ztst_helpers"),
             str(coreutils),
-            *map(without_spaces, env["PATH"].split(os.pathsep)),
+            # C02cond の準備は chgrp を使う。呼び出し元の PATH に無くても、すべての検査を動かす
+            *map(
+                without_spaces,
+                [*env["PATH"].split(os.pathsep), str(find_msys_bin())],
+            ),
         ]
     )
     env["ZTST_exe"] = "../Src/zsh"

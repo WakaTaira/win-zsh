@@ -434,6 +434,19 @@ wait $pid; write_atomically f fail; print $?; head -n 1 f; print -l *.new.*(N)
     check(r.run(script).split(), ["1", "30"])
 
 
+def test_windows_terminal(r: Recipe) -> None:
+    """今のフォルダが \\ 区切りで届き、終了コードはコマンドを実行した後にだけ付くこと。ほかの端末では何も出さないこと。"""
+    script = """
+[[ -n $precmd_functions ]] || { print none; exit }
+cd C:/Windows/System32; $precmd_functions; $preexec_functions; (exit 3); $precmd_functions; $precmd_functions
+"""
+    prompt = '\x1b]9;9;"C:\\Windows\\System32"\x1b\\\x1b]133;A\x1b\\'
+    ran = "\x1b]133;C\x1b\\\x1b]133;D;3\x1b\\"
+    check(r.run(script, WT_SESSION="x", TERM_PROGRAM=""), prompt + ran + prompt * 2)
+    check(r.run(script, WT_SESSION="", TERM_PROGRAM=""), "none\n")
+    check(r.run(script, WT_SESSION="x", TERM_PROGRAM="vscode"), "none\n")
+
+
 def test_startup_trace(r: Recipe) -> None:
     # 最初のプロンプトの前に動くものも、2 回目の実行で前回の記録が混ざらないことも確かめる
     r.write(".zshrc", "cmd.exe /d /c rem\nprecmd() { cmd.exe /d /c rem; exit }\n")
@@ -484,6 +497,23 @@ text=$(_p9k_dump_instant_prompt); print -r -- $text | grep -c stty
 eval $text; cd /; eval $text; [[ C: == (/|[A-Za-z]:/)* ]] || print no
 """
     check(r.run(script).split(), ["0", "ok", "ok", "no"])
+
+
+def test_p10k_gitstatus(r: Recipe) -> None:
+    """付属の設定が変数を消した後に読み込めば、関数の中からでも効くこと。"""
+    unset = "() { emulate -L zsh -o extended_glob; unset -m 'POWERLEVEL9K_*' }"
+    script = (
+        f"{unset}; () {{ . ./{r.name}.zsh }}; print $POWERLEVEL9K_DISABLE_GITSTATUS"
+    )
+    check(r.run(script), "true\n")
+
+
+def test_zinit_bin_dir(r: Recipe) -> None:
+    """どのドライブでも /c/... の形になり、同じフォルダを指すこと。/ で始まるパスでは何もしないこと。"""
+    recipe = f"unset ZINIT; . ./{r.name}.zsh; print -r -- $ZINIT[BIN_DIR]"
+    script = f"""ZINIT_HOME=D:/a/b; {recipe}; ZINIT_HOME=/c/a; {recipe}
+ZINIT_HOME=$PWD; {recipe} >/dev/null; [[ $ZINIT[BIN_DIR] == /?/* && $ZINIT[BIN_DIR] -ef $PWD ]] && print same"""
+    check(r.run(script), "/d/a/b\n\nsame\n")
 
 
 def test_trace(r: Recipe) -> None:

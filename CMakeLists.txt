@@ -16,6 +16,7 @@ set(SHARE_FN_DIR "${CMAKE_BINARY_DIR}/share/zsh/functions")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+include(cmake/windres.cmake)
 include(cmake/pcre2.cmake)
 set(GEN_EXCLUDES)
 if(NOT WINZSH_HAVE_PCRE2)
@@ -50,7 +51,6 @@ target_compile_options(winzsh_shim PRIVATE -O2 -funsigned-char -Wall -Wextra -Wn
 set(WINZSH_RES_DIR "${CMAKE_SOURCE_DIR}/win32/res")
 add_executable(zsh ${ZSH_GENERATED_SOURCES} "${ZSH_UPSTREAM_DIR}/Src/zsh.rc" "${WINZSH_RES_DIR}/manifest.rc")
 set_source_files_properties("${WINZSH_RES_DIR}/manifest.rc" PROPERTIES
-    INCLUDE_DIRECTORIES "${WINZSH_RES_DIR}"
     OBJECT_DEPENDS "${WINZSH_RES_DIR}/zsh.manifest")
 
 target_include_directories(zsh BEFORE PRIVATE

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PCRE2 の取得 (cmake/pcre2.cmake) と、配布用の zip の作成 (scripts/package.ps1) を検査する。
+"""PCRE2 の取得 (cmake/pcre2.cmake)、リソースの変換 (cmake/windres.cmake)、ビルドと配布と設置の台本 (scripts/) を検査する。
 
 PCRE2 の取得は、pcre2.cmake の写しだけを読み込む小さなプロジェクトで試す。外部のネットワークには接続しない。
 
@@ -35,6 +35,13 @@ project(pcre2_test C)
 include(pcre2.cmake)
 message(STATUS "pcre=${WINZSH_HAVE_PCRE2}")
 """
+# zsh と同じく、.rc を持つ実行ファイルに、絶対パスのインクルードの指定を付ける
+RESOURCE_PROJECT = """cmake_minimum_required(VERSION 3.20)
+project(resource_test C)
+include(windres.cmake)
+add_executable(sample main.c sample.rc)
+target_include_directories(sample PRIVATE "${CMAKE_SOURCE_DIR}/include")
+"""
 
 
 def check(actual: object, expected: object) -> None:
@@ -46,6 +53,31 @@ def cached(name: str) -> str:
     """検査対象をビルドしたときの CMake の設定を返す。"""
     text = (BUILD / "CMakeCache.txt").read_text("utf-8")
     return re.search(rf"^{name}:\w+=(.*)$", text, re.M)[1]
+
+
+def cmake(folder: Path, *args: str, **env: str) -> str:
+    """folder で cmake を実行し、表示を返す。"""
+    done = subprocess.run(
+        [cached("CMAKE_COMMAND"), *args],
+        cwd=folder,
+        env=os.environ | env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        creationflags=NO_WINDOW,
+    )
+    assert done.returncode == 0, done.stdout
+    return done.stdout
+
+
+def configure_options() -> list[str]:
+    """検査対象と同じコンパイラと ninja で、out フォルダに構成するための指定。"""
+    names = ("CMAKE_MAKE_PROGRAM", "CMAKE_C_COMPILER")
+    tools = [f"-D{name}={cached(name)}" for name in names]
+    return ["-G", "Ninja", "-S", ".", "-B", "out", *tools]
 
 
 class Project:
@@ -64,24 +96,8 @@ class Project:
 
     def configure(self, **env: str) -> str:
         """構成を行い、表示を返す。警告は途中で折り返されるため、空白を取り除く。"""
-        tools = [
-            f"-D{name}={cached(name)}"
-            for name in ("CMAKE_MAKE_PROGRAM", "CMAKE_C_COMPILER")
-        ]
-        done = subprocess.run(
-            [cached("CMAKE_COMMAND"), "-G", "Ninja", "-S", ".", "-B", "out", *tools],
-            cwd=self.root,
-            env=os.environ | {"NO_PROXY": "127.0.0.1"} | env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            creationflags=NO_WINDOW,
-        )
-        assert done.returncode == 0, done.stdout
-        return re.sub(r"\s+", "", done.stdout)
+        shown = cmake(self.root, *configure_options(), NO_PROXY="127.0.0.1", **env)
+        return re.sub(r"\s+", "", shown)
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -133,6 +149,72 @@ def broken_archive_is_explained(exe: Path) -> None:
         check(project.archive.read_text("utf-8"), "broken")
 
 
+def resource_in_folder_with_space(exe: Path) -> None:
+    """フォルダの名前に空白があっても、リソースを変換して組み込めること。"""
+    with work_dir() as work:
+        folder = Path(work, "sp ace")
+        (folder / "include").mkdir(parents=True)
+        shutil.copy(ROOT / "cmake" / "windres.cmake", folder)
+        (folder / "CMakeLists.txt").write_text(RESOURCE_PROJECT, "utf-8")
+        (folder / "main.c").write_text("int main(void) { return 0; }\n")
+        # zsh.rc と manifest.rc のように、同じフォルダのファイルを名前だけで指す
+        (folder / "sample.rc").write_text('1 10 "sample.txt"\n')
+        (folder / "sample.txt").write_text("resource sample text")
+        cmake(folder, *configure_options())
+        cmake(folder, "--build", "out")
+        built = (folder / "out" / "sample.exe").read_bytes()
+        check(b"resource sample text" in built, True)
+
+
+def fake_cmake(folder: Path) -> dict[str, str]:
+    """受け取った引数を表示して失敗する cmake.exe を作り、それを先に見つける環境変数を返す。"""
+    source = folder / "cmake.c"
+    source.write_text(
+        "#include <stdio.h>\n"
+        "int main(int c, char **v) { while (*++v) puts(*v); return 1; }\n"
+    )
+    compiler = cached("CMAKE_C_COMPILER")
+    folders = [str(folder), str(Path(compiler).parent)]
+    folders += [str(Path(cached("CMAKE_MAKE_PROGRAM")).parent), os.environ["PATH"]]
+    env = os.environ | {"PATH": os.pathsep.join(folders)}
+    command = [compiler, str(source), "-o", str(folder / "cmake.exe")]
+    subprocess.run(command, env=env, check=True, creationflags=NO_WINDOW)
+    return env
+
+
+def build_options_reach_cmake(exe: Path) -> None:
+    """build.ps1 に付けた -D の指定が、コロンや小数点を含んでいても、書いたまま cmake に届くこと。"""
+    script = str(ROOT / "scripts" / "build.ps1")
+    options = ["-DA=OFF", "-DB=C:/x y/z", "-DC:STRING=ab", "-DD=1.5", "-DE="]
+    quoted = " ".join(f"'{option}'" for option in options)
+    bare = "-DA=OFF -DB=C:/x/z -DC:STRING=ab -DD=1.5 -DE="
+    with work_dir() as work:
+        env = fake_cmake(Path(work))
+        # 本物の upstream/zsh の状態を調べる処理を通らないよう、本家の代わりのフォルダを渡す
+        (Path(work) / "Src").mkdir()
+        (Path(work) / "Src" / "zsh.h").touch()
+        where = ["-ZshRoot", work, "-BuildDir", str(Path(work, "out"))]
+        inside = f"& '{script}' -ZshRoot '{work}' -BuildDir '{where[3]}'"
+        for command, expected in (
+            (["-File", script, *options, *where], options),
+            (["-Command", f"{inside} {quoted}"], options),
+            (["-Command", f"{inside} {bare}"], bare.split()),
+            (["-File", script, *where, "typo"], []),
+        ):
+            done = subprocess.run(
+                ["pwsh", "-NoProfile", *command],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                creationflags=NO_WINDOW,
+            )
+            _, _, passed = done.stdout.partition("-DZSH_UPSTREAM_DIR=")
+            check((done.returncode != 0, passed.splitlines()[1:]), (True, expected))
+
+
 @contextlib.contextmanager
 def build_folder(program: Path) -> Iterator[Path]:
     """program を zsh.exe とするビルドフォルダの模型を build/ の中に作る。"""
@@ -148,17 +230,21 @@ def build_folder(program: Path) -> Iterator[Path]:
         until(lambda: remove_tree(str(folder)), f"{folder} を使うプロセスの終了")
 
 
-def package(folder: Path) -> tuple[int, Path]:
-    script = str(ROOT / "scripts" / "package.ps1")
-    options = ["-Version", "test", "-BuildDir", str(folder.relative_to(ROOT))]
+def run_script(name: str, *options: str) -> int:
+    """scripts/ の台本を実行し、終了コードを返す。"""
     done = subprocess.run(
-        ["pwsh", "-NoProfile", "-File", script, *options],
+        ["pwsh", "-NoProfile", "-File", str(ROOT / "scripts" / name), *options],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=60,
         creationflags=NO_WINDOW,
     )
-    return done.returncode, folder / "win-zsh-test-x64.zip"
+    return done.returncode
+
+
+def package(folder: Path) -> tuple[int, Path]:
+    code = run_script("package.ps1", "-Version", "test", "-BuildDir", str(folder))
+    return code, folder / "win-zsh-test-x64.zip"
 
 
 def package_requires_working_pcre(exe: Path) -> None:
@@ -177,11 +263,52 @@ def package_requires_working_pcre(exe: Path) -> None:
         check((code != 0, result.exists()), (True, False))
 
 
+def content(path: Path) -> str | None:
+    """ファイルの中身を返す。無ければ None を返す。"""
+    return path.read_text() if path.exists() else None
+
+
+def failed_install_keeps_zsh(exe: Path) -> None:
+    """写す元が無い、または写せないときに、設置済みの zsh.exe が元のまま残ること。"""
+    with build_folder(exe) as folder, work_dir() as prefix:
+        installed = Path(prefix, "bin", "zsh.exe")
+        installed.parent.mkdir()
+        installed.write_text("current")
+        for _ in range(2):
+            code = run_script(
+                "install.ps1", "-Prefix", prefix, "-BuildDir", "build-none"
+            )
+            check((code != 0, content(installed)), (True, "current"))
+        # 写す先と同じ名前のフォルダを置き、写す途中で失敗させる
+        Path(prefix, "bin", "zsh.exe.new", "zsh.exe").mkdir(parents=True)
+        code = run_script("install.ps1", "-Prefix", prefix, "-BuildDir", str(folder))
+        check((code != 0, content(installed)), (True, "current"))
+
+
+def install_retires_old_zsh(exe: Path) -> None:
+    """絶対パスのビルドから設置でき、今の zsh.exe だけが退避され、前回までの退避分は消えること。"""
+    with build_folder(exe) as folder, work_dir() as prefix:
+        bin_dir = Path(prefix, "bin")
+        bin_dir.mkdir()
+        (bin_dir / "zsh.exe").write_text("current")
+        (bin_dir / "zsh.exe.old-20000101000000").write_text("previous")
+        code = run_script("install.ps1", "-Prefix", prefix, "-BuildDir", str(folder))
+        check(code, 0)
+        old = [p.read_text() for p in bin_dir.glob("zsh.exe.old-*")]
+        check((old, len(list(bin_dir.iterdir()))), (["current"], 2))
+        check((bin_dir / "zsh.exe").read_bytes(), exe.read_bytes())
+        check(Path(prefix, "share/zsh/functions/_sample").exists(), True)
+
+
 CHECKS = (
     stalled_download_ends,
     broken_download_is_not_kept,
     broken_archive_is_explained,
+    resource_in_folder_with_space,
+    build_options_reach_cmake,
     package_requires_working_pcre,
+    failed_install_keeps_zsh,
+    install_retires_old_zsh,
 )
 
 

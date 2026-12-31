@@ -1,5 +1,9 @@
 {
-  "説明": "Windows の制約により失敗することが分かっている検査。cases は 検査名 → 理由。run_tests.py --check が参照する",
+  "説明": "Windows の制約により失敗することが分かっている検査。cases は 検査名 → 理由。skips は、飛ばしてよいスイートと理由。run_tests.py --check が参照する",
+  "skips": {
+    "P01privileged": "特権ユーザーで動かす検査。Windows に対応するものが無い",
+    "V11db_gdbm": "zsh/db/gdbm は組み込んでいない"
+  },
   "suites": {
     "A01grammar": {
       "status": "fail",
@@ -25,7 +29,6 @@
         "-g cond": "setgid ビットが無い",
         "-k cond": "sticky ビットが無い",
         "-u cond": "setuid ビットが無い",
-        "-p cond": "ファイルシステム上に FIFO を作れない",
         "-r cond": "chmod a-r による読み取り禁止を表現していない (Windows では ACL)"
       }
     },

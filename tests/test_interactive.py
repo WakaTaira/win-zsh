@@ -513,25 +513,32 @@ def test_tmout_logs_out(s: Session) -> None:
     assert s.exit_code(10) == 14, "TMOUT でログアウトしない"
 
 
+def check_hidden(s: Session, typed: str) -> None:
+    """直前の enter() からここまでの画面に、打った文字が出ていないことを確かめる。"""
+    if typed in s.text():
+        raise AssertionError(f"隠したはずの入力が画面に出た: {s.text()[-300:]!r}")
+
+
 def test_stty_controls_echo(s: Session) -> None:
     """stty -echo が、サブシェルからでも、続く read と外部プログラムの入力を隠すこと。"""
     enter(s, "stty -echo; print A${:-1}; read x; stty echo; print got=${#x}", r"A1")
     s.send("hidden1\r")
     expect(s, r"got=7")
+    check_hidden(s, "hidden1")
     line = "saved=$(stty -g); (stty -echo); print A${:-2}; read x; stty $saved"
     enter(s, line + "; print got=${#x}", r"A2")
     s.send("hidden2\r")
     expect(s, r"got=7")
+    check_hidden(s, "hidden2")
     python = Path(sys.executable).as_posix()
     enter(s, f"stty -echo; {python} -c 'print(len(input(chr(62))))'; stty echo", r"\n>")
     s.send("hidden3\r")
     # 古い conhost は、隠した入力の改行を表示しない
     expect(s, r"[\n>]7")
+    check_hidden(s, "hidden3")
     enter(s, "stty | grep echo; print shown=$?; read x", r"shown=1")
     s.send("visible\r")
     expect(s, r"visible")
-    if "hidden" in s.text():
-        raise AssertionError("隠したはずの入力が画面に出た")
 
 
 def test_stty_in_environment(s: Session) -> None:
@@ -539,8 +546,7 @@ def test_stty_in_environment(s: Session) -> None:
     enter(s, 'STTY=-echo zsh -fc "print A\\${:-3}; read x; print got=\\$#x"', r"A3")
     s.send("hidden\r")
     expect(s, r"got=6")
-    if "hidden" in s.text():
-        raise AssertionError("STTY=-echo が効かず、入力が画面に出た")
+    check_hidden(s, "hidden")
     run(s, "stty | grep -c -- -echo", r"\n0")
 
 
@@ -558,10 +564,12 @@ def test_stty_in_zpty(s: Session) -> None:
         "zpty -w p 'stty intr ^X cols 33; stty -a | tr -d \"\\n\"; print'; print sent",
         r"\nsent",
     )
+    # 打った行の表示には一致しないよう、判定は終了コードの数字で受け取る
     run(
         s,
-        "zpty -r -m p o '*columns*intr*'; print -r -- ${(M)o:#*columns 33*intr = ^X*}",
-        r"columns 33",
+        "zpty -r -m p o '*columns*intr = *;*'; "
+        "[[ $o = *'columns 33;'*'intr = ^X;'* ]]; print ok=$?",
+        r"\nok=0",
     )
     run(s, "zpty -d p; print done", r"\ndone")
 
@@ -783,15 +791,17 @@ def test_eof_in_read(s: Session) -> None:
 
 
 def test_ctrl_c_discards_partial_line_of_read(s: Session) -> None:
-    s.send("read x; print NOT_REACHED\r")
+    # 打った行の表示とは違う文字が、実行したときだけ出るようにする
+    s.send("read x; print NOT_${:-REACHED}\r")
     time.sleep(0.4)
     s.send("half")
     time.sleep(0.3)
     s.mark()
     s.send("\x03")
     expect(s, PROMPT)
+    assert "NOT_REACHED" not in s.text(), s.text()
     run(s, "print -r -- 'clean line'", r"\nclean line")
-    assert "NOT_REACHED\n" not in s.text()
+    assert "NOT_REACHED" not in s.text(), s.text()
 
 
 def test_large_paste_to_read(s: Session) -> None:

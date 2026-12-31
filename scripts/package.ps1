@@ -7,7 +7,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$source = Join-Path $root $BuildDir
+# 絶対パスが渡された場合はそのまま使う
+$source = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $BuildDir))
 $stage = Join-Path $source "package"
 $zip = Join-Path $source "win-zsh-$Version-x64.zip"
 # GPL の補完関数。本家の LICENCE が認めるとおり、配布物からは除く
@@ -31,7 +32,7 @@ New-Item -ItemType Directory -Force $bin, $functions | Out-Null
 Copy-Item $zsh $bin
 Copy-Item (Join-Path $source "share\zsh\functions\*") $functions -Recurse -Exclude ($gplFunctions + ".staged_stamp")
 Copy-Item (Join-Path $root "LICENSE") $stage
-Copy-Item (Join-Path $root $ZshRoot "LICENCE") (Join-Path $stage "LICENSE-zsh")
+Copy-Item ([IO.Path]::Combine($root, $ZshRoot, "LICENCE")) (Join-Path $stage "LICENSE-zsh")
 # 組み込んだライブラリのライセンス。CMake の構成時に置かれる (cmake/pcre2.cmake)
 Copy-Item $pcreLicense $stage
 

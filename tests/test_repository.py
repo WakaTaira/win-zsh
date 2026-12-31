@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""文書の番号や本数と、スクリプトの書き方が、実際のファイルと食い違っていないことを確かめる。
+"""文書の番号や本数、スクリプトの書き方、パッチと公式テストを扱う台本を確かめる。zsh は動かさない。
 
 使い方:
     python tests/test_repository.py [-k 部分一致]
@@ -9,11 +9,19 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import io
+import json
 import re
 import sys
 from pathlib import Path
 
+import repository_sync
+from test_compat import report
+
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import run_tests  # noqa: E402
 
 
 def check(actual: object, expected: object) -> None:
@@ -72,6 +80,61 @@ def test_python_version() -> None:
             ast.parse(source, feature_version=(3, minor))
             lines = new_fstring_syntax(source) if minor < 12 else []
             check((path.name, lines), (path.name, []))
+
+
+def ztst_result(suite: str, status: str, finished: bool, *failed: str) -> dict:
+    names = ("suite", "status", "finished", "failed_cases", "last_test")
+    return dict(zip(names, (suite, status, finished, list(failed), "last")))
+
+
+def test_official_suite_comparison() -> None:
+    """公式テストの判定が、途中で終わったスイートと、一覧に無い失敗・スキップを見逃さないこと。"""
+    known, new = "D02glob", "A04redirect"
+    listed = json.loads(read("tests/expected_failures.json"))["suites"][known]["cases"]
+    accepted = [
+        ztst_result(new, "pass", True),
+        ztst_result(known, "fail", True, *listed),
+        ztst_result("P01privileged", "skip", False),
+    ]
+    refused = [
+        ztst_result(new, "pass", False),
+        ztst_result(new, "fail", True, "a"),
+        ztst_result(new, "skip", False),
+        ztst_result(known, "fail", False),
+        ztst_result(known, "fail", False, *listed),
+        ztst_result(known, "fail", True, *listed, "a"),
+        ztst_result(known, "timeout", False, *listed),
+    ]
+    path = ROOT / "tests" / "expected_failures.json"
+    for expected, results in ((0, accepted), (1, refused)):
+        for result in results:
+            with contextlib.redirect_stdout(io.StringIO()):
+                actual = run_tests.compare_expected([result], path)
+            check((result, actual), (result, expected))
+
+
+def test_known_failures_must_complete() -> None:
+    """既知の失敗に載せた台本でも、時間切れと異常終了は見逃さないこと。"""
+    known = {"listed": "理由"}
+    cases = [
+        ("listed", "b", True, False),
+        ("listed", "b", False, True),
+        ("new", "b", True, True),
+        ("new", "a", True, False),
+    ]
+    for name, actual, completed, expected in cases:
+        with contextlib.redirect_stdout(io.StringIO()):
+            failed = report(name, "a", actual, completed, known)
+        check((name, actual, completed, failed), (name, actual, completed, expected))
+
+
+def test_sync_upstream() -> None:
+    """本家の追従の台本 (tests/repository_sync.py)。"""
+    for part in repository_sync.CHECKS:
+        try:
+            part()
+        except (AssertionError, SystemExit) as err:
+            raise AssertionError(f"{part.__name__}: {err}") from None
 
 
 def main() -> int:

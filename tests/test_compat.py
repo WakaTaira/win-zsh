@@ -3,6 +3,7 @@
 
 台本は tests/compat/<名前>.zsh、期待する出力は同じ場所の <名前>.out に置く。
 未対応の項目は tests/compat/known_failures.json に理由を記し、解消したら IMPROVED と表示する。
+そこに載せた台本は、出力の違いを調べない。動いている機能を一緒に載せないよう、台本を小さく分ける。
 台本が使う sed や awk は、git と同じ場所にある MSYS2 製のものを使う。
 
 使い方:
@@ -63,8 +64,8 @@ def decode(raw: bytes) -> str:
     return raw.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
-def run_case(exe: Path, case: Path, msys: Path) -> str:
-    """台本を空の作業フォルダで実行し、標準出力と標準エラー出力を合わせて返す。"""
+def run_case(exe: Path, case: Path, msys: Path) -> tuple[str, bool]:
+    """台本を空の作業フォルダで実行する。標準出力と標準エラー出力を合わせたものと、終了コード 0 で終わったかを返す。"""
     work = Path(tempfile.mkdtemp(prefix="winzsh-compat-"))
     out = work.with_suffix(".log")
     try:
@@ -83,8 +84,8 @@ def run_case(exe: Path, case: Path, msys: Path) -> str:
                 proc.wait(TIMEOUT)
             except subprocess.TimeoutExpired:
                 terminate_tree(identify(proc.pid))
-                return "TIMEOUT\n"
-        return decode(out.read_bytes())
+                return "TIMEOUT\n", False
+        return decode(out.read_bytes()), proc.returncode == 0
     finally:
         shutil.rmtree(work, ignore_errors=True)
         try:
@@ -105,12 +106,17 @@ def record_case(case: Path) -> str:
     return decode(done.stdout)
 
 
-def report(name: str, expected: str, actual: str, known: dict[str, str]) -> bool:
-    """結果を 1 件表示し、新規の失敗であれば True を返す。"""
+def report(
+    name: str, expected: str, actual: str, completed: bool, known: dict[str, str]
+) -> bool:
+    """結果を 1 件表示し、新規の失敗であれば True を返す。
+
+    既知の失敗でも、時間切れや異常終了は別の問題なので、新規の失敗とする。
+    """
     if actual == expected:
         print(f"{'IMPROVED' if name in known else 'PASS'} {name}")
         return False
-    if name in known:
+    if name in known and completed:
         print(f"KNOWN {name}: {known[name]}")
         return False
     print(f"FAIL {name}")
@@ -148,9 +154,9 @@ def main() -> int:
         known = json.loads(KNOWN.read_text("utf-8"))
         outputs = pool.map(lambda c: run_case(exe, c, msys), cases)
         failed = 0
-        for case, actual in zip(cases, outputs):
+        for case, (actual, completed) in zip(cases, outputs):
             expected = case.with_suffix(".out").read_text("utf-8")
-            failed += report(case.stem, expected, actual, known)
+            failed += report(case.stem, expected, actual, completed, known)
     print(f"失敗 {failed} 件 / 全 {len(cases)} 件")
     return 1 if failed else 0
 

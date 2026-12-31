@@ -30,6 +30,7 @@ from types import ModuleType
 
 import soak
 import test_compat
+import windows_basics
 import windows_broker
 import windows_build
 import windows_clipboard
@@ -102,6 +103,26 @@ def test_native_arguments(exe: Path) -> None:
         script.write_text(f'$PY -X utf8 -c "$SHOW" {quoted}\n', "utf-8", newline="\n")
         done = zsh(exe, "-f", script.as_posix(), SHOW=SHOW_ARGS)
     check(json.loads(done.stdout), args)
+
+
+def test_batch_arguments(exe: Path) -> None:
+    """記号を含む引数が .cmd の %* へ書いたまま届き、cmd.exe のコマンドや変数として解釈されないこと。"""
+    args = ["", "x y", "a&echo b", "a|more", "a>out", "a<in", "^", "a^b", "!x!"]
+    args += ["%USERNAME%", "a%b", '"q"', 'a" & echo "b', "(p)", "c:\\d\\", "a b\\"]
+    args += ["日本 語", "a;b", "a,b", "a=b", "plain"]
+    body = f"""./show.cmd {" ".join(map(shlex.quote, args))}
+./show.cmd $'a\\nb' 2>/dev/null; print -r -- "[$?]"; print -r -- *"""
+    with work_dir() as work:
+        Path(work, "show.cmd").write_text('@"%PY%" show.py %*\r\n', newline="")
+        # 結果は ASCII だけで返る。cmd.exe のコードページに左右されない
+        Path(work, "show.py").write_text(
+            "import json, sys; print(json.dumps(sys.argv[1:]))"
+        )
+        done = zsh(exe, "-fc", f"cd {shlex.quote(Path(work).as_posix())}\n{body}")
+    shown, *rest = done.stdout.splitlines()
+    check(json.loads(shown), args)
+    # 改行は cmd.exe に渡せないため、実行せずに断る。引数の記号で、ファイルが作られることもない
+    check(rest, ["[127]", "show.cmd show.py"])
 
 
 def test_cmd_prompt_is_not_inherited(exe: Path) -> None:
@@ -1003,6 +1024,14 @@ def run_script(module: ModuleType, exe: Path) -> None:
         creationflags=NO_WINDOW,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+    for line in done.stdout.splitlines():
+        if line.startswith("SKIP"):
+            print(line)
+
+
+def test_basic_features(exe: Path) -> None:
+    """デバイス、ネットワーク上のパス、シバン、FD の引き継ぎ (tests/windows_basics.py)。"""
+    run_script(windows_basics, exe)
 
 
 def test_folder_watch(exe: Path) -> None:
@@ -1880,7 +1909,7 @@ print -r -- $(<a) *"""
 
 
 def test_build_scripts(exe: Path) -> None:
-    """PCRE2 の取得と、配布用の zip の作成 (tests/windows_build.py)。"""
+    """PCRE2 の取得、リソースの変換、cmake への指定、配布用の zip の作成、設置 (tests/windows_build.py)。"""
     for part in windows_build.CHECKS:
         run_part(part, exe)
 
