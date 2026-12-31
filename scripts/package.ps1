@@ -54,6 +54,8 @@ Copy-Item (Join-Path $root "LICENSE") $stage
 Copy-Item ([IO.Path]::Combine($root, $ZshRoot, "LICENCE")) (Join-Path $stage "LICENSE-zsh")
 # 組み込んだライブラリのライセンス。CMake の構成時に置かれる (cmake/pcre2.cmake)
 Copy-Item $pcreLicense $stage
+# 文字の幅と種類の表 (win32/src/unicode_table.h) の元になったデータのライセンス
+Copy-Item ([IO.Path]::Combine($root, "win32", "src", "LICENSE-unicode")) $stage
 
 # 除外し損ねた GPL のファイルがあれば、配布物を作らない
 $left = Get-ChildItem $functions -File -Recurse | Select-String -Pattern "released under the GPL|GNU General Public License as" -List

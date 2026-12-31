@@ -263,7 +263,8 @@ def package_requires_working_pcre(exe: Path) -> None:
             f"share/zsh/{n}"
             for n in ("functions/compinit", "help/cd", "scripts/newuser")
         }
-        check(({"bin/zsh.exe", "LICENSE-pcre2"} | shared) - names, set())
+        licenses = {"LICENSE", "LICENSE-zsh", "LICENSE-pcre2", "LICENSE-unicode"}
+        check(({"bin/zsh.exe"} | licenses | shared) - names, set())
     # 古い zsh.exe の代わりに、zmodload を実行できず失敗を返すプログラムを置く
     with build_folder(
         Path(os.environ["SystemRoot"], "System32", "where.exe")
