@@ -120,15 +120,17 @@ set_target_properties(chmod PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_
 target_compile_options(chmod PRIVATE -O2 -municode)
 target_link_options(chmod PRIVATE -municode)
 
-add_executable(grep "${CMAKE_SOURCE_DIR}/tests/ztst_grep.c" "${CMAKE_SOURCE_DIR}/win32/src/shim_regex.c")
+add_executable(grep "${CMAKE_SOURCE_DIR}/tests/ztst_grep.c")
 set_target_properties(grep PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/ztst_helpers")
 target_include_directories(grep PRIVATE "${WIN32_INCLUDE_DIR}")
 target_compile_options(grep PRIVATE -O2)
+target_link_libraries(grep PRIVATE winzsh_shim ws2_32 advapi32 ntdll)
 
-add_executable(sed "${CMAKE_SOURCE_DIR}/tests/ztst_sed.c" "${CMAKE_SOURCE_DIR}/win32/src/shim_regex.c")
+add_executable(sed "${CMAKE_SOURCE_DIR}/tests/ztst_sed.c")
 set_target_properties(sed PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/ztst_helpers")
 target_include_directories(sed PRIVATE "${WIN32_INCLUDE_DIR}")
 target_compile_options(sed PRIVATE -O2)
+target_link_libraries(sed PRIVATE winzsh_shim ws2_32 advapi32 ntdll)
 
 foreach(helper diff chmod grep sed)
     target_sources(${helper} PRIVATE "${CMAKE_SOURCE_DIR}/tests/ztst_noglob.c")

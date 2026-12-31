@@ -2471,6 +2471,15 @@ print -r -- ${+termcap[dc]} ${+termcap[ic]} ${+terminfo[ich1]} ${(V)terminfo[dch
     check(done.stdout, "0 0 0 ^[[P ^[[%p1%dP 1\n")
 
 
+def test_regex_extensions(exe: Path) -> None:
+    """glibc には無いが以前から =~ で使えた書き方が、引き続き使えること (Linux と同じ部分は shell_regex.zsh)。"""
+    script = r"""t() { [[ $1 =~ $2 ]] && print -r -- "$MATCH" || print no }
+t v12 '\d+'; t 12v '\D'; t $'a\tb' 'a\tb'; t $'a\nb' 'a\nb'; t a-_b '[a-z-_]+'
+t 漢字かなカナ '[ぁ-ん]+'; t カ '^[あ-ん]$'; t É '^[à-þ]$'; unsetopt case_match; t É '^[à-þ]$'"""
+    expected = ["12", "v", "a\tb", "a", "b", "a-_b", "かな", "no", "no", "É"]
+    check(zsh(exe, "-fc", script, LC_ALL="C.UTF-8").stdout.split("\n")[:-1], expected)
+
+
 def test_build_scripts(exe: Path) -> None:
     """PCRE2 の取得、リソースの変換、cmake への指定、配布用の zip の作成、設置 (tests/windows_build.py)。"""
     for part in windows_build.CHECKS:

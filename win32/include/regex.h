@@ -40,6 +40,7 @@ typedef struct {
 #define REG_ERANGE   11
 #define REG_ESPACE   12
 #define REG_BADRPT   13
+#define REG_ESIZE    15
 
 int wzsh_regcomp(regex_t *preg, const char *regex, int cflags);
 int wzsh_regexec(const regex_t *preg, const char *string, size_t nmatch, regmatch_t pmatch[], int eflags);
