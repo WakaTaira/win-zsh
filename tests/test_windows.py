@@ -1908,6 +1908,215 @@ print -r -- $(<a) *"""
         check(done.stdout.split(), ["True", "keep", "a"])
 
 
+def run_in(exe: Path, work: str, script: str, *args: str, **env: str) -> list[str]:
+    """work へ移って台本を実行し、標準出力と標準エラー出力の行を順に返す。"""
+    body = f"cd -- {shlex.quote(Path(work).as_posix())} || exit; {script}"
+    done = zsh(exe, "-fc", body, "zsh", *args, **env)
+    return done.stdout.splitlines() + done.stderr.splitlines()
+
+
+def test_modifiers_of_missing_paths(exe: Path) -> None:
+    r"""まだ無い C:\... のパスでも :A と :P がすぐに答えを返し、元の値も変わらないこと。"""
+    root = os.environ["SystemRoot"]
+    drive = Path(root).drive
+    cases = {
+        rf"{root}\nope.txt": Path(root, "nope.txt").as_posix(),
+        rf"{root}\nope\a\b": Path(root, "nope/a/b").as_posix(),
+        rf"{Path(root).as_posix()}/nope\a": Path(root, "nope/a").as_posix(),
+        rf"{drive}\nope\q": f"{drive}/nope/q",
+        rf"{drive}\nope\..\q": f"{drive}/q",
+        rf"/{drive[0].lower()}/nope/q": f"{drive}/nope/q",
+        r"\nope": "/nope",
+        r"\nope\a": "/nope/a",
+    }
+    script = "x=$1 y=($1); print -r -- ${x:A} ${y:A} $x $y"
+    for path, want in cases.items():
+        done = zsh(exe, "-fc", script, "zsh", path, timeout=10)
+        check(done.stdout.split(), [want, want, path, path])
+        if ".." not in path:
+            done = zsh(exe, "-fc", "x=$1; print -r -- ${x:P}", "zsh", path, timeout=10)
+            check(done.stdout.split(), [want])
+    script = "setopt chaselinks; HOME=$1; print -r -- $HOME"
+    done = zsh(exe, "-fc", script, "zsh", rf"{drive}\nope\q", timeout=10)
+    check(Path(done.stdout.strip()), Path(drive, "/nope/q"))
+
+
+def test_modifiers_keep_history_quotes(exe: Path) -> None:
+    r"""履歴の語の「\ 」は空白を表すため、まだ無いパスに :A を付けても '/' に変えないこと。"""
+    for modifier in ("A", "P"):
+        lines = f': C:/nope\\ dir/x\nprint -r -- "!:1:{modifier}"\n'
+        check(zsh_stdin(exe, lines).stdout.split("\n")[0], r"C:/nope\ dir/x")
+
+
+def test_modifiers_keep_history_backslashes(exe: Path) -> None:
+    r"""履歴の語の「\\\\」は 1 つの区切りを表すため、:A と :P を付けても、まだ無い部分で「\\」が減らないこと。"""
+    root = os.environ["SystemRoot"]
+    folder = Path(root).as_posix()
+    drive = Path(root).drive
+    cases = {
+        rf"{root}\nope.txt": rf"{folder}\nope.txt",
+        rf"{root}\nope\x": rf"{folder}\nope\x",
+        rf"{drive}\nope\x": rf"{drive}\nope\x",
+    }
+    for path, want in cases.items():
+        word = path.replace("\\", "\\\\")
+        for modifier in ("A", "P"):
+            # 引用符があってもなくても、「\\」は 1 つの「\」としてコマンドへ渡る
+            for use in (f"!:1:{modifier}", f'"!:1:{modifier}"'):
+                lines = f": {word}\nprint -r -- {use}\n"
+                got = zsh_stdin(exe, lines).stdout.split("\n")[0]
+                check((path, use, got), (path, use, want))
+
+
+def test_absolute_modifier_with_mixed_separators(exe: Path) -> None:
+    r"""「\」と「/」が混じったパスに「..」があっても、:a が正しい場所を返すこと。「..」が無ければ「\」は残る。"""
+    cases = {
+        r"C:/p\q/../r": "C:/p/r",
+        r"C:\p\q/../r": "C:/p/r",
+        r"C:\p\q\s/../..": "C:/p",
+        r"\\s\h\a/../b": "//s/h/b",
+        r"\\s\h/../b": "//s/h/b",
+        r"C:\p/q..\r": r"C:\p/q..\r",
+        r"C:\p\.../q": r"C:\p\.../q",
+        r"C:\p//q": r"C:\p/q",
+    }
+    script = "for x; do y=($x); print -r -- ${x:a} ${y:a} $x; done"
+    done = zsh(exe, "-fc", script, "zsh", *cases)
+    check(
+        done.stdout.splitlines(),
+        [f"{want} {want} {path}" for path, want in cases.items()],
+    )
+
+
+def test_network_path_modifiers(exe: Path) -> None:
+    """:a が //server/share を根として扱うこと。文字列だけを見るため、接続できなくてもよい。"""
+    cases = {
+        "//no-such.invalid/share/a/../b": "//no-such.invalid/share/b",
+        "//no-such.invalid/share/../../b": "//no-such.invalid/share/b",
+        "//no-such.invalid/share/../b": "//no-such.invalid/share/b",
+        "//no-such.invalid/share//a/./b/": "//no-such.invalid/share/a/b",
+        "//no-such.invalid/share": "//no-such.invalid/share",
+        "///a/b": "/a/b",
+        "/../b": "/b",
+        "/a/../../b": "/b",
+        "/..": "/",
+        "C:/../b": "C:/b",
+        "//": "/",
+    }
+    script = "for x; do print -r -- ${x:a}; done"
+    done = zsh(exe, "-fc", script, "zsh", *cases)
+    check(done.stdout.splitlines(), list(cases.values()))
+
+
+def test_modifiers_on_network_share(exe: Path) -> None:
+    """ネットワークのフォルダの中で、:a と :A が開けるパスを返すこと。まだ無いファイルでも同じ。"""
+    with work_dir() as work:
+        folder = Path(work).resolve().as_posix()
+        share = f"//localhost/{folder.replace(':', '$', 1)}"
+        if not os.path.exists(share):
+            print("SKIP test_modifiers_on_network_share: 管理用の共有が見えない")
+            return
+        Path(work, "lib.zsh").write_text("print loaded\n", newline="\n")
+        body = "source ${0:A:h}/lib.zsh; print -r -- ${0:A:h}\n"
+        Path(work, "main.zsh").write_text(body, newline="\n")
+        done = zsh(exe, "-f", f"{share}/main.zsh")
+        check(done.stdout.splitlines(), ["loaded", share])
+        script = """f=lib.zsh n=nope/x; print -r -- $PWD ${f:a} ${f:A} ${f:P} l*(:a) l*(:A)
+print -r -- ${n:a} ${n:A} ${n:P}"""
+        want = [" ".join([share] + [f"{share}/lib.zsh"] * 5)]
+        want += [" ".join([f"{share}/nope/x"] * 3)]
+        done = zsh(exe, "-fc", f"cd -- $S; {script}", S=share)
+        check(done.stdout.splitlines(), want)
+        missing = "//localhost/no-such-share/a/b"
+        done = zsh(exe, "-fc", "print -r -- ${S:A} ${S:P}", S=missing)
+        check(done.stdout.split(), [missing] * 2)
+        root = "/".join(share.split("/")[:4])
+        done = zsh(exe, "-fc", "print -r -- ${S:P}", S=f"{root}/../../..")
+        check(done.stdout.split(), [root])
+
+
+def test_cd_through_mounted_drive(exe: Path) -> None:
+    r"""CDPATH や変数が /c/... や C:\... の形でも、移動した先の $PWD は C:/... になること。"""
+    with work_dir() as work:
+        folder = Path(work).resolve()
+        mounted = f"/{folder.drive[0].lower()}{folder.as_posix()[2:]}"
+        names = ["plain", "日本", "あい", "メモ"]
+        for name in names:
+            Path(work, "top", name).mkdir(parents=True)
+        for name in names:
+            want = f"{folder.as_posix()}/top/{name}"
+            tries = [
+                "cd $M/top/$N",
+                "CDPATH=/c/no-such-dir:$M/top:/tmp; cd $N",
+                "cdpath=($W'\\top'); cd $N",
+                "setopt cdablevars; v=$M/top; cd v/$N",
+                "setopt cdablevars; v=$W'\\top\\'$N; cd v",
+                "setopt chaselinks; CDPATH=$M/top; cd $N",
+                "CDPATH=$M; pushd top/$N",
+                "cd $M/top/$N/no-such-dir 2>/dev/null; cd ./top/$N",
+            ]
+            for line in tries:
+                script = f"{line} >/dev/null; print -r -- $PWD"
+                got = run_in(exe, work, script, M=mounted, W=str(folder), N=name)
+                check((line, got), (line, [want]))
+            script = "cd $M/top/$N/no-such-dir"
+            got = run_in(exe, work, script, M=mounted, N=name)
+            error = "zsh:cd:1: no such file or directory: "
+            check(got, [f"{error}{want}/no-such-dir"])
+
+
+def test_autoload_backslash_path(exe: Path) -> None:
+    r"""autoload に C:\... の形のパスを渡しても、関数を読み込めること。無いパスで落ちないこと。"""
+    with work_dir() as work:
+        folder = Path(work).resolve()
+        Path(work, "ff").write_text("print loaded\n", newline="\n")
+        script = "autoload -Uz -- $F; ff; autoload -Uz -- $F; ff; print -r -- $functions_source[ff]"
+        done = zsh(exe, "-fc", script, F=rf"{folder}\ff")
+        check(done.stdout.splitlines(), ["loaded"] * 2 + [f"{folder.as_posix()}/ff"])
+    for path in (r"C:\nope\ff", r"\ff"):
+        done = zsh(exe, "-fc", "autoload -Uz -- $F; print $?", F=path)
+        check(done.stdout.split(), ["0"])
+
+
+def test_command_output_keeps_lone_cr(exe: Path) -> None:
+    r"""コマンドの出力の CR LF は LF にするが、LF を伴わない CR は残すこと。"""
+    script = r"""printf 'f\r' > f
+CR=$(printf '\r'); line=$'hello\r'; print -r -- ${(qqqq)${line%$CR}}
+for x in "$(printf 'a\r')" "$(printf 'a\r\r\n')" "`printf '\r'`" "$(<f)" "$(printf 'a\r\nb\r\n')" "$(cmd.exe /c echo hi)"; do
+print -r -- ${(qqqq)x}; done"""
+    want = [r"$'hello'", r"$'a\r'", r"$'a\r'", r"$'\r'", r"$'f\r'", r"$'a\nb'", "$'hi'"]
+    with work_dir() as work:
+        check(run_in(exe, work, script), want)
+
+
+def test_zcompile_of_crlf_files(exe: Path) -> None:
+    """CR LF の台本や関数を zcompile しても、そのまま読み込んだときと同じ結果になること。"""
+    files = {
+        "simple.zsh": "echo simple\nx='a\nb'; print -r -- ${(qqqq)x}\n",
+        "block.zsh": "if true; then\n  echo block\nfi\n",
+        "func": "if true; then\n  echo func\nfi\n",
+    }
+    script = """zcompile -U func; zcompile simple.zsh; zcompile block.zsh; print $? *.zwc
+source ./simple.zsh; source ./block.zsh; fpath=($PWD); autoload -Uz func; func"""
+    want = ["0 block.zsh.zwc func.zwc simple.zsh.zwc"]
+    want += ["simple", r"$'a\nb'", "block", "func"]
+    with work_dir() as work:
+        for name, text in files.items():
+            Path(work, name).write_text(text, newline="\r\n")
+        check(run_in(exe, work, script), want)
+
+
+def test_crlf_at_buffer_boundary(exe: Path) -> None:
+    """CR LF の台本で、行の長さが読み込みの区切り (8191 バイト) と重なっても、値に CR が付かないこと。"""
+    lengths = [n + d for n in (8191, 16382) for d in (-3, -2, -1, 0, 1)]
+    text = "".join(f"x={'a' * (n - 2)}\nprint ${{#x}} ${{x[-1]}}\n" for n in lengths)
+    with work_dir() as work:
+        script = Path(work, "long.zsh")
+        script.write_text(text, newline="\r\n")
+        done = zsh(exe, "-f", script.as_posix())
+    check(done.stdout.splitlines(), [f"{n - 2} a" for n in lengths])
+
+
 def test_build_scripts(exe: Path) -> None:
     """PCRE2 の取得、リソースの変換、cmake への指定、配布用の zip の作成、設置 (tests/windows_build.py)。"""
     for part in windows_build.CHECKS:

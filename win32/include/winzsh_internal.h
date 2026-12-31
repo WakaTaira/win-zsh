@@ -378,7 +378,6 @@ int wzsh_utf8_to_wide(const char *utf8, wchar_t *wbuf, int wbuf_cap);
 wchar_t *wzsh_utf8_dup_wide(const char *utf8);
 char *wzsh_wide_dup_utf8(const wchar_t *wide);
 int wzsh_wide_to_utf8(const wchar_t *wide, char *ubuf, int ubuf_cap);
-void wzsh_slashes_to_posix(char *p);
 const wchar_t *wzsh_parse_one_arg(const wchar_t *p, wchar_t *dst);
 void wzsh_time_init(void);
 void wzsh_env_init(void);

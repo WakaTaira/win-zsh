@@ -106,10 +106,10 @@ index 89dc6859b..2660eab99 100644
  			    if (errno != ENOENT && errno != EINTR &&
  				errno != ENOTDIR && !errflag) {
 diff --git a/Src/parse.c b/Src/parse.c
-index b9b86c49c..91a03a6c7 100644
+index b9b86c49c..09626cbcb 100644
 --- a/Src/parse.c
 +++ b/Src/parse.c
-@@ -3632,6 +3632,14 @@ build_cur_dump(char *nam, char *dump, char **names, int match, int map,
+@@ -3632,6 +3636,14 @@ build_cur_dump(char *nam, char *dump, char **names, int match, int map,
  /**/
  #endif
  
@@ -124,7 +124,7 @@ index b9b86c49c..91a03a6c7 100644
  /**/
  #ifdef USE_MMAP
  
-@@ -3643,7 +3651,7 @@ static FuncDump dumps;
+@@ -3643,7 +3655,7 @@ static FuncDump dumps;
  static int
  zwcstat(char *filename, struct stat *buf)
  {
@@ -133,7 +133,7 @@ index b9b86c49c..91a03a6c7 100644
  #ifdef HAVE_FSTAT
          FuncDump f;
      
-@@ -3719,7 +3727,7 @@ load_dump_file(char *dump, struct stat *sbuf, int other, int len)
+@@ -3719,7 +3731,7 @@ load_dump_file(char *dump, struct stat *sbuf, int other, int len)
  
  #else
  
@@ -142,7 +142,7 @@ index b9b86c49c..91a03a6c7 100644
  
  /**/
  #endif
-@@ -3748,8 +3756,8 @@ try_dump_file(char *path, char *name, char *file, int *ksh, int test_only)
+@@ -3748,8 +3760,8 @@ try_dump_file(char *path, char *name, char *file, int *ksh, int test_only)
      wc = dyncat(file, FD_EXT);
  
      rd = zwcstat(dig, &std);
@@ -153,7 +153,7 @@ index b9b86c49c..91a03a6c7 100644
  
      /* See if there is a digest file for the directory, it is younger than
       * both the uncompiled function file and its compiled version (or they
-@@ -3800,8 +3808,8 @@ try_source_file(char *file)
+@@ -3800,8 +3812,8 @@ try_source_file(char *file)
      }
      wc = dyncat(file, FD_EXT);
  

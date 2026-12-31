@@ -7,7 +7,7 @@
   Src/exec.c  +45 -3
 
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..a7267c791 100644
+index 5b4370441..3016bd173 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -328,6 +328,17 @@ zfork(struct timeval *tv)
@@ -117,7 +117,7 @@ index 5b4370441..a7267c791 100644
      if (isset(POSIXBUILTINS) &&
  	(cflags & (BINF_PSPECIAL|BINF_EXEC)) &&
  	!(orig_cflags & BINF_COMMAND)) {
-@@ -5008,7 +5065,11 @@ getoutputfile(char *cmd, char **eptr)
+@@ -5008,7 +5061,11 @@ getoutputfile(char *cmd, char **eptr)
  static char *
  namedpipe(void)
  {

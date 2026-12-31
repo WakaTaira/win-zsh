@@ -177,7 +177,11 @@ int wzsh_clipboard_take_failure(void);
 /* 外部コマンドの代わりをする組み込みコマンドか、自分のプロセスを必要とするか (zsh/win/tools。引数は Builtin と LinkList) */
 int wzsh_tool_is_builtin(void *builtin);
 int wzsh_tool_needs_process(void *builtin, void *args);
-char *wzsh_normalize_cd_path(const char *path);
+const char *wzsh_normalize_cd_path(const char *path);
+void wzsh_slashes_to_posix(char *p);
+int wzsh_has_parent_component(const char *path);
+size_t wzsh_root_length(const char *path);
+size_t wzsh_crlf_to_lf(char *text, size_t len);
 int wzsh_is_drive_colon(const char *start, const char *colon_pos);
 int wzsh_has_win32_executable(const char *posix_path);
 char *wzsh_alloc_namedpipe_path(void);

@@ -2,11 +2,12 @@
 
 CRLF で書かれたスクリプト・関数ファイルと、CRLF を出力する外部プログラムを受け入れる。
 
-  Src/exec.c  +21 -0
-  Src/input.c  +4 -0
+  Src/exec.c  +9 -0
+  Src/input.c  +6 -0
+  Src/parse.c  +4 -0
 
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..a7267c791 100644
+index 5b4370441..3016bd173 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -4838,6 +4885,12 @@ readoutput(int in, int qt, int *readerror)
@@ -22,48 +23,45 @@ index 5b4370441..a7267c791 100644
  	    if (imeta(c)) {
  		*ptr++ = Meta;
  		c ^= 32;
-@@ -4860,7 +4913,11 @@ readoutput(int in, int qt, int *readerror)
-     if (readerror)
- 	*readerror = readret < 0 ? errno : 0;
-     close(in);
-+#ifdef _WIN32
-+    while (cnt && (ptr[-1] == '\n' || ptr[-1] == '\r'))
-+#else
-     while (cnt && ptr[-1] == '\n')
-+#endif
- 	ptr--, cnt--;
-     *ptr = '\0';
-     if (qt) {
-@@ -6272,6 +6333,17 @@ getfpfunc(char *s, int *ksh, char **fdir, char **alt_path, int test_only)
+@@ -6272,6 +6329,9 @@ getfpfunc(char *s, int *ksh, char **fdir, char **alt_path, int test_only)
  		    char *oldscriptname = scriptname;
  
  		    close(fd);
 +#ifdef _WIN32
-+		    {
-+			off_t ri, wi = 0;
-+			for (ri = 0; ri < rlen; ri++) {
-+			    if (d[ri] == '\r' && ri + 1 < rlen && d[ri + 1] == '\n')
-+				continue;
-+			    d[wi++] = d[ri];
-+			}
-+			rlen = wi;
-+		    }
++		    rlen = wzsh_crlf_to_lf(d, rlen);
 +#endif
  		    d[rlen] = '\0';
  		    d = metafy(d, rlen, META_REALLOC);
  
 diff --git a/Src/input.c b/Src/input.c
-index d7f9baf69..d9944552c 100644
+index d7f9baf69..15257dd0d 100644
 --- a/Src/input.c
 +++ b/Src/input.c
-@@ -281,6 +281,10 @@ shingetline(void)
+@@ -281,6 +281,12 @@ shingetline(void)
  	if (c < 0 || c == '\n') {
  	    winch_block();
  	    restore_queue_signals(q);
 +#ifdef _WIN32
 +	    if (c == '\n' && p > buf && p[-1] == '\r')
 +		p--;
++	    else if (c == '\n' && p == buf && ll && line[ll - 1] == '\r')
++		ll--;	/* the CR was the last byte of a full buffer */
 +#endif
  	    if (c == '\n')
  		*p++ = '\n';
  	    if (p > buf) {
+diff --git a/Src/parse.c b/Src/parse.c
+index b9b86c49c..09626cbcb 100644
+--- a/Src/parse.c
++++ b/Src/parse.c
+@@ -3437,6 +3437,10 @@ build_dump(char *nam, char *dump, char **files, int ali, int map, int flags)
+ 	    return 1;
+ 	}
+ 	close(fd);
++#ifdef _WIN32
++	flen = wzsh_crlf_to_lf(file, flen);
++	file[flen] = '\0';
++#endif
+ 	file = metafy(file, flen, META_REALLOC);
+ 
+ 	if (!(prog = parse_string(file, 1)) || errflag) {

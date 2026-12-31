@@ -100,6 +100,43 @@ void wzsh_slashes_to_posix(char *p) {
     }
 }
 
+/* '/' で区切られた ".." の要素があれば 1 を返す。本家が打ち消すのは、この形の ".." だけである */
+int wzsh_has_parent_component(const char *path) {
+    for (const char *p = path; (p = strstr(p, "..")) != NULL; p++) {
+        if ((p == path || p[-1] == '/') && (!p[2] || p[2] == '/')) return 1;
+    }
+    return 0;
+}
+
+static int is_separator(char c) {
+    return c == '/' || c == '\\';
+}
+
+/* p が指す要素の終わり (次の区切りか、文字列の終端) を返す */
+static const char *skip_component(const char *p) {
+    while (*p && !is_separator(*p)) p++;
+    return p;
+}
+
+/* ".." で越えられない部分 ("C:" か "//server/share") の長さを返す。無ければ 0 を返す */
+size_t wzsh_root_length(const char *path) {
+    if (isalpha((unsigned char)path[0]) && path[1] == ':' && is_separator(path[2])) return 2;
+    if (!is_separator(path[0]) || !is_separator(path[1]) || !path[2] || is_separator(path[2])) return 0;
+    const char *end = skip_component(path + 2);
+    if (*end) end = skip_component(end + 1);
+    return (size_t)(end - path);
+}
+
+/* CR LF を LF に詰め、新しい長さを返す。終端の文字は書かない */
+size_t wzsh_crlf_to_lf(char *text, size_t len) {
+    size_t out = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] == '\r' && i + 1 < len && text[i + 1] == '\n') continue;
+        text[out++] = text[i];
+    }
+    return out;
+}
+
 /* 区切りだけを直し、保存用の文字 (shim_names.c) は残す。他のプログラムにも開ける名前になる */
 void wzsh_win32_to_posix_as_is(const wchar_t *wpath, char *out, int out_cap) {
     if (!wpath || !out || out_cap <= 0) return;
@@ -139,6 +176,8 @@ void wzsh_win32_err_to_errno(DWORD err) {
     case ERROR_PATH_NOT_FOUND:
     case ERROR_INVALID_DRIVE:
     case ERROR_BAD_NETPATH:
+    case ERROR_BAD_NET_NAME:        /* \\server に、その名前の共有が無い */
+    case ERROR_BAD_PATHNAME:        /* \\server だけで、共有の名前が無い */
     case ERROR_INVALID_NAME:        errno = ENOENT; break;
     case ERROR_TOO_MANY_OPEN_FILES: errno = EMFILE; break;
     case ERROR_ACCESS_DENIED:
@@ -777,13 +816,16 @@ int wzsh_lchown(const char *pathname, uid_t owner, gid_t group) {
 /*
  * cd の引数を、外部コマンドへそのまま渡せる "X:/..." 形式へ揃える。
  * 仮想パス (/c/..., /tmp, /) のまま $PWD に残すと、ネイティブのプログラムが解釈できない。
- * 戻り値は次の呼び出しまで有効な静的領域を指す。
+ * 戻り値は path そのものか、次の呼び出しまで有効な静的領域を指す。
  */
-char *wzsh_normalize_cd_path(const char *path) {
+const char *wzsh_normalize_cd_path(const char *path) {
     static char buf[WZSH_PATH_BYTES];
     wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
-    snprintf(buf, sizeof(buf), "%s", skip_to_embedded_drive(path));
+    path = skip_to_embedded_drive(path);
+    /* "C:" に '/' を足す分も含めて入りきらない名前は、途中で切らずに返して cd を失敗させる */
+    if (strlen(path) + 1 >= sizeof(buf)) return path;
+    strcpy(buf, path);
     wzsh_slashes_to_posix(buf);
 
     int is_unc = buf[0] == '/' && buf[1] == '/' && buf[2] && buf[2] != '/';
@@ -1101,7 +1143,8 @@ static char *realpath_through_dotdot(const char *path, const char *dotdot, char 
     free(head);
     if (!base) return NULL;
     char *sep = strrchr(base, '/');
-    if (sep) *sep = '\0';
+    /* //server/share の親は、それ自身である */
+    if (sep && (size_t)(sep - base) >= wzsh_root_length(base)) *sep = '\0';
     const char *rest = dotdot[3] ? dotdot + 3 : "/";
     size_t bytes = strlen(base) + strlen(rest) + 1;
     char *joined = (char *)malloc(bytes);
@@ -1133,6 +1176,9 @@ static __attribute__((noinline)) char *realpath_plain(const char *path, char *re
         n = GetFullPathNameW(wpath, WZSH_PATH_CHARS, wfull, NULL);
     } else {
         wzsh_win32_err_to_errno(GetLastError());
+        /* ネットワークの障害など、分類できない失敗。realpath() の EINVAL は「引数が NULL」だけを表し、
+           zsh はそれを見ると、上の階層を試さずに諦める */
+        if (errno == EINVAL) errno = EIO;
         return NULL;
     }
     if (n == 0 || n >= WZSH_PATH_CHARS) {
