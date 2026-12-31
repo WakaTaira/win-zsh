@@ -431,8 +431,10 @@ def generate_signames(out_src_dir: Path) -> None:
 
 # --- 5. errnames.c / errcount.h 生成 ---
 def generate_errnames(cc: str, win32_inc: Path, out_mod_dir: Path) -> None:
-    cmd = [cc, "-E", "-dM", f"-I{win32_inc}", str(win32_inc / "winzsh_compat.h")]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    # ほかのヘッダーにも E で始まる定数 (EXIT_FAILURE、ERA など) があるため、errno.h だけを読む
+    cmd = [cc, "-E", "-dM", f"-I{win32_inc}", "-xc", "-"]
+    source = "#include <errno.h>\n"
+    proc = subprocess.run(cmd, input=source, capture_output=True, text=True, check=True)
     err_map: dict[int, str] = {}
     for line in proc.stdout.splitlines():
         m = re.match(r"^#define\s+(E[A-Z0-9_]+)\s+([1-9][0-9]*)\s*$", line.strip())

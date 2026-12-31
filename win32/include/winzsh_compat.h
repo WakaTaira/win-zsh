@@ -28,9 +28,6 @@
 #include <ctype.h>
 #include <limits.h>
 #include <errno.h>
-/* 主要な Unix では同値であり、本家も片方だけを検査する。MinGW では別の値であるため揃える */
-#undef EWOULDBLOCK
-#define EWOULDBLOCK EAGAIN
 
 /* `command -p` が使う既定のコマンド検索パス (shim_env.c) */
 char *wzsh_default_path(void);
@@ -53,17 +50,6 @@ char *wzsh_default_path(void);
 #undef PATH_MAX
 #define PATH_MAX 4096
 #undef alloca
-
-/* POSIX 追加 errno 定義 */
-#ifndef ETXTBSY
-#define ETXTBSY 26
-#endif
-#ifndef EDQUOT
-#define EDQUOT  122
-#endif
-#ifndef ESTALE
-#define ESTALE  116
-#endif
 
 /* 2. POSIX シャドウヘッダ群をインクルード (<...> 経由で #include_next を正しく連鎖させる) */
 #include <winzsh_types.h>

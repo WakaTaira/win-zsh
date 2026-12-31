@@ -1,0 +1,16 @@
+D_T_FMT [%a %b %e %H:%M:%S %Y]
+D_FMT [%m/%d/%y]
+T_FMT [%H:%M:%S]
+T_FMT_AMPM [%I:%M:%S %p]
+YESEXPR [^[yY]]
+NOEXPR [^[nN]]
+CRNCYSTR [-]
+DAY_1 [Sunday]
+ABDAY_7 [Sat]
+MON_12 [December]
+ABMON_1 [Jan]
+AM_STR [AM]
+RADIXCHAR [.]
+0 1
+1 0
+1 1

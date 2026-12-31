@@ -106,7 +106,7 @@ index 8329f59e3..fef658019 100644
      if (OPT_ISSET(ops,'e') || OPT_ISSET(ops,'E')) {
  	zputs(buf, stdout);
 diff --git a/Src/utils.c b/Src/utils.c
-index 44ad6b9f9..4884fa2e0 100644
+index 44ad6b9f9..999dcd3f1 100644
 --- a/Src/utils.c
 +++ b/Src/utils.c
 @@ -1744,6 +1754,13 @@ freestr(void *a)

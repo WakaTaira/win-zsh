@@ -2377,6 +2377,38 @@ def test_completion_locale(exe: Path) -> None:
         check((setting, done.stdout, done.stderr), (setting, expected, ""))
 
 
+def test_every_timezone_is_known(exe: Path) -> None:
+    """表にある地域名をすべて引けること。引けない名前と読めない規則は UTC になるため、略称で見分ける。"""
+    table = (ROOT / "win32/src/timezone_table.h").read_text("utf-8")
+    zones = re.findall(r'\{"([^"]+)", "([^"]+)"\}', table)
+    names = [name for name, rule in zones if not rule.startswith("UTC")]
+    script = """zmodload zsh/datetime; export TZ
+        for TZ; do strftime -s abbreviation %Z 0; [[ $abbreviation != UTC ]] || print -r -- $TZ; done
+        print $#"""
+    check(zsh(exe, "-fc", script, "zsh", *names).stdout.split(), [str(len(names))])
+    check(len(names) > 500, True)
+
+
+def test_empty_timezone_is_utc(exe: Path) -> None:
+    """export していない空の TZ も、strftime では UTC になること。"""
+    script = "zmodload zsh/datetime; unset TZ; TZ=; strftime '%H %Z' 0"
+    check(zsh(exe, "-fc", script).stdout, "00 UTC\n")
+
+
+def test_unprintable_time_in_history(exe: Path) -> None:
+    """日付にできない大きな時刻が履歴や予定にあっても、その時刻だけを省いて一覧を出すこと。"""
+    script = """zmodload zsh/sched; HISTSIZE=10
+        print -rl -- ': 1720000000123456789:0;echo a' ': 1720000000:0;echo b' > history; fc -R history
+        for option in -lf -lE -ld -li; do fc $option 1; done; sched +100000000000000000 echo c; sched"""
+    with work_dir() as work:
+        done = zsh(exe, "-fc", f"cd -- {shlex.quote(Path(work).as_posix())}; {script}")
+    lines = [line.split() for line in done.stdout.splitlines()]
+    check(lines[0:8:2], [["1", "echo", "a"]] * 4)
+    check([line[-2:] for line in lines[1:8:2]], [["echo", "b"]] * 4)
+    check(all(len(line) > 3 for line in lines[1:8:2]), True)
+    check(lines[8:], [["1", "echo", "c"]])
+
+
 def test_build_scripts(exe: Path) -> None:
     """PCRE2 の取得、リソースの変換、cmake への指定、配布用の zip の作成、設置 (tests/windows_build.py)。"""
     for part in windows_build.CHECKS:

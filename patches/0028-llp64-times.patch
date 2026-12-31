@@ -1,0 +1,29 @@
+0028-llp64-times
+
+時刻を long に入れている箇所を time_t へ直す。
+64bit Windows の long は 32bit であり、2038 年以降と 1970 年より前の時刻が化ける。Unix では動作が変わらない。
+
+  Src/Modules/datetime.c  +2 -2
+
+diff --git a/Src/Modules/datetime.c b/Src/Modules/datetime.c
+index 085e4cc26..b3870976d 100644
+--- a/Src/Modules/datetime.c
++++ b/Src/Modules/datetime.c
+@@ -124,7 +124,7 @@ output_strftime(char *nam, char **argv, Options ops, UNUSED(int func))
+     } else {
+ 	errno = 0;
+ 
+-	ts.tv_sec = (time_t)strtoul(argv[1], &endptr, 10);
++	ts.tv_sec = (time_t)strtoull(argv[1], &endptr, 10);
+ 	if (errno != 0) {
+ 	    zwarnnam(nam, "%s: %e", argv[1], errno);
+ 	    return 1;
+@@ -226,7 +226,7 @@ getcurrenttime(UNUSED(Param pm))
+     zgettime(&now);
+ 
+     arr = (char **)zhalloc(3 * sizeof(*arr));
+-    sprintf(buf, "%ld", (long)now.tv_sec);
++    convbase(buf, (zlong)now.tv_sec, 10);
+     arr[0] = dupstring(buf);
+     sprintf(buf, "%ld", (long)now.tv_nsec);
+     arr[1] = dupstring(buf);

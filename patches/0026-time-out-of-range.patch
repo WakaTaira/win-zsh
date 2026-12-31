@@ -1,0 +1,22 @@
+0026-time-out-of-range
+
+扱える範囲を超えた時刻 (桁の大きすぎる履歴の時刻など) を表示するときに落ちる問題を直す。
+
+  Src/utils.c  +5 -0
+
+diff --git a/Src/utils.c b/Src/utils.c
+index 44ad6b9f9..999dcd3f1 100644
+--- a/Src/utils.c
++++ b/Src/utils.c
+@@ -3320,6 +3344,11 @@ ztrftime(char *buf, int bufsize, char *fmt, struct tm *tm, long nsec)
+ #endif
+     char *origbuf = buf;
+ 
++    /* localtime() returns NULL if the year is out of range */
++    if (!tm) {
++	*buf = '\0';
++	return -1;
++    }
+ 
+     while (*fmt) {
+ 	if (*fmt == Meta) {

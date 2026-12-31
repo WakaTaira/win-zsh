@@ -1,0 +1,10 @@
+EPERM ENOENT ESRCH EINTR EIO ENXIO E2BIG ENOEXEC EBADF ECHILD EAGAIN ENOMEM EACCES EFAULT
+[ ]
+0 EPERM Operation not permitted 1
+0 ENOENT No such file or directory 1
+0 ENETDOWN Network is down 1
+0 ENOMSG No message of desired type 1
+0 ETXTBSY Text file busy 1
+0 ESTALE Stale file handle 1
+0 EDQUOT Disk quota exceeded 1
+2

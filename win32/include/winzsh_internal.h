@@ -380,6 +380,8 @@ char *wzsh_wide_dup_utf8(const wchar_t *wide);
 int wzsh_wide_to_utf8(const wchar_t *wide, char *ubuf, int ubuf_cap);
 const wchar_t *wzsh_parse_one_arg(const wchar_t *p, wchar_t *dst);
 void wzsh_time_init(void);
+int64_t wzsh_days_from_civil(int64_t y, int month, int day);
+const char *wzsh_composite_time_format(char spec);  /* %F や %T を元の指定に展開する。該当しなければ NULL */
 void wzsh_env_init(void);
 void wzsh_children_cpu_times(struct timeval *utime, struct timeval *stime);
 /* 長い作業場所から起動するときに、環境変数へ加えるもの (shim_long_cwd.c) */

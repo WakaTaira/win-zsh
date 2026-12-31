@@ -355,80 +355,6 @@ unsigned int wzsh_sleep(unsigned int seconds) {
     return 0;
 }
 
-/* strptime 簡易実装 (zsh/datetime の strftime -r 用) */
-static int parse_int_n(const char **sp, int max_digits, int *out) {
-    const char *s = *sp;
-    while (*s == ' ') s++;
-    if (!isdigit((unsigned char)*s)) return 0;
-    int val = 0, cnt = 0;
-    while (cnt < max_digits && isdigit((unsigned char)*s)) {
-        val = val * 10 + (*s - '0');
-        s++;
-        cnt++;
-    }
-    *sp = s;
-    *out = val;
-    return 1;
-}
-
-char *wzsh_strptime(const char *s, const char *format, struct tm *tm) {
-    if (!s || !format || !tm) return NULL;
-    while (*format) {
-        if (isspace((unsigned char)*format)) {
-            while (isspace((unsigned char)*s)) s++;
-            format++;
-            continue;
-        }
-        if (*format != '%') {
-            if (*s != *format) return NULL;
-            s++;
-            format++;
-            continue;
-        }
-        format++;
-        int v = 0;
-        switch (*format++) {
-        case '%':
-            if (*s != '%') return NULL;
-            s++;
-            break;
-        case 'Y':
-            if (!parse_int_n(&s, 4, &v)) return NULL;
-            tm->tm_year = v - 1900;
-            break;
-        case 'y':
-            if (!parse_int_n(&s, 2, &v)) return NULL;
-            tm->tm_year = (v < 69) ? (v + 100) : v;
-            break;
-        case 'm':
-            if (!parse_int_n(&s, 2, &v) || v < 1 || v > 12) return NULL;
-            tm->tm_mon = v - 1;
-            break;
-        case 'd':
-        case 'e':
-            if (!parse_int_n(&s, 2, &v) || v < 1 || v > 31) return NULL;
-            tm->tm_mday = v;
-            break;
-        case 'H':
-            if (!parse_int_n(&s, 2, &v) || v < 0 || v > 23) return NULL;
-            tm->tm_hour = v;
-            break;
-        case 'M':
-            if (!parse_int_n(&s, 2, &v) || v < 0 || v > 59) return NULL;
-            tm->tm_min = v;
-            break;
-        case 'S':
-            if (!parse_int_n(&s, 2, &v) || v < 0 || v > 60) return NULL;
-            tm->tm_sec = v;
-            break;
-        default:
-            return NULL;
-        }
-    }
-    return (char *)s;
-}
-
-
 static unsigned short s_seed48_state[3] = { 0x330E, 0xABCD, 0x1234 };
 
 unsigned short *wzsh_seed48(unsigned short seed16v[3]) {
@@ -478,29 +404,7 @@ long wzsh_sysconf(int name) {
     return -1;
 }
 
-/* --- langinfo / dlfcn / network --- */
-char *wzsh_nl_langinfo(nl_item item) {
-    static const char *days[] = { "Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday" };
-    static const char *abdays[] = { "Sun","Mon","Tue","Wed","Thu","Fri","Sat" };
-    static const char *mons[] = {
-        "January","February","March","April","May","June",
-        "July","August","September","October","November","December"
-    };
-    static const char *abmons[] = {
-        "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"
-    };
-    if (item == CODESET) return wzsh_mb_cur_max() > 1 ? "UTF-8" : "ANSI_X3.4-1968";
-    if (item == RADIXCHAR) return ".";
-    if (item == THOUSEP) return ",";
-    if (item == AM_STR) return "AM";
-    if (item == PM_STR) return "PM";
-    if (item >= DAY_1 && item <= DAY_7) return (char *)days[item - DAY_1];
-    if (item >= ABDAY_1 && item <= ABDAY_7) return (char *)abdays[item - ABDAY_1];
-    if (item >= MON_1 && item <= MON_12) return (char *)mons[item - MON_1];
-    if (item >= ABMON_1 && item <= ABMON_12) return (char *)abmons[item - ABMON_1];
-    return "";
-}
-
+/* --- dlfcn / network --- */
 static char s_dl_err[256];
 
 void *wzsh_dlopen(const char *filename, int flags) {

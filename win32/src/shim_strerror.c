@@ -17,6 +17,7 @@ static const struct { int num; const char *text; } s_messages[] = {
     { ECONNREFUSED,    "Connection refused" },
     { ECONNRESET,      "Connection reset by peer" },
     { EDESTADDRREQ,    "Destination address required" },
+    { EDQUOT,          "Disk quota exceeded" },
     { EHOSTUNREACH,    "No route to host" },
     { EIDRM,           "Identifier removed" },
     { EINPROGRESS,     "Operation now in progress" },
@@ -43,6 +44,7 @@ static const struct { int num; const char *text; } s_messages[] = {
     { EPROTO,          "Protocol error" },
     { EPROTONOSUPPORT, "Protocol not supported" },
     { EPROTOTYPE,      "Protocol wrong type for socket" },
+    { ESTALE,          "Stale file handle" },
     { ETIME,           "Timer expired" },
     { ETIMEDOUT,       "Connection timed out" },
 };

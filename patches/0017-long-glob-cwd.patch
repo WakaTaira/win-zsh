@@ -6,10 +6,10 @@
   Src/utils.c  +3 -0
 
 diff --git a/Src/utils.c b/Src/utils.c
-index 44ad6b9f9..4884fa2e0 100644
+index 44ad6b9f9..999dcd3f1 100644
 --- a/Src/utils.c
 +++ b/Src/utils.c
-@@ -7399,6 +7435,9 @@ lchdir(char const *path, struct dirsav *d, int hard)
+@@ -7399,6 +7440,9 @@ lchdir(char const *path, struct dirsav *d, int hard)
  #endif
      {
  	if (d != &ds) {

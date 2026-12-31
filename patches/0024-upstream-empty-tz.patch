@@ -1,0 +1,19 @@
+0024-upstream-empty-tz
+
+本家 54159 の先取り。export していない空の TZ も UTC として扱う。
+
+  Src/Modules/datetime.c  +1 -1
+
+diff --git a/Src/Modules/datetime.c b/Src/Modules/datetime.c
+index 085e4cc26..b3870976d 100644
+--- a/Src/Modules/datetime.c
++++ b/Src/Modules/datetime.c
+@@ -190,7 +190,7 @@ bin_strftime(char *nam, char **argv, Options ops, int func)
+     char *tz = getsparam("TZ");
+ 
+     startparamscope();
+-    if (tz && *tz) {
++    if (tz) {
+ 	Param pm = createparam("TZ", PM_LOCAL|PM_SCALAR|PM_EXPORTED);
+ 	if (pm)
+ 	    pm->level = locallevel; /* because createparam() doesn't */

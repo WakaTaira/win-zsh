@@ -1,5 +1,5 @@
 /*
- * shim_time.c - localtime / mktime / strftime
+ * shim_time.c - localtime / mktime / strftime / nl_langinfo
  *
  * msvcrt の時刻関数は初回に _tzset() を呼び、その中で NLS のデータ領域を参照する。この領域は
  * RtlCloneUserProcess の子に引き継がれないため、fork した子で最初に呼ぶとアクセス違反で落ちる。
@@ -9,10 +9,19 @@
  */
 #define WINZSH_SHIM_IMPL 1
 #include "winzsh_internal.h"
+#include "timezone_table.h"
 
-/* 「month 月の week 番目 (5 = 最終) の wday 曜日、0 時から seconds 秒後」 */
+/* 切り替えの日の指定方法。値は POSIX TZ 文字列の書式に対応する */
+typedef enum {
+    DAY_OF_MONTH_WEEK, /* Mm.w.d: month 月の week 番目 (5 = 最終) の day 曜日 */
+    DAY_OF_YEAR,       /* n: 1 月 1 日を 0 とする通日 */
+    DAY_WITHOUT_LEAP   /* Jn: 1 月 1 日を 1 とし、2 月 29 日を数えない通日 */
+} day_rule_t;
+
+/* その日の 0 時から seconds 秒後に切り替える。seconds は、負にも 24 時間以上にもなる */
 typedef struct {
-    int month, week, wday;
+    day_rule_t rule;
+    int month, week, day;
     long seconds;
 } transition_t;
 
@@ -23,60 +32,43 @@ typedef struct {
     transition_t dst_start, dst_end;
 } zone_t;
 
-static zone_t s_system_zone = { "UTC", "", 0, 0, 0, {0}, {0} };
+static zone_t s_system_zone = { .std_name = "UTC" };
 
-/* IANA 名と Windows のタイムゾーン名を POSIX TZ 文字列へ対応付ける */
+/* Windows のタイムゾーン名から、対応する代表の地域名を引く */
 static const struct {
-    const char *iana;
     const wchar_t *windows;
-    const char *posix;
-} s_known_zones[] = {
-    { "Asia/Tokyo", L"Tokyo Standard Time", "JST-9" },
-    { "Asia/Seoul", L"Korea Standard Time", "KST-9" },
-    { "Asia/Shanghai", L"China Standard Time", "CST-8" },
-    { "Asia/Taipei", L"Taipei Standard Time", "CST-8" },
-    { "Asia/Hong_Kong", NULL, "HKT-8" },
-    { "Asia/Singapore", L"Singapore Standard Time", "<+08>-8" },
-    { "Asia/Bangkok", L"SE Asia Standard Time", "<+07>-7" },
-    { "Asia/Jakarta", NULL, "WIB-7" },
-    { "Asia/Kolkata", L"India Standard Time", "IST-5:30" },
-    { "Asia/Dubai", L"Arabian Standard Time", "<+04>-4" },
-    { "Europe/Moscow", L"Russian Standard Time", "MSK-3" },
-    { "Europe/Istanbul", L"Turkey Standard Time", "<+03>-3" },
-    { "Europe/Athens", L"GTB Standard Time", "EET-2EEST,M3.5.0/3,M10.5.0/4" },
-    { "Europe/Helsinki", L"FLE Standard Time", "EET-2EEST,M3.5.0/3,M10.5.0/4" },
-    { "Europe/Kiev", NULL, "EET-2EEST,M3.5.0/3,M10.5.0/4" },
-    { "Europe/Berlin", L"W. Europe Standard Time", "CET-1CEST,M3.5.0,M10.5.0/3" },
-    { "Europe/Paris", L"Romance Standard Time", "CET-1CEST,M3.5.0,M10.5.0/3" },
-    { "Europe/Warsaw", L"Central European Standard Time", "CET-1CEST,M3.5.0,M10.5.0/3" },
-    { "Europe/Budapest", L"Central Europe Standard Time", "CET-1CEST,M3.5.0,M10.5.0/3" },
-    { "Europe/Rome", NULL, "CET-1CEST,M3.5.0,M10.5.0/3" },
-    { "Europe/Madrid", NULL, "CET-1CEST,M3.5.0,M10.5.0/3" },
-    { "Europe/Amsterdam", NULL, "CET-1CEST,M3.5.0,M10.5.0/3" },
-    { "Europe/Zurich", NULL, "CET-1CEST,M3.5.0,M10.5.0/3" },
-    { "Europe/Stockholm", NULL, "CET-1CEST,M3.5.0,M10.5.0/3" },
-    { "Europe/London", L"GMT Standard Time", "GMT0BST,M3.5.0/1,M10.5.0" },
-    { "Europe/Dublin", NULL, "GMT0IST,M3.5.0/1,M10.5.0" },
-    { "Europe/Lisbon", NULL, "WET0WEST,M3.5.0/1,M10.5.0" },
-    { "America/New_York", L"Eastern Standard Time", "EST5EDT,M3.2.0,M11.1.0" },
-    { "America/Toronto", NULL, "EST5EDT,M3.2.0,M11.1.0" },
-    { "America/Chicago", L"Central Standard Time", "CST6CDT,M3.2.0,M11.1.0" },
-    { "America/Denver", L"Mountain Standard Time", "MST7MDT,M3.2.0,M11.1.0" },
-    { "America/Phoenix", L"US Mountain Standard Time", "MST7" },
-    { "America/Los_Angeles", L"Pacific Standard Time", "PST8PDT,M3.2.0,M11.1.0" },
-    { "America/Vancouver", NULL, "PST8PDT,M3.2.0,M11.1.0" },
-    { "America/Anchorage", L"Alaskan Standard Time", "AKST9AKDT,M3.2.0,M11.1.0" },
-    { "Pacific/Honolulu", L"Hawaiian Standard Time", "HST10" },
-    { "America/Sao_Paulo", L"E. South America Standard Time", "<-03>3" },
-    { "Australia/Sydney", L"AUS Eastern Standard Time", "AEST-10AEDT,M10.1.0,M4.1.0/3" },
-    { "Australia/Melbourne", NULL, "AEST-10AEDT,M10.1.0,M4.1.0/3" },
-    { "Australia/Brisbane", L"E. Australia Standard Time", "AEST-10" },
-    { "Australia/Perth", L"W. Australia Standard Time", "AWST-8" },
-    { "Pacific/Auckland", L"New Zealand Standard Time", "NZST-12NZDT,M9.5.0,M4.1.0/3" },
-    { "UTC", L"UTC", "UTC0" },
-    { "Etc/UTC", NULL, "UTC0" },
-    { "GMT", NULL, "GMT0" },
-    { "Japan", NULL, "JST-9" },
+    const char *iana;
+} s_windows_zones[] = {
+    { L"Tokyo Standard Time", "Asia/Tokyo" },
+    { L"Korea Standard Time", "Asia/Seoul" },
+    { L"China Standard Time", "Asia/Shanghai" },
+    { L"Taipei Standard Time", "Asia/Taipei" },
+    { L"Singapore Standard Time", "Asia/Singapore" },
+    { L"SE Asia Standard Time", "Asia/Bangkok" },
+    { L"India Standard Time", "Asia/Kolkata" },
+    { L"Arabian Standard Time", "Asia/Dubai" },
+    { L"Russian Standard Time", "Europe/Moscow" },
+    { L"Turkey Standard Time", "Europe/Istanbul" },
+    { L"GTB Standard Time", "Europe/Athens" },
+    { L"FLE Standard Time", "Europe/Helsinki" },
+    { L"W. Europe Standard Time", "Europe/Berlin" },
+    { L"Romance Standard Time", "Europe/Paris" },
+    { L"Central European Standard Time", "Europe/Warsaw" },
+    { L"Central Europe Standard Time", "Europe/Budapest" },
+    { L"GMT Standard Time", "Europe/London" },
+    { L"Eastern Standard Time", "America/New_York" },
+    { L"Central Standard Time", "America/Chicago" },
+    { L"Mountain Standard Time", "America/Denver" },
+    { L"US Mountain Standard Time", "America/Phoenix" },
+    { L"Pacific Standard Time", "America/Los_Angeles" },
+    { L"Alaskan Standard Time", "America/Anchorage" },
+    { L"Hawaiian Standard Time", "Pacific/Honolulu" },
+    { L"E. South America Standard Time", "America/Sao_Paulo" },
+    { L"AUS Eastern Standard Time", "Australia/Sydney" },
+    { L"E. Australia Standard Time", "Australia/Brisbane" },
+    { L"W. Australia Standard Time", "Australia/Perth" },
+    { L"New Zealand Standard Time", "Pacific/Auckland" },
+    { L"UTC", "UTC" },
 };
 
 /* --- POSIX TZ 文字列の解釈 --- */
@@ -111,12 +103,35 @@ static const char *parse_hms(const char *p, long *seconds) {
     return p;
 }
 
+static const char *parse_int(const char *p, int min, int max, int *out) {
+    char *end;
+    if (!isdigit((unsigned char)*p)) return NULL;
+    long value = strtol(p, &end, 10);
+    if (value < min || value > max) return NULL;
+    *out = (int)value;
+    return end;
+}
+
+static const char *parse_month_week_day(const char *p, transition_t *t) {
+    if (!(p = parse_int(p, 1, 12, &t->month)) || *p++ != '.') return NULL;
+    if (!(p = parse_int(p, 1, 5, &t->week)) || *p++ != '.') return NULL;
+    return parse_int(p, 0, 6, &t->day);
+}
+
 static const char *parse_transition(const char *p, transition_t *t) {
-    int used = 0;
-    if (sscanf(p, ",M%d.%d.%d%n", &t->month, &t->week, &t->wday, &used) != 3) return NULL;
-    p += used;
+    if (*p++ != ',') return NULL;
+    if (*p == 'M') {
+        t->rule = DAY_OF_MONTH_WEEK;
+        p = parse_month_week_day(p + 1, t);
+    } else if (*p == 'J') {
+        t->rule = DAY_WITHOUT_LEAP;
+        p = parse_int(p + 1, 1, 365, &t->day);
+    } else {
+        t->rule = DAY_OF_YEAR;
+        p = parse_int(p, 0, 365, &t->day);
+    }
     t->seconds = 2 * 3600;
-    return *p == '/' ? parse_hms(p + 1, &t->seconds) : p;
+    return p && *p == '/' ? parse_hms(p + 1, &t->seconds) : p;
 }
 
 static int parse_posix_zone(const char *p, zone_t *z) {
@@ -138,7 +153,27 @@ static int parse_posix_zone(const char *p, zone_t *z) {
     return (p = parse_transition(p, &z->dst_start)) && parse_transition(p, &z->dst_end);
 }
 
-/* --- システムのタイムゾーン --- */
+/* --- 地域名と、システムのタイムゾーン --- */
+
+/* 地域名の規則を返す。表に無ければ NULL */
+static const char *find_zone_rule(const char *name) {
+    size_t low = 0, high = sizeof(s_timezones) / sizeof(s_timezones[0]);
+    while (low < high) {
+        size_t mid = (low + high) / 2;
+        int order = strcmp(name, s_timezones[mid].name);
+        if (order == 0) return s_timezones[mid].rule;
+        if (order < 0) high = mid;
+        else low = mid + 1;
+    }
+    return NULL;
+}
+
+static const char *find_windows_zone_rule(const wchar_t *name) {
+    for (size_t i = 0; i < sizeof(s_windows_zones) / sizeof(s_windows_zones[0]); i++) {
+        if (wcscmp(s_windows_zones[i].windows, name) == 0) return find_zone_rule(s_windows_zones[i].iana);
+    }
+    return NULL;
+}
 
 static void name_from_offset(long offset, char *out, size_t cap) {
     long a = labs(offset) / 60;
@@ -146,20 +181,18 @@ static void name_from_offset(long offset, char *out, size_t cap) {
 }
 
 static transition_t transition_from_systemtime(const SYSTEMTIME *st) {
-    transition_t t = { st->wMonth, st->wDay, st->wDayOfWeek, st->wHour * 3600L + st->wMinute * 60L };
+    transition_t t = { DAY_OF_MONTH_WEEK, st->wMonth, st->wDay, st->wDayOfWeek, st->wHour * 3600L + st->wMinute * 60L };
     return t;
 }
 
 void wzsh_time_init(void) {
     DYNAMIC_TIME_ZONE_INFORMATION info;
     if (GetDynamicTimeZoneInformation(&info) == TIME_ZONE_ID_INVALID) return;
-    for (size_t i = 0; i < sizeof(s_known_zones) / sizeof(s_known_zones[0]); i++) {
-        if (s_known_zones[i].windows && wcscmp(s_known_zones[i].windows, info.TimeZoneKeyName) == 0) {
-            parse_posix_zone(s_known_zones[i].posix, &s_system_zone);
-            /* 利用者が夏時間の自動調整を切っている場合は、それに従う */
-            if (info.DynamicDaylightTimeDisabled) s_system_zone.has_dst = 0;
-            return;
-        }
+    const char *rule = find_windows_zone_rule(info.TimeZoneKeyName);
+    if (rule && parse_posix_zone(rule, &s_system_zone)) {
+        /* 利用者が夏時間の自動調整を切っている場合は、それに従う */
+        if (info.DynamicDaylightTimeDisabled) s_system_zone.has_dst = 0;
+        return;
     }
     zone_t *z = &s_system_zone;
     z->std_offset = -(info.Bias + info.StandardBias) * 60;
@@ -175,23 +208,22 @@ static const zone_t *current_zone(void) {
     static char cached_name[128];
     static zone_t cached;
     const char *tz = wzsh_getenv("TZ");
-    if (!tz || !*tz) return &s_system_zone;
+    if (!tz) return &s_system_zone;
     if (*tz == ':') tz++;
+    if (!*tz) tz = "UTC"; /* 空の指定は、glibc と同じく UTC とする */
     if (strncmp(tz, cached_name, sizeof(cached_name) - 1) == 0) return &cached;
 
     snprintf(cached_name, sizeof(cached_name), "%s", tz);
-    for (size_t i = 0; i < sizeof(s_known_zones) / sizeof(s_known_zones[0]); i++) {
-        if (strcmp(s_known_zones[i].iana, tz) == 0) tz = s_known_zones[i].posix;
-    }
+    const char *rule = find_zone_rule(tz);
     /* 解釈できない指定は、POSIX の慣例どおり UTC とみなす */
-    if (!parse_posix_zone(tz, &cached)) parse_posix_zone("UTC0", &cached);
+    if (!parse_posix_zone(rule ? rule : tz, &cached)) parse_posix_zone("UTC0", &cached);
     return &cached;
 }
 
 /* --- 暦の計算 --- */
 
 /* 1970-01-01 からの日数 (Howard Hinnant の days_from_civil) */
-static int64_t days_from_civil(int64_t y, int month, int day) {
+int64_t wzsh_days_from_civil(int64_t y, int month, int day) {
     y -= month <= 2;
     int64_t era = (y >= 0 ? y : y - 399) / 400;
     int64_t yoe = y - era * 400;
@@ -203,7 +235,8 @@ static int64_t floor_div(int64_t a, int64_t b) {
     return a / b - (a % b < 0);
 }
 
-static void civil_from_seconds(int64_t t, struct tm *tm) {
+/* 年が tm_year に収まらなければ 0 を返す */
+static int civil_from_seconds(int64_t t, struct tm *tm) {
     int64_t days = floor_div(t, 86400), rest = t - days * 86400;
     int64_t z = days + 719468, era = floor_div(z, 146097), doe = z - era * 146097;
     int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -218,17 +251,31 @@ static void civil_from_seconds(int64_t t, struct tm *tm) {
     tm->tm_mon = month - 1;
     tm->tm_year = (int)(year - 1900);
     tm->tm_wday = (int)(((days + 4) % 7 + 7) % 7);
-    tm->tm_yday = (int)(days - days_from_civil(year, 1, 1));
+    tm->tm_yday = (int)(days - wzsh_days_from_civil(year, 1, 1));
+    return year - 1900 == tm->tm_year;
+}
+
+static int64_t day_in_month(int64_t year, const transition_t *t) {
+    int64_t first = wzsh_days_from_civil(year, t->month, 1);
+    int wday = (int)(((first + 4) % 7 + 7) % 7);
+    int64_t day = first + (t->day - wday + 7) % 7 + (t->week - 1) * 7;
+    int64_t next_month = t->month == 12 ? wzsh_days_from_civil(year + 1, 1, 1) : wzsh_days_from_civil(year, t->month + 1, 1);
+    return day >= next_month ? day - 7 : day;
+}
+
+static int64_t transition_day(int64_t year, const transition_t *t) {
+    int64_t new_year = wzsh_days_from_civil(year, 1, 1);
+    int is_leap = wzsh_days_from_civil(year + 1, 1, 1) - new_year == 366;
+    switch (t->rule) {
+    case DAY_OF_YEAR: return new_year + t->day;
+    case DAY_WITHOUT_LEAP: return new_year + t->day - 1 + (is_leap && t->day >= 60);
+    default: return day_in_month(year, t);
+    }
 }
 
 /* year 年の切り替わり時刻を、現地時刻のままの秒数で返す */
 static int64_t transition_seconds(int64_t year, const transition_t *t) {
-    int64_t first = days_from_civil(year, t->month, 1);
-    int wday = (int)(((first + 4) % 7 + 7) % 7);
-    int64_t day = first + (t->wday - wday + 7) % 7 + (t->week - 1) * 7;
-    int64_t next_month = t->month == 12 ? days_from_civil(year + 1, 1, 1) : days_from_civil(year, t->month + 1, 1);
-    if (day >= next_month) day -= 7;
-    return day * 86400 + t->seconds;
+    return transition_day(year, t) * 86400 + t->seconds;
 }
 
 static int is_dst_at(const zone_t *z, int64_t t) {
@@ -242,24 +289,42 @@ static int is_dst_at(const zone_t *z, int64_t t) {
 
 struct tm *wzsh_localtime(const time_t *t) {
     static struct tm result;
-    const zone_t *z = current_zone();
-    int dst = is_dst_at(z, *t);
-    civil_from_seconds(*t + (dst ? z->dst_offset : z->std_offset), &result);
-    result.tm_isdst = dst;
-    return &result;
+    const int64_t LIMIT = 100000000000000000LL; /* tm_year に収まる範囲 (約 6.8e16 秒) より広く、計算が桁あふれしない値 */
+    if (*t <= LIMIT && *t >= -LIMIT) {
+        const zone_t *z = current_zone();
+        int dst = is_dst_at(z, *t);
+        if (civil_from_seconds(*t + (dst ? z->dst_offset : z->std_offset), &result)) {
+            result.tm_isdst = dst;
+            return &result;
+        }
+    }
+    errno = EOVERFLOW;
+    return NULL;
+}
+
+/*
+ * 夏時間かどうかの指定が無い現地時刻に使う時差を返す。戻す切り替えで 2 回ある時刻は、先の方とする。
+ * 夏時間の時差が標準時より小さい地域 (Europe/Dublin) もあるため、時差の大きい方から試す。
+ */
+static long guess_offset(const zone_t *z, int64_t civil) {
+    int larger_is_dst = z->dst_offset > z->std_offset;
+    long larger = larger_is_dst ? z->dst_offset : z->std_offset;
+    long smaller = larger_is_dst ? z->std_offset : z->dst_offset;
+    return is_dst_at(z, civil - larger) == larger_is_dst ? larger : smaller;
 }
 
 time_t wzsh_mktime(struct tm *tm) {
     const zone_t *z = current_zone();
     int64_t months = tm->tm_year * 12LL + tm->tm_mon;
     int64_t year = floor_div(months, 12);
-    int64_t civil = (days_from_civil(year + 1900, (int)(months - year * 12) + 1, 1) + tm->tm_mday - 1) * 86400
+    int64_t civil = (wzsh_days_from_civil(year + 1900, (int)(months - year * 12) + 1, 1) + tm->tm_mday - 1) * 86400
                     + tm->tm_hour * 3600LL + tm->tm_min * 60LL + tm->tm_sec;
-    time_t t = civil - z->std_offset;
-    if (z->has_dst && (tm->tm_isdst > 0 || (tm->tm_isdst < 0 && is_dst_at(z, civil - z->dst_offset)))) {
-        t = civil - z->dst_offset;
-    }
-    *tm = *wzsh_localtime(&t);
+    long offset = z->std_offset;
+    if (z->has_dst && tm->tm_isdst != 0) offset = tm->tm_isdst > 0 ? z->dst_offset : guess_offset(z, civil);
+    time_t t = civil - offset;
+    const struct tm *normalized = wzsh_localtime(&t);
+    if (!normalized) return -1;
+    *tm = *normalized;
     return t;
 }
 
@@ -267,11 +332,14 @@ time_t wzsh_timelocal(struct tm *tm) {
     return wzsh_mktime(tm);
 }
 
-/* --- strftime (C ロケール) --- */
+/* --- strftime と nl_langinfo (C ロケール) --- */
 
 static const char *const s_wdays[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
 static const char *const s_months[] = { "January", "February", "March", "April", "May", "June", "July",
                                         "August", "September", "October", "November", "December" };
+static const char *const s_abbreviated_wdays[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+static const char *const s_abbreviated_months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
 static const char *name_at(const char *const *names, int count, int i) {
     return i >= 0 && i < count ? names[i] : "?";
@@ -283,11 +351,11 @@ static int iso_week(const struct tm *tm, int *iso_year) {
     int wday = (tm->tm_wday + 6) % 7;
     int week = (tm->tm_yday - wday + 10) / 7;
     if (week < 1) {
-        int64_t prev_days = days_from_civil(year, 1, 1) - days_from_civil(year - 1, 1, 1);
+        int64_t prev_days = wzsh_days_from_civil(year, 1, 1) - wzsh_days_from_civil(year - 1, 1, 1);
         year--;
         week = (int)((tm->tm_yday + prev_days - wday + 10) / 7);
     } else if (week == 53) {
-        int64_t days = days_from_civil(year + 1, 1, 1) - days_from_civil(year, 1, 1);
+        int64_t days = wzsh_days_from_civil(year + 1, 1, 1) - wzsh_days_from_civil(year, 1, 1);
         if (tm->tm_yday - wday + 3 >= days) {
             year++;
             week = 1;
@@ -298,7 +366,7 @@ static int iso_week(const struct tm *tm, int *iso_year) {
 }
 
 /* 複数の指定子の組み合わせで表せるもの */
-static const char *composite_format(char spec) {
+const char *wzsh_composite_time_format(char spec) {
     switch (spec) {
     case 'c': return "%a %b %e %H:%M:%S %Y";
     case 'D':
@@ -312,77 +380,204 @@ static const char *composite_format(char spec) {
     }
 }
 
-static int format_piece(char *out, size_t cap, char spec, const struct tm *tm) {
-    const zone_t *z = current_zone();
-    int h12 = tm->tm_hour % 12 ? tm->tm_hour % 12 : 12;
-    int year = tm->tm_year + 1900, iso_year;
-    long offset = tm->tm_isdst > 0 ? z->dst_offset : z->std_offset;
+/* 書き込み先。入りきらなくなったら failed を立てる */
+typedef struct {
+    char *s;
+    size_t pos, max;
+    int failed;
+} output_t;
 
-    switch (spec) {
-    case '%': return snprintf(out, cap, "%%");
-    case 'n': return snprintf(out, cap, "\n");
-    case 't': return snprintf(out, cap, "\t");
-    case 'a': return snprintf(out, cap, "%.3s", name_at(s_wdays, 7, tm->tm_wday));
-    case 'A': return snprintf(out, cap, "%s", name_at(s_wdays, 7, tm->tm_wday));
-    case 'b':
-    case 'h': return snprintf(out, cap, "%.3s", name_at(s_months, 12, tm->tm_mon));
-    case 'B': return snprintf(out, cap, "%s", name_at(s_months, 12, tm->tm_mon));
-    case 'C': return snprintf(out, cap, "%02d", year / 100);
-    case 'd': return snprintf(out, cap, "%02d", tm->tm_mday);
-    case 'e': return snprintf(out, cap, "%2d", tm->tm_mday);
-    case 'g': iso_week(tm, &iso_year); return snprintf(out, cap, "%02d", iso_year % 100);
-    case 'G': iso_week(tm, &iso_year); return snprintf(out, cap, "%d", iso_year);
-    case 'H': return snprintf(out, cap, "%02d", tm->tm_hour);
-    case 'I': return snprintf(out, cap, "%02d", h12);
-    case 'j': return snprintf(out, cap, "%03d", tm->tm_yday + 1);
-    case 'k': return snprintf(out, cap, "%2d", tm->tm_hour);
-    case 'l': return snprintf(out, cap, "%2d", h12);
-    case 'm': return snprintf(out, cap, "%02d", tm->tm_mon + 1);
-    case 'M': return snprintf(out, cap, "%02d", tm->tm_min);
-    case 'p': return snprintf(out, cap, "%s", tm->tm_hour >= 12 ? "PM" : "AM");
-    case 'P': return snprintf(out, cap, "%s", tm->tm_hour >= 12 ? "pm" : "am");
-    case 's': {
-        struct tm copy = *tm;
-        return snprintf(out, cap, "%lld", (long long)wzsh_mktime(&copy));
+/* % と指定子の間に書かれた修飾 (glibc の拡張) */
+typedef struct {
+    char pad; /* '_'、'-'、'0'。指定が無ければ 0 */
+    int width;
+    int upper, change_case;
+} modifiers_t;
+
+typedef enum { KEEP_CASE, UPPER_CASE, LOWER_CASE } letter_case_t;
+
+typedef struct {
+    int64_t value;
+    int digits;
+    char pad;
+} number_t;
+
+static void put(output_t *out, char fill, int width, const char *text, size_t len) {
+    size_t padding = width > 0 && (size_t)width > len ? (size_t)width - len : 0;
+    size_t room = out->max - out->pos; /* 終端の分を含む */
+    if (out->failed || len >= room || padding >= room - len) {
+        out->failed = 1;
+        return;
     }
-    case 'S': return snprintf(out, cap, "%02d", tm->tm_sec);
-    case 'u': return snprintf(out, cap, "%d", tm->tm_wday ? tm->tm_wday : 7);
-    case 'U': return snprintf(out, cap, "%02d", (tm->tm_yday + 7 - tm->tm_wday) / 7);
-    case 'V': return snprintf(out, cap, "%02d", iso_week(tm, &iso_year));
-    case 'w': return snprintf(out, cap, "%d", tm->tm_wday);
-    case 'W': return snprintf(out, cap, "%02d", (tm->tm_yday + 7 - (tm->tm_wday + 6) % 7) / 7);
-    case 'y': return snprintf(out, cap, "%02d", ((year % 100) + 100) % 100);
-    case 'Y': return snprintf(out, cap, "%d", year);
-    case 'z': {
-        long minutes = labs(offset) / 60;
-        return snprintf(out, cap, "%c%02ld%02ld", offset < 0 ? '-' : '+', minutes / 60, minutes % 60);
-    }
-    case 'Z': return snprintf(out, cap, "%s", tm->tm_isdst > 0 ? z->dst_name : z->std_name);
-    default: return snprintf(out, cap, "%%%c", spec);
+    memset(out->s + out->pos, fill, padding);
+    memcpy(out->s + out->pos + padding, text, len);
+    out->pos += padding + len;
+}
+
+static void put_text(output_t *out, const modifiers_t *m, const char *text, letter_case_t letter_case) {
+    size_t start = out->pos, len = strlen(text);
+    put(out, m->pad == '0' ? '0' : ' ', m->width, text, len);
+    if (out->failed) return;
+    for (char *p = out->s + start; p < out->s + out->pos; p++) {
+        if (letter_case == UPPER_CASE) *p = (char)toupper((unsigned char)*p);
+        if (letter_case == LOWER_CASE) *p = (char)tolower((unsigned char)*p);
     }
 }
 
-size_t wzsh_strftime(char *s, size_t max, const char *format, const struct tm *tm) {
-    size_t pos = 0;
-    if (!s || max == 0 || !format || !tm) return 0;
-    for (const char *f = format; *f; f++) {
-        char piece[128];
-        int len = 1;
-        piece[0] = *f;
-        piece[1] = '\0';
-        if (*f == '%' && f[1]) {
-            f++;
-            if ((*f == 'E' || *f == 'O') && f[1]) f++; /* POSIX の修飾子は C ロケールでは意味を持たない */
-            const char *composite = composite_format(*f);
-            len = composite ? (int)wzsh_strftime(piece, sizeof(piece), composite, tm)
-                            : format_piece(piece, sizeof(piece), *f, tm);
-        }
-        if (len < 0 || pos + (size_t)len >= max) return 0;
-        memcpy(s + pos, piece, (size_t)len);
-        pos += (size_t)len;
+/* 桁数の既定より広い幅の指定があれば、その幅まで詰める。'-' は、既定の桁数への詰めだけを省く */
+static void put_number(output_t *out, const modifiers_t *m, number_t n) {
+    char text[32], pad = m->pad ? m->pad : n.pad;
+    int len = snprintf(text, sizeof(text), "%lld", (long long)n.value);
+    int width = pad == '-' || m->width > n.digits ? m->width : n.digits;
+    int sign = pad == '0' && n.value < 0; /* 0 で詰めるときは、符号を先に書く */
+    if (sign) put(out, ' ', 0, "-", 1);
+    put(out, pad == '0' ? '0' : ' ', width - sign, text + sign, (size_t)(len - sign));
+}
+
+/* 数値の指定子なら、値・既定の桁数・既定の詰め文字を n に入れて 1 を返す */
+static int number_field(char spec, const struct tm *tm, number_t *n) {
+    int h12 = tm->tm_hour % 12 ? tm->tm_hour % 12 : 12;
+    int64_t year = tm->tm_year + 1900LL;
+    int iso_year;
+
+    switch (spec) {
+    case 'C': *n = (number_t){ floor_div(year, 100), 2, '0' }; return 1;
+    case 'd': *n = (number_t){ tm->tm_mday, 2, '0' }; return 1;
+    case 'e': *n = (number_t){ tm->tm_mday, 2, '_' }; return 1;
+    case 'g': iso_week(tm, &iso_year); *n = (number_t){ (iso_year % 100 + 100) % 100, 2, '0' }; return 1;
+    case 'G': iso_week(tm, &iso_year); *n = (number_t){ iso_year, 1, '0' }; return 1;
+    case 'H': *n = (number_t){ tm->tm_hour, 2, '0' }; return 1;
+    case 'I': *n = (number_t){ h12, 2, '0' }; return 1;
+    case 'j': *n = (number_t){ tm->tm_yday + 1, 3, '0' }; return 1;
+    case 'k': *n = (number_t){ tm->tm_hour, 2, '_' }; return 1;
+    case 'l': *n = (number_t){ h12, 2, '_' }; return 1;
+    case 'm': *n = (number_t){ tm->tm_mon + 1, 2, '0' }; return 1;
+    case 'M': *n = (number_t){ tm->tm_min, 2, '0' }; return 1;
+    case 's': {
+        struct tm copy = *tm;
+        *n = (number_t){ wzsh_mktime(&copy), 1, '0' };
+        return 1;
     }
-    s[pos] = '\0';
-    return pos;
+    case 'S': *n = (number_t){ tm->tm_sec, 2, '0' }; return 1;
+    case 'u': *n = (number_t){ tm->tm_wday ? tm->tm_wday : 7, 1, '0' }; return 1;
+    case 'U': *n = (number_t){ (tm->tm_yday + 7 - tm->tm_wday) / 7, 2, '0' }; return 1;
+    case 'V': *n = (number_t){ iso_week(tm, &iso_year), 2, '0' }; return 1;
+    case 'w': *n = (number_t){ tm->tm_wday, 1, '0' }; return 1;
+    case 'W': *n = (number_t){ (tm->tm_yday + 7 - (tm->tm_wday + 6) % 7) / 7, 2, '0' }; return 1;
+    case 'y': *n = (number_t){ (year % 100 + 100) % 100, 2, '0' }; return 1;
+    case 'Y': *n = (number_t){ year, 1, '0' }; return 1;
+    default: return 0;
+    }
+}
+
+static const char *text_field(char spec, const struct tm *tm) {
+    const zone_t *z = current_zone();
+    switch (spec) {
+    case '%': return "%";
+    case 'n': return "\n";
+    case 't': return "\t";
+    case 'a': return name_at(s_abbreviated_wdays, 7, tm->tm_wday);
+    case 'A': return name_at(s_wdays, 7, tm->tm_wday);
+    case 'b':
+    case 'h': return name_at(s_abbreviated_months, 12, tm->tm_mon);
+    case 'B': return name_at(s_months, 12, tm->tm_mon);
+    case 'p':
+    case 'P': return tm->tm_hour >= 12 ? "PM" : "AM";
+    case 'Z': return tm->tm_isdst > 0 ? z->dst_name : z->std_name;
+    default: return NULL;
+    }
+}
+
+/* '#' は、名前を大文字に、もともと大文字の %p と %Z を小文字にする */
+static letter_case_t text_case(char spec, const modifiers_t *m) {
+    if (spec == 'P' || (m->change_case && (spec == 'p' || spec == 'Z'))) return LOWER_CASE;
+    return m->upper || m->change_case ? UPPER_CASE : KEEP_CASE;
+}
+
+static void put_zone_offset(output_t *out, const modifiers_t *m, const struct tm *tm) {
+    const zone_t *z = current_zone();
+    long offset = tm->tm_isdst > 0 ? z->dst_offset : z->std_offset;
+    long minutes = labs(offset) / 60;
+    put_text(out, m, offset < 0 ? "-" : "+", KEEP_CASE);
+    put_number(out, m, (number_t){ minutes / 60 * 100 + minutes % 60, 4, '0' });
+}
+
+/* 修飾を読み、指定子の位置を返す。E と O は C ロケールでは意味を持たないため、読み飛ばす */
+static const char *read_modifiers(const char *f, modifiers_t *m) {
+    ZeroMemory(m, sizeof(*m));
+    for (; *f && strchr("_-0^#", *f); f++) {
+        if (*f == '^') m->upper = 1;
+        else if (*f == '#') m->change_case = 1;
+        else m->pad = *f;
+    }
+    for (; isdigit((unsigned char)*f); f++) {
+        if (m->width < 100000000) m->width = m->width * 10 + (*f - '0');
+    }
+    return (*f == 'E' || *f == 'O') && f[1] ? f + 1 : f;
+}
+
+/* 1 つの指定子を書く。知らない指定子なら 0 を返す */
+static int put_field(output_t *out, const modifiers_t *m, char spec, const struct tm *tm) {
+    char composed[128];
+    number_t number;
+    const char *text = wzsh_composite_time_format(spec);
+    if (text) {
+        wzsh_strftime(composed, sizeof(composed), text, tm);
+        put_text(out, m, composed, m->upper ? UPPER_CASE : KEEP_CASE);
+    } else if ((text = text_field(spec, tm))) {
+        put_text(out, m, text, text_case(spec, m));
+    } else if (number_field(spec, tm, &number)) {
+        put_number(out, m, number);
+    } else if (spec == 'z') {
+        put_zone_offset(out, m, tm);
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+size_t wzsh_strftime(char *s, size_t max, const char *format, const struct tm *tm) {
+    if (!s || max == 0 || !format || !tm) return 0;
+    output_t out = { s, 0, max, 0 };
+    for (const char *f = format; *f && !out.failed; f++) {
+        const char *start = f;
+        modifiers_t m;
+        if (*f == '%') {
+            f = read_modifiers(f + 1, &m);
+            if (*f && put_field(&out, &m, *f, tm)) continue;
+            if (!*f) f--;
+        }
+        put(&out, ' ', 0, start, (size_t)(f - start) + 1); /* 知らない指定は、そのまま書く */
+    }
+    if (out.failed) return 0;
+    s[out.pos] = '\0';
+    return out.pos;
+}
+
+/* 値は glibc の C.UTF-8 に合わせる。元号 (ERA など) と桁区切りは、glibc でも空である */
+static const char *langinfo_text(nl_item item) {
+    if (item >= DAY_1 && item <= DAY_7) return s_wdays[item - DAY_1];
+    if (item >= ABDAY_1 && item <= ABDAY_7) return s_abbreviated_wdays[item - ABDAY_1];
+    if (item >= MON_1 && item <= MON_12) return s_months[item - MON_1];
+    if (item >= ABMON_1 && item <= ABMON_12) return s_abbreviated_months[item - ABMON_1];
+    switch (item) {
+    case CODESET: return wzsh_mb_cur_max() > 1 ? "UTF-8" : "ANSI_X3.4-1968";
+    case D_T_FMT: return wzsh_composite_time_format('c');
+    case D_FMT: return wzsh_composite_time_format('x');
+    case T_FMT: return wzsh_composite_time_format('X');
+    case T_FMT_AMPM: return wzsh_composite_time_format('r');
+    case AM_STR: return "AM";
+    case PM_STR: return "PM";
+    case RADIXCHAR: return ".";
+    case YESEXPR: return "^[yY]";
+    case NOEXPR: return "^[nN]";
+    case CRNCYSTR: return "-";
+    default: return "";
+    }
+}
+
+char *wzsh_nl_langinfo(nl_item item) {
+    return (char *)(uintptr_t)langinfo_text(item);
 }
 
 /* --- 時計 --- */
