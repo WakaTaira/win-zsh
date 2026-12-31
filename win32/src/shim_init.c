@@ -36,7 +36,7 @@ int g_is_forked_child = 0;
 
 wchar_t g_self_exe_w[MAX_PATH];
 char g_self_exe_posix[MAX_PATH * 3];
-char g_share_functions_posix[MAX_PATH * 3];
+char g_share_functions_posix[WZSH_PATH_BYTES];
 wchar_t g_sysconf_dir_w[MAX_PATH];
 
 wzsh_child_handle_t *g_children;
@@ -295,6 +295,20 @@ static void init_sysconf_dir(void) {
     if (n == 0 || n >= MAX_PATH) g_sysconf_dir_w[0] = L'\0';
 }
 
+/* zsh.exe のフォルダから見た rel が実在すれば、付属の関数の場所に決めて 1 を返す */
+static int use_functions_dir(const wchar_t *rel) {
+    /* zsh.exe のパスは 260 文字未満でも、組み立てたパスはそれを超えることがある */
+    wchar_t joined[WZSH_PATH_CHARS], full[WZSH_PATH_CHARS];
+    const wchar_t *leaf = wcsrchr(g_self_exe_w, L'\\');
+    int dir_len = leaf ? (int)(leaf - g_self_exe_w) : 0;
+    _snwprintf(joined, WZSH_PATH_CHARS, L"%.*ls\\%ls", dir_len, g_self_exe_w, rel);
+    DWORD len = GetFullPathNameW(joined, WZSH_PATH_CHARS, full, NULL);
+    if (len == 0 || len >= WZSH_PATH_CHARS) return 0;
+    if (GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES) return 0;
+    wzsh_win32_to_posix(full, g_share_functions_posix, sizeof(g_share_functions_posix));
+    return 1;
+}
+
 static void init_self_paths(void) {
     if (GetModuleFileNameW(NULL, g_self_exe_w, MAX_PATH) >= MAX_PATH) {
         /* 途中で切れた場所からは、付属の関数や設定を見つけられない */
@@ -305,34 +319,11 @@ static void init_self_paths(void) {
     init_sysconf_dir();
     wzsh_win32_to_posix(g_self_exe_w, g_self_exe_posix, sizeof(g_self_exe_posix));
 
-    /* <exe_dir>/share/zsh/functions または開発ツリーの upstream/zsh/Functions を探索 */
-    wchar_t dir_w[MAX_PATH];
-    wcsncpy(dir_w, g_self_exe_w, MAX_PATH - 1);
-    dir_w[MAX_PATH - 1] = L'\0';
-    wchar_t *slash = wcsrchr(dir_w, L'\\');
-    if (slash) *slash = L'\0';
-
-    wchar_t cand1[MAX_PATH];
-    _snwprintf(cand1, MAX_PATH, L"%ls\\share\\zsh\\functions", dir_w);
-    if (GetFileAttributesW(cand1) != INVALID_FILE_ATTRIBUTES) {
-        wzsh_win32_to_posix(cand1, g_share_functions_posix, sizeof(g_share_functions_posix));
-        return;
-    }
-    _snwprintf(cand1, MAX_PATH, L"%ls\\..\\share\\zsh\\functions", dir_w);
-    if (GetFileAttributesW(cand1) != INVALID_FILE_ATTRIBUTES) {
-        wchar_t full_w[MAX_PATH];
-        if (GetFullPathNameW(cand1, MAX_PATH, full_w, NULL)) {
-            wzsh_win32_to_posix(full_w, g_share_functions_posix, sizeof(g_share_functions_posix));
-            return;
-        }
-    }
-    _snwprintf(cand1, MAX_PATH, L"%ls\\..\\upstream\\zsh\\Functions", dir_w);
-    if (GetFileAttributesW(cand1) != INVALID_FILE_ATTRIBUTES) {
-        wchar_t full_w[MAX_PATH];
-        if (GetFullPathNameW(cand1, MAX_PATH, full_w, NULL)) {
-            wzsh_win32_to_posix(full_w, g_share_functions_posix, sizeof(g_share_functions_posix));
-            return;
-        }
+    /* zsh.exe のフォルダを基準に、配布物、開発ツリーの順に探す */
+    static const wchar_t *const places[] = { L"share\\zsh\\functions", L"..\\share\\zsh\\functions",
+                                             L"..\\upstream\\zsh\\Functions" };
+    for (size_t i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
+        if (use_functions_dir(places[i])) return;
     }
     strcpy(g_share_functions_posix, "/usr/local/share/zsh/functions");
 }
@@ -502,6 +493,30 @@ static void normalize_path_env(void) {
     free(out);
 }
 
+/*
+ * Git Bash などから "/c/Users/x" の形で渡された HOME を "C:/Users/x" へ直す。cd した後の $PWD の形と揃え、~ と対応させる。
+ * そのドライブが無いと、変換の結果は今いるドライブの下のパスになる。別の場所を指すため、元の値を残す。
+ */
+static const char *home_with_drive(const char *home) {
+    int is_mount = home[0] == '/' && isalpha((unsigned char)home[1]) && (home[2] == '/' || home[2] == '\0');
+    if (!is_mount) return home;
+    const char *converted = wzsh_normalize_cd_path(home);
+    int same_drive = converted[0] == toupper((unsigned char)home[1]) && converted[1] == ':';
+    return same_drive ? converted : home;
+}
+
+/*
+ * 起動元が "C:\x" や "/c/x" の形で渡した PWD を、cd した後と同じ "C:/x" へ揃える。
+ * zsh は、今の場所を指していればこの文字列をそのまま $PWD に使い、'/' だけを区切りとして ".." を処理する。
+ * "C:\x\y" のままでは全体が 1 つの要素とみなされ、cd .. がドライブの直下へ移ってしまう。
+ */
+static void normalize_initial_pwd(void) {
+    const char *pwd = getenv("PWD");
+    if (!pwd) return;
+    int has_drive = isalpha((unsigned char)pwd[0]) && pwd[1] == ':';
+    if (has_drive || pwd[0] == '/' || pwd[0] == '\\') wzsh_setenv("PWD", wzsh_normalize_cd_path(pwd), 1);
+}
+
 /* HOME / USER / TERM 等の必須シェル環境変数を整える */
 static void normalize_initial_env(int is_nested) {
     const char *home = getenv("HOME");
@@ -518,8 +533,9 @@ static void normalize_initial_env(int is_nested) {
         strncpy(buf, home, sizeof(buf) - 1);
         buf[sizeof(buf) - 1] = '\0';
         wzsh_slashes_to_posix(buf);
-        wzsh_setenv("HOME", buf, 1);
+        wzsh_setenv("HOME", home_with_drive(buf), 1);
     }
+    normalize_initial_pwd();
 
     if (!getenv("USER")) {
         const char *uname = getenv("USERNAME");

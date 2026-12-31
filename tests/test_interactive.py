@@ -358,6 +358,115 @@ def test_menu_selection(s: Session) -> None:
     run(s, "print -r -- at=${PWD:t}; cd ~/work", r"\nat=alpha_(one|two)")
 
 
+def line_after(s: Session, keys: str, pause: float = 0.6) -> str:
+    """行を空にしてから keys を打ち、編集中の行の内容を返す。"""
+    s.send("\x15")
+    time.sleep(0.1)
+    s.send(keys)
+    time.sleep(pause)
+    s.mark()
+    s.send("\x18b")
+    expect(s, r"LINE<.*>ENDLINE")
+    return re.search(r"LINE<(.*)>ENDLINE", s.text(), re.S)[1]
+
+
+def show_line_with_key(s: Session) -> None:
+    """編集中の行を表示するキー (Ctrl-X b) を加える。"""
+    run(s, 'show() { zle -M "LINE<$BUFFER>END""LINE" }; print a$((1+1))', r"\na2")
+    run(s, "zle -N show; bindkey '^Xb' show; print b$((1+1))", r"\nb2")
+
+
+def test_undo_after_paste(s: Session) -> None:
+    """bracketed-paste-magic で貼り付けた後、貼り付けの前に打った文字まで元に戻せること。"""
+    show_line_with_key(s)
+    magic = "autoload -Uz bracketed-paste-magic; zle -N bracketed-paste"
+    run(s, f"{magic} bracketed-paste-magic; print c$((1+1))", r"\nc2")
+    s.mark()
+    s.send("abc ")
+    time.sleep(0.3)
+    s.send("\x1b[200~hello \x1b[201~")
+    expect(s, "abc hello")
+    for _ in range(5):
+        s.send("\x1f")
+        time.sleep(0.1)
+    run(s, "print alive", r"\nalive")
+
+
+def test_history_after_pop_in_widget(s: Session) -> None:
+    """行編集の外で fc -p した履歴をウィジェットの中で fc -P で戻しても、同じ行で履歴をたどれること。"""
+    show_line_with_key(s)
+    run(s, "print one$((1+1))", r"\none2")
+    run(s, "print two$((1+1))", r"\ntwo2")
+    run(s, "pop() { fc -P }; zle -N pop; bindkey '^Xp' pop; print c$((1+1))", r"\nc2")
+    run(s, "fc -p ~/other_history; print d$((1+1))", r"\nd2")
+    line = line_after(s, "abc\x18p" + "\x1b[A" * 3)
+    assert line == "print one$((1+1))", line
+
+
+def test_unbound_keys_are_ignored(s: Session) -> None:
+    """割り当ての無いキーを押しても、制御文字の残りが行に入らないこと。続きの文字は入ること。"""
+    show_line_with_key(s)
+    page_up, f5, ctrl_delete = "\x1b[5~", "\x1b[15~", "\x1b[3;5~"
+    shift_delete, alt_right, shift_f5 = "\x1b[3;2~", "\x1b[1;3C", "\x1b[15;2~"
+    for key in (page_up, f5, ctrl_delete, shift_delete, alt_right, shift_f5):
+        line = line_after(s, "ab" + key + "日c", 0.3)
+        assert line == "ab日c", f"{key!r}: {line!r}"
+    assert line_after(s, "ab\x1b[D-", 0.3) == "a-b", "割り当てのあるキーが効かない"
+
+
+def prepare_spaced_names(s: Session) -> None:
+    folder = AREA / "spaced" / "a b c"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("a b c", "d e f"):
+        (folder / name).touch()
+    show_line_with_key(s)
+    run(s, "cd ~/spaced; print c$((1+1))", r"\nc2")
+
+
+def test_brace_completion_after_spaces(s: Session) -> None:
+    """空白を含むフォルダの後で波かっこを使って補完しても、行が壊れず、続きも補完できること。"""
+    prepare_spaced_names(s)
+    s.send("ls a\\ b\\ c/{\t")
+    expect(s, r"a\\ b\\ c +d\\ e\\ f")
+    assert line_after(s, "ls a\\ b\\ c/{\t") == "ls a\\ b\\ c/{"
+    line = line_after(s, "ls a\\ b\\ c/{a\\ b\\ c,d\t")
+    assert line.startswith("ls a\\ b\\ c/{a\\ b\\ c,d\\ e\\ f"), line
+
+
+def test_completion_inside_nested_quotes(s: Session) -> None:
+    """trap の引数の中で、単一引用符の中に \\ があっても、補完でシェルが落ちないこと。"""
+    prepare_spaced_names(s)
+    for typed, expected in (
+        (r"""trap "cat 'C:\Users\x' zz""", r"""trap "cat 'C:\Users\x' zz"""),
+        (r"""trap "grep 'a\.b\.c' zz""", r"""trap "grep 'a\.b\.c' zz"""),
+        (r"""trap "cat 'C:\Users\x' a""", r"""trap "cat 'C:\\Users\\x' a\\ b\\ c/"""),
+        (r"""trap "cat C:\\x a""", r"""trap "cat C:\\x a\\ b\\ c/"""),
+    ):
+        line = line_after(s, typed + "\t", 1)
+        assert line == expected, f"{typed}: {line}"
+    s.send("\x15")
+    run(s, "print alive", r"\nalive")
+
+
+def test_completion_inside_nested_word(s: Session) -> None:
+    """入れ子の引用符の中で、単語の途中から補完しても、補完関数に正しい単語が渡り、行も壊れないこと。"""
+    prepare_spaced_names(s)
+    body = 'compset -q; got="$PREFIX|$SUFFIX|$words[CURRENT]"; compadd -U -- ZZ'
+    run(s, f"setopt complete_in_word; _q() {{ {body} }}; print d$((1+1))", r"\nd2")
+    show = """show() { zle -M "LINE<$got $BUFFER>END""LINE" }"""
+    run(s, f"compdef _q qq; {show}; print e$((1+1))", r"\ne2")
+    # カーソルの前と後、補完後の行。a と b が、カーソルの両側の文字になる
+    for before, after, word, line in (
+        ("cat a", r"b'c\d'", r"a|b'c\d'|ab'c\d'", "cat ZZ"),
+        ("cat a", r"b\\\\c", r"a|b\\c|ab\\c", "cat ZZ"),
+        (r"cat 'C:\U' a", "b", "a|b|ab", r"cat 'C:\\U' ZZ"),
+        (r"cat a\\\\b", r"c\\\\d x\\\\y", r"a\\b|c\\d|a\\bc\\d", r"cat ZZ x\\\\y"),
+    ):
+        keys = f'qq "{before}{after}"' + "\x1b[D" * (len(after) + 1) + "\t"
+        got = line_after(s, keys, 1)
+        assert got == f'{word} qq "{line}"', f"{before}|{after}: {got}"
+
+
 def test_git_option_completion(s: Session) -> None:
     s.mark()
     s.send("git che\t")

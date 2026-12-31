@@ -61,6 +61,8 @@
 #define USE_STACK_ALLOCATION 1
 #define HAVE_UNION_INIT 1
 #define MAX_FUNCTION_DEPTH 1000
+/* rzsh のように r で始まる名前で起動したら、制限付きモードにする (configure の既定) */
+#define RESTRICTED_R 1
 
 /* POSIX シャドウヘッダ有効化 */
 #define HAVE_SYS_TYPES_H 1

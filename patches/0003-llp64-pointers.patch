@@ -53,7 +53,7 @@ index 5d7065ae0..9b853fd14 100644
  /* Information for in-string colours. */
  
 diff --git a/Src/Zle/compresult.c b/Src/Zle/compresult.c
-index 00f81ee08..9e75cfccc 100644
+index 00f81ee08..2a0390494 100644
 --- a/Src/Zle/compresult.c
 +++ b/Src/Zle/compresult.c
 @@ -228,7 +228,7 @@ cline_str(Cline l, int ins, int *csp, LinkList posl)

@@ -1,0 +1,33 @@
+0023-upstream-tied-unique
+
+本家 55021 の先取り。関数の中で結び付けた変数に typeset -U を使うと落ちる問題を直す。
+
+  Src/builtin.c  +4 -5
+
+diff --git a/Src/builtin.c b/Src/builtin.c
+index 8329f59e3..fef658019 100644
+--- a/Src/builtin.c
++++ b/Src/builtin.c
+@@ -2211,7 +2252,6 @@ typeset_single(char *cname, char *pname, Param pm, int func,
+ 	    return pm;
+ 	}
+ 	if ((on & PM_UNIQUE) && !(pm->node.flags & PM_READONLY & ~off)) {
+-	    Param apm;
+ 	    char **x;
+ 	    if (PM_TYPE(pm->node.flags) == PM_ARRAY) {
+ 		x = (*pm->gsu.a->getfn)(pm);
+@@ -2222,10 +2262,10 @@ typeset_single(char *cname, char *pname, Param pm, int func,
+ 		    (*pm->gsu.a->setfn)(pm, x);
+ 		} else if (pm->ename && x)
+ 		    arrfixenv(pm->ename, x);
+-	    } else if (PM_TYPE(pm->node.flags) == PM_SCALAR && pm->ename &&
+-		       (apm =
+-			(Param) paramtab->getnode(paramtab, pm->ename))) {
+-		x = (*apm->gsu.a->getfn)(apm);
++	    } else if (PM_TYPE(pm->node.flags) == PM_SCALAR && pm->ename) {
++		x = *(pm->node.flags & PM_SPECIAL
++		      ? (char ***)pm->u.data
++		      : ((struct tieddata *)pm->u.data)->arrptr);
+ 		uniqarray(x);
+ 		if (x)
+ 		    arrfixenv(pm->node.nam, x);

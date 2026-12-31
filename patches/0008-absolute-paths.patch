@@ -9,6 +9,7 @@
   Src/glob.c  +8 -0
   Src/hashtable.c  +1 -1
   Src/hist.c  +52 -21
+  Src/prompt.c  +6 -0
   Src/subst.c  +7 -2
   Src/utils.c  +45 -18
 
@@ -26,7 +27,7 @@ index a3fec1daa..be3c00485 100644
      }
      for(; !errflag && !(err & 2) && *args; args++) {
 diff --git a/Src/Zle/compctl.c b/Src/Zle/compctl.c
-index 08355d1b9..72962737f 100644
+index 08355d1b9..936f67119 100644
 --- a/Src/Zle/compctl.c
 +++ b/Src/Zle/compctl.c
 @@ -1991,7 +1991,7 @@ addmatch(char *s, char *t)
@@ -39,7 +40,7 @@ index 08355d1b9..72962737f 100644
  	      (addwhat > 0 &&
  	       ((!(hn->flags & PM_UNSET) &&
 diff --git a/Src/builtin.c b/Src/builtin.c
-index 8329f59e3..d5a00d90f 100644
+index 8329f59e3..fef658019 100644
 --- a/Src/builtin.c
 +++ b/Src/builtin.c
 @@ -960,6 +960,18 @@ cd_get_dest(char *nam, char **argv, int hard, int func)
@@ -167,7 +168,7 @@ index 8329f59e3..d5a00d90f 100644
  			char *ptrd, *ptrs;
  			if (dest == src)
  			    *dest = '.';
-@@ -3091,7 +3132,7 @@ check_autoload(Shfunc shf, char *name, Options ops, int func)
+@@ -3091,7 +3131,7 @@ check_autoload(Shfunc shf, char *name, Options ops, int func)
  	}
  	if (getfpfunc(shf->node.nam, NULL, &dir_path, NULL, 1)) {
  	    dircache_set(&shf->filename, NULL);
@@ -176,7 +177,7 @@ index 8329f59e3..d5a00d90f 100644
  		dir_path = zhtricat(metafy(zgetcwd(), -1, META_HEAPDUP),
  				    "/", dir_path);
  		dir_path = xsymlink(dir_path, 1);
-@@ -3150,7 +3191,7 @@ static void
+@@ -3150,7 +3190,7 @@ static void
  add_autoload_function(Shfunc shf, char *funcname)
  {
      char *nam;
@@ -185,7 +186,7 @@ index 8329f59e3..d5a00d90f 100644
  	(nam = strrchr(funcname, '/')) && nam[1] &&
  	(shf->node.flags & PM_UNDEFINED)) {
  	char *dir;
-@@ -3607,7 +3648,10 @@ bin_functions(char *name, char **argv, Options ops, int func)
+@@ -3607,7 +3647,10 @@ bin_functions(char *name, char **argv, Options ops, int func)
  		removetrapnode(sigidx);
  	    }
  
@@ -197,7 +198,7 @@ index 8329f59e3..d5a00d90f 100644
  		char *base = strrchr(*argv, '/') + 1;
  		if (*base &&
  		    (shf = (Shfunc) shfunctab->getnode(shfunctab, base))) {
-@@ -3994,7 +4038,7 @@ bin_whence(char *nam, char **argv, Options ops, int func)
+@@ -3994,7 +4037,7 @@ bin_whence(char *nam, char **argv, Options ops, int func)
  
  	/* Option -a is to search the entire path, *
  	 * rather than just looking for one match. */
@@ -207,7 +208,7 @@ index 8329f59e3..d5a00d90f 100644
  
  	    pushheap();
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..3016bd173 100644
+index 5b4370441..257cc7742 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -474,7 +485,7 @@ zexecve(char *pth, char **argv, char **newenvp)
@@ -359,10 +360,10 @@ index 75b06c4ad..a74c3001e 100644
  			     "/", value);
  	    value = xsymlink(value, 1);
 diff --git a/Src/hist.c b/Src/hist.c
-index 4be7ed75b..35131b64f 100644
+index 4be7ed75b..b11979462 100644
 --- a/Src/hist.c
 +++ b/Src/hist.c
-@@ -928,7 +928,7 @@ histsubchar(int c)
+@@ -928,7 +929,7 @@ histsubchar(int c)
  		sline = casemodify(sline, CASMOD_UPPER);
  		break;
  	    case 'P':
@@ -371,7 +372,7 @@ index 4be7ed75b..35131b64f 100644
  		    char *here = zgetcwd();
  		    if (here[strlen(here)-1] != '/')
  			sline = zhtricat(metafy(here, -1, META_HEAPDUP), "/", sline);
-@@ -1865,12 +1865,12 @@ hcomsearch(char *str)
+@@ -1865,12 +1866,12 @@ hcomsearch(char *str)
  int
  chabspath(char **junkptr)
  {
@@ -386,7 +387,7 @@ index 4be7ed75b..35131b64f 100644
  	char *here = zgetcwd();
  	if (here[strlen(here)-1] != '/')
  	    *junkptr = zhtricat(metafy(here, -1, META_HEAPDUP), "/", *junkptr);
-@@ -1878,8 +1878,9 @@ chabspath(char **junkptr)
+@@ -1878,8 +1879,9 @@ chabspath(char **junkptr)
  	    *junkptr = dyncat(here, *junkptr);
      }
  
@@ -398,7 +399,7 @@ index 4be7ed75b..35131b64f 100644
  
  #ifdef HAVE_SUPERROOT
      while (*current == '/' && current[1] == '.' && current[2] == '.' &&
-@@ -1894,41 +1895,44 @@ chabspath(char **junkptr)
+@@ -1894,41 +1896,44 @@ chabspath(char **junkptr)
      for (;;) {
  	if (*current == '/') {
  #ifdef __CYGWIN__
@@ -450,7 +451,7 @@ index 4be7ed75b..35131b64f 100644
  		} else {
  		    return 0;
  		}
-@@ -1960,6 +1964,7 @@ chrealpath(char **junkptr, char mode, int use_heap)
+@@ -1960,6 +1965,7 @@ chrealpath(char **junkptr, char mode, int use_heap)
  {
      char *str;
  #ifdef HAVE_REALPATH
@@ -458,7 +459,7 @@ index 4be7ed75b..35131b64f 100644
  # ifdef REALPATH_ACCEPTS_NULL
      char *lastpos, *nonreal, *real;
  # else
-@@ -1984,12 +1989,14 @@ chrealpath(char **junkptr, char mode, int use_heap)
+@@ -1984,12 +1990,14 @@ chrealpath(char **junkptr, char mode, int use_heap)
       * Notice that this means you cannot pass relative paths into this
       * function!
       */
@@ -474,7 +475,7 @@ index 4be7ed75b..35131b64f 100644
      lastpos = strend(*junkptr);
      nonreal = lastpos + 1;
  
-@@ -2005,24 +2012,28 @@ chrealpath(char **junkptr, char mode, int use_heap)
+@@ -2005,24 +2013,28 @@ chrealpath(char **junkptr, char mode, int use_heap)
  	if (errno == EINVAL || errno == ENOMEM)
  	    return 0;
  
@@ -511,7 +512,7 @@ index 4be7ed75b..35131b64f 100644
  
      use_heap = (use_heap ? META_HEAPDUP : META_DUP);
      if (real) {
-@@ -2045,6 +2056,26 @@ remtpath(char **junkptr, int count)
+@@ -2045,6 +2057,26 @@ remtpath(char **junkptr, int count)
  {
      char *str = strend(*junkptr);
  
@@ -538,6 +539,23 @@ index 4be7ed75b..35131b64f 100644
      /* ignore trailing slashes */
      while (str >= *junkptr && IS_DIRSEP(*str))
  	--str;
+diff --git a/Src/prompt.c b/Src/prompt.c
+index 7787cfff2..d26839ee9 100644
+--- a/Src/prompt.c
++++ b/Src/prompt.c
+@@ -124,6 +124,12 @@ promptpath(char *p, int npath, int tilde)
+     if (tilde && ((nd = finddir(p))))
+ 	modp = tricat("~", nd->node.nam, p + strlen(nd->dir));
+ 
++#ifdef _WIN32
++    /* The root of a drive ("C:/") has no component to pick out. */
++    if (IS_WIN_DRIVE(modp) && !modp[3])
++	npath = 0;
++#endif
++
+     if (npath) {
+ 	char *sptr;
+ 	if (npath > 0) {
 diff --git a/Src/subst.c b/Src/subst.c
 index f45192622..9c1521117 100644
 --- a/Src/subst.c

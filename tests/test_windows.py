@@ -1246,6 +1246,162 @@ def test_relative_command_after_cd(exe: Path) -> None:
         check(started.stdout.split(), want)
 
 
+def test_inherited_pwd_spelling(exe: Path) -> None:
+    """PWD や HOME がどの書き方で渡されても、$PWD が C:/ の形になり、cd .. が 1 つ上へ移ること。"""
+    script = "print -r -- $PWD; print -P %~; cd ..; print -r -- $PWD; $PY -c "
+    script += "'import os; print(os.getcwd()); print(os.environ[\"PWD\"])'"
+    with work_dir() as work:
+        base = Path(work).resolve()
+        place = base / "home" / "p"
+        place.mkdir(parents=True)
+        drive, rest = place.as_posix().split(":", 1)
+        spellings = [str(place), str(place) + "\\", place.as_posix(), str(base)]
+        spellings += [f"/{drive.lower()}{rest}", f"{drive.lower()}:{rest}"]
+        parent = place.parent.as_posix()
+        for pwd in spellings:
+            env = os.environ | {"PWD": pwd, "HOME": f"/{drive.lower()}{rest}/none"}
+            done = run_in(exe, place, script, env)
+            here = place.as_posix() + "/" * pwd.endswith("\\")
+            want = [here, here, parent, str(place.parent), parent]
+            check((pwd, done), (pwd, want))
+        env = os.environ | {"HOME": f"/{drive.lower()}{rest}"}
+        done = run_in(exe, place, "print -r -- $PWD; print -P %~", env)
+        check(done, [place.as_posix(), "~"])
+
+
+def test_home_on_missing_drive(exe: Path) -> None:
+    """無いドライブを /z/... の形で指す HOME を、別のドライブのパスに書き換えないこと。"""
+    used = ctypes.windll.kernel32.GetLogicalDrives()
+    free = [chr(ord("a") + i) for i in range(26) if not used >> i & 1]
+    if not free:
+        print("    (空いているドライブ文字が無いため省略)")
+        return
+    home = f"/{free[-1]}/none"
+    done = run_in(exe, ROOT, "print -r -- $HOME", os.environ | {"HOME": home})
+    check(done, [home])
+
+
+def run_in(exe: Path, folder: Path, script: str, env: dict[str, str]) -> list[str]:
+    done = subprocess.run(
+        [str(exe), "-fc", script],
+        cwd=folder,
+        env=env | {"PY": Path(sys.executable).as_posix()},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        creationflags=NO_WINDOW,
+    )
+    return done.stdout.splitlines()
+
+
+def test_prompt_at_drive_root(exe: Path) -> None:
+    """ドライブの直下でも、場所を切り詰めるプロンプトの書式が空にならないこと。"""
+    script = "cd $1; print -rP -- '%c %C %. %1~ %1/ %2~ %~'"
+    for place, short, two in (
+        ("C:/", "C:/", "C:/"),
+        ("C:/Windows", "Windows", "C:/Windows"),
+    ):
+        done = zsh(exe, "-fc", script, "zsh", place)
+        check(done.stdout.split(), [short] * 5 + [two, place])
+    check(zsh(exe, "-fc", "cd C:/; print -P %-1~").stdout, "C:/\n")
+
+
+def test_restricted_by_name(exe: Path) -> None:
+    """r で始まる名前で起動すると、制限付きモードになること。"""
+    script = "print $options[restricted]; cd / && print moved"
+    for name, want in (
+        ("rzsh", "on"),
+        ("-rzsh", "on"),
+        ("C:\\bin\\rzsh.exe", "on"),
+        ("zsh", "off"),
+    ):
+        done = subprocess.run(
+            [name, "-fc", script],
+            executable=str(exe),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=NO_WINDOW,
+        )
+        moved = ["moved"] if want == "off" else []
+        check((name, done.stdout.split()), (name, [want, *moved]))
+    with work_dir() as work:
+        # 台本の名前は、制限とは関係しない
+        Path(work, "run").write_text("#!/bin/zsh -f\nprint $options[restricted]\n")
+        body = f"cd {shlex.quote(Path(work).as_posix())}; ./run; zsh -f run"
+        check(zsh(exe, "-fc", body).stdout.split(), ["off", "off"])
+
+
+def test_command_lookup(exe: Path) -> None:
+    """PATH の検索が、どの形のコマンドも見つけ、無い名前を無いと答えること。置いた直後のものも見つけること。"""
+    program = Path(os.environ["SYSTEMROOT"], "System32", "hostname.exe")
+    script = """path=($WORK $path); w() { print -r -- ${$(whence -p -- $1):-none} }
+for name in tool only batch script text 'odd?' folder miss 'mi*' tool.; do w $name; done
+w /usr/bin/env; w late; print '#!/bin/sh' > $WORK/late; w late; rm $WORK/late; w late"""
+    with work_dir() as work:
+        folder = Path(work).resolve()
+        shutil.copy(program, folder / "tool.exe")
+        shutil.copy(program, folder / "only.com")
+        (folder / "batch.cmd").write_text("@echo off\n")
+        (folder / "script").write_text("#!/bin/sh\n")
+        (folder / "text").write_text("plain\n")
+        (folder / "folder").mkdir()
+        # zsh は、使えない文字を私用領域の文字に置き換えて保存する
+        (folder / "odd\uf03f").write_text("#!/bin/sh\n")
+        script = "zmodload -F zsh/files b:rm\n" + script
+        done = zsh(exe, "-fc", script, WORK=folder.as_posix())
+    base = folder.as_posix() + "/"
+    found = [base + name for name in ("tool", "only", "batch", "script")]
+    want = [*found, "none", base + "odd?", "none", "none", "none"]
+    lines = done.stdout.splitlines()
+    check(lines[:9], want)
+    check(lines[10:], ["/usr/bin/env", "none", base + "late", "none"])
+
+
+def test_command_in_unlistable_folder(exe: Path) -> None:
+    """一覧を禁止したフォルダでも、開けるコマンドは見つかること。"""
+    program = Path(os.environ["SYSTEMROOT"], "System32", "hostname.exe")
+    user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
+    with work_dir() as work:
+        folder = Path(work, "closed")
+        folder.mkdir()
+        shutil.copy(program, folder / "tool.exe")
+        change = ["icacls", str(folder)]
+        deny = [*change, "/deny", f"{user}:(RD)"]
+        subprocess.run(deny, check=True, capture_output=True)
+        try:
+            script = "path=($WORK $path); whence -p tool"
+            done = zsh(exe, "-fc", script, WORK=folder.as_posix())
+        finally:
+            subprocess.run([*change, "/remove:d", user], capture_output=True)
+        check(done.stdout, folder.as_posix() + "/tool\n")
+
+
+def test_backported_fixes(exe: Path) -> None:
+    """本家の master から先取りした修正。Linux の zsh 5.9.1 でも起きるため、突き合わせの検査には置けない。"""
+    for script, want in (
+        ("functions[f]='print 出力'; functions[g]=$functions[f]; f; g", "出力 出力"),
+        ("functions=(f 'print 漢字'); f", "漢字"),
+        ("( : | : & (print last) ); print $?", "last 0"),
+        ("x=$( : | : & (print last) ); print $? $x", "0 last"),
+        (
+            f"{shlex.quote(exe.as_posix())} -fc ': | : & (print last)'; print $?",
+            "last 0",
+        ),
+        (
+            "typeset -T V v=(a b a); f() { local -i v=1; typeset -gU V }; f; print $v",
+            "a b",
+        ),
+        (
+            "f() { local -h path=x; typeset -gU PATH }; PATH=/a:/b:/a; f; print $PATH",
+            "/a:/b",
+        ),
+    ):
+        done = zsh(exe, "-fc", script)
+        check((script, done.stdout.split()), (script, want.split()))
+
+
 def test_cwd_is_free_after_exit(exe: Path) -> None:
     """zsh が終わった直後に、作業フォルダを消せること。"""
     for _ in range(20):
@@ -1650,6 +1806,22 @@ command cat < a | command cat; command sleep 9 & kill $!; wait $!; print $?"""
         lines = ["hi", "sub hi", "cs a", "hi", '[a b][q"][*][\\] 7', "400 hi unset"]
         lines += ["hi", "x y", "400 x y", "hi", "143"]
         check(done.stdout.splitlines(), lines)
+
+
+def test_long_install_path(exe: Path) -> None:
+    """zsh.exe のパスが 260 文字に近くても、付属の関数が見つかること。"""
+    for length in (244, 245, 252, 259):
+        with long_dir(length - len("\\bin\\zsh.exe")) as folder:
+            place = Path(f"\\\\?\\{folder}")
+            functions = place / "share/zsh/functions"
+            functions.mkdir(parents=True)
+            (functions / "sample").write_text("print found\n")
+            (place / "bin").mkdir()
+            shutil.copy(exe, place / "bin/zsh.exe")
+            copied = Path(folder, "bin", "zsh.exe")
+            check(len(str(copied)), length)
+            done = zsh(copied, "-fc", "autoload -Uz sample; sample")
+            check((length, done.stdout), (length, "found\n"))
 
 
 def test_long_cwd_through_shim(exe: Path) -> None:

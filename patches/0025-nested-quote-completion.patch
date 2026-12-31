@@ -1,0 +1,105 @@
+0025-nested-quote-completion
+
+引用符が入れ子になった場所で補完すると、文字列の外へ書き込んで落ちることがある問題を直す。
+本家へは workers/55337 で報告されているが、master でも直っていない。
+
+  Src/Zle/compcore.c  +29 -13
+
+diff --git a/Src/Zle/compcore.c b/Src/Zle/compcore.c
+index 52294ee53..09c409abd 100644
+--- a/Src/Zle/compcore.c
++++ b/Src/Zle/compcore.c
+@@ -1503,6 +1502,8 @@ set_comp_sep(void)
+      * dq: backslash-removals for double quotes
+      * odq: value of dq before modification for active (Bnull'ed)
+      *      backslashes, or something.
++     * dqb: the part of odq removed before the cursor, except for \".
++     * dqw: value of dq before the word being examined.
+      * sq: quote-removals for single quotes; either RCQUOTES or '\'' which
+      *     are specially handled (but currently only if RCQUOTES is not
+      *     set, which isn't necessarily correct if the quotes were typed by
+@@ -1517,7 +1518,7 @@ set_comp_sep(void)
+      *      when stripping single quotes: 1 for RCQUOTES, 3 otherwise
+      *      (because we leave a "'" in the final string).
+      */
+-    int dq = 0, odq, sq = 0, qttype, sqq = 0, lsq = 0, qa = 0;
++    int dq = 0, odq, dqb = 0, dqw, sq = 0, qttype, sqq = 0, lsq = 0, qa = 0;
+     /* dolq: like sq and dq but for dollars quoting. */
+     int dolq = 0;
+     /* remember some global variable values (except lp is local) */
+@@ -1593,9 +1594,14 @@ set_comp_sep(void)
+                 chuck(p);
+ 		if (*p == '"')
+ 		    zlemetacs--;
+-		else if (j > zlemetacs) {
+-                    zlemetacs++;
+-                    css++;
++		else {
++		    /* Compare positions before any removal. */
++		    if (j + dq <= scs)
++			dqb++;
++		    if (j > zlemetacs) {
++			zlemetacs++;
++			css++;
++		    }
+                 }
+                 if (!*p)
+                     break;
+@@ -1657,13 +1663,19 @@ set_comp_sep(void)
+ 	}
+ 	if (tok == ENDINPUT)
+ 	    break;
++	dqw = dq;
+ 	if (tokstr && *tokstr) {
+             for (p = tokstr; dq && *p; p++) {
+                 if (*p == Bnull) {
+                     dq--;
+-                    if (p[1] == '\\')
++                    if (p[1] == '\\') {
+                         dq--;
++                        p++;
++                    }
+                 }
++		/* Inside inner single quotes there is no Bnull. */
++                else if (*p == '\\')
++                    dq--;
+             }
+             if (qttype == QT_SINGLE) {
+                 for (p = tokstr, lsq = 0; *p; p++) {
+@@ -1685,13 +1697,21 @@ set_comp_sep(void)
+ 	    DPUTS(!p, "no current word in substr");
+ 	    got = 1;
+ 	    cur = countlinknodes(foo) - 1;  /* cur is 0 offset */
+-	    swb = wb - dq - sq - dolq;
++	    swb = wb - dqw - sq - dolq;
+ 	    swe = we - dq - sq - dolq;
+             sqq = lsq;
+-	    soffs = zlemetacs - swb - css;
++	    /* Only backslashes before the cursor shift the offset. */
++	    soffs = zlemetacs - (wb - odq + dqb - sq - dolq) - css;
++	    /* In the loop over ns below, removed backslashes don't count. */
++	    if (odq)
++		scs = swb + soffs;
+ 	    DPUTS2(p[soffs] != 'x', "expecting 'x' at offset %d of \"%s\"",
+ 		   soffs, p);
+-	    chuck(p + soffs);
++	    /* If the offset is outside the word after all, remove nothing. */
++	    if (soffs >= 0 && soffs < (int)strlen(p))
++		chuck(p + soffs);
++	    else
++		soffs = strlen(p);
+ 	    ns = dupstring(p);
+ 	}
+ 	i++;
+@@ -1773,11 +1793,6 @@ set_comp_sep(void)
+ 		if (*p == Bnull) {
+                     if (p[1] && remq)
+                         swb -= 2;
+-                    if (odq) {
+-                        swb--;
+-                        if (p[1] == '\\')
+-                            swb--;
+-                    }
+                 }
+ 	    }
+ 	    if (p[1] || *p != Bnull) {

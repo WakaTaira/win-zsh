@@ -1,0 +1,19 @@
+0019-upstream-functions-metafy
+
+本家 55404 の先取り。functions[名前]=... に日本語などを代入すると、内容が壊れるか、落ちる問題を直す。
+
+  Src/Modules/parameter.c  +0 -2
+
+diff --git a/Src/Modules/parameter.c b/Src/Modules/parameter.c
+index a95a68fe0..669c9526e 100644
+--- a/Src/Modules/parameter.c
++++ b/Src/Modules/parameter.c
+@@ -297,8 +297,6 @@ setfunction(char *name, char *val, int dis)
+     Eprog prog;
+     int sn;
+ 
+-    val = metafy(val, strlen(val), META_REALLOC);
+-
+     prog = parse_string(val, 1);
+ 
+     if (!prog || prog == &dummy_eprog) {

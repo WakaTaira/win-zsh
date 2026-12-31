@@ -1,0 +1,97 @@
+0022-upstream-brace-position
+
+本家 54687 の先取り。引用符が要る名前を波かっこの中で補完すると、かっこの位置がずれる問題を直す。
+
+  Src/Zle/compcore.c  +1 -2
+  Src/Zle/compctl.c  +7 -0
+  Src/Zle/compmatch.c  +0 -2
+  Src/Zle/compresult.c  +2 -2
+  Src/Zle/zle_tricky.c  +1 -1
+
+diff --git a/Src/Zle/compcore.c b/Src/Zle/compcore.c
+index 52294ee53..09c409abd 100644
+--- a/Src/Zle/compcore.c
++++ b/Src/Zle/compcore.c
+@@ -83,7 +83,7 @@ mod_export int menuacc;
+ /* Brace insertion stuff. */
+ 
+ /**/
+-int hasunqu, useqbr, brpcs, brscs;
++int useqbr, brpcs, brscs;
+ 
+ /* Flags saying in what kind of string we are. */
+ 
+@@ -307,7 +307,6 @@ do_completion(UNUSED(Hookdef dummy), Compldat dat)
+     *compqstack = (instring == QT_NONE) ? QT_BACKSLASH : (char)instring;
+     compqstack[1] = '\0';
+ 
+-    hasunqu = 0;
+     useline = (wouldinstab ? -1 : (lst != COMP_LIST_COMPLETE));
+     useexact = isset(RECEXACT);
+     zsfree(compexactstr);
+diff --git a/Src/Zle/compctl.c b/Src/Zle/compctl.c
+index 08355d1b9..936f67119 100644
+--- a/Src/Zle/compctl.c
++++ b/Src/Zle/compctl.c
+@@ -2041,6 +2041,13 @@ addmatch(char *s, char *t)
+     }
+     if (!ms)
+ 	return;
++
++    /* when inserting braces on the command line, always use the quoted length */
++    for (bp = brbeg; bp; bp = bp->next)
++	bp->curpos = bp->qpos;
++    for (bp = brend; bp; bp = bp->next)
++	bp->curpos = bp->qpos;
++
+     add_match_data(isalt, ms, s, lc, ipre, ripre, isuf, 
+ 		   (incompfunc ? dupstring(curcc->prefix) : curcc->prefix),
+ 		   prpre, 
+diff --git a/Src/Zle/compmatch.c b/Src/Zle/compmatch.c
+index 682d60730..9619b0098 100644
+--- a/Src/Zle/compmatch.c
++++ b/Src/Zle/compmatch.c
+@@ -1250,8 +1250,6 @@ comp_match(char *pfx, char *sfx, char *w, Patprog cp, Cline *clp, int qu,
+ 	} else
+ 	    *exact = !strcmp(pfx, w);
+     }
+-    if (!qu)
+-	hasunqu = 1;
+ 
+     return r;
+ }
+diff --git a/Src/Zle/compresult.c b/Src/Zle/compresult.c
+index 00f81ee08..2a0390494 100644
+--- a/Src/Zle/compresult.c
++++ b/Src/Zle/compresult.c
+@@ -186,7 +186,7 @@ cline_str(Cline l, int ins, int *csp, LinkList posl)
+ 
+ 	if ((brp = brbeg)) {
+ 	    for (bp = brbeg; bp; bp = bp->next) {
+-		bp->curpos = (hasunqu ? bp->pos : bp->qpos);
++		bp->curpos = bp->qpos;
+ 		olen -= strlen(bp->str);
+ 	    }
+ 	}
+@@ -195,7 +195,7 @@ cline_str(Cline l, int ins, int *csp, LinkList posl)
+ 		olen -= strlen(bp->str);
+ 
+ 	    for (bp = brend; bp; bp = bp->next)
+-		bp->curpos = olen - (hasunqu ? bp->pos : bp->qpos);
++		bp->curpos = olen - bp->qpos;
+ 	}
+ 	while (brp && !brp->curpos) {
+ 	    inststrlen(brp->str, 1, -1);
+diff --git a/Src/Zle/zle_tricky.c b/Src/Zle/zle_tricky.c
+index c49c71d1b..fcda00afe 100644
+--- a/Src/Zle/zle_tricky.c
++++ b/Src/Zle/zle_tricky.c
+@@ -2202,7 +2202,7 @@ get_comp_string(void)
+ 		    char sav = *lastp;
+ 
+ 		    *lastp = '\0';
+-		    untokenize(lastprebr = ztrdup(s));
++		    untokenize(lastprebr = ztrdup(quotename(s)));
+ 		    *lastp = sav;
+ 		}
+ 		if ((lastpostbr = ztrdup(firsts)))

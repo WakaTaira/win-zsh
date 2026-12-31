@@ -7,10 +7,10 @@
   Src/utils.c  +14 -0
 
 diff --git a/Src/builtin.c b/Src/builtin.c
-index 8329f59e3..d5a00d90f 100644
+index 8329f59e3..fef658019 100644
 --- a/Src/builtin.c
 +++ b/Src/builtin.c
-@@ -6387,9 +6431,9 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+@@ -6387,9 +6430,9 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
      } else
  	readfd = izle = 0;
  
@@ -22,7 +22,7 @@ index 8329f59e3..d5a00d90f 100644
  	saveti = ti;
  	resettty = 1;
  #ifdef HAS_TIO
-@@ -6397,7 +6441,7 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+@@ -6397,7 +6440,7 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
  #else
  	ti.sgttyb.sg_flags &= ~ECHO;
  #endif
@@ -31,7 +31,7 @@ index 8329f59e3..d5a00d90f 100644
      }
  
      /* handle prompt */
-@@ -6435,9 +6479,9 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+@@ -6435,9 +6478,9 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
          delim = (unsigned char) ((delimstr[0] == Meta) ?
  			delimstr[1] ^ 32 : delimstr[0]);
  #endif
@@ -43,7 +43,7 @@ index 8329f59e3..d5a00d90f 100644
  	    if (! resettty) {
  	      saveti = ti;
  	      resettty = 1;
-@@ -6449,7 +6493,7 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+@@ -6449,7 +6492,7 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
  #else
  	    ti.sgttyb.sg_flags |= CBREAK;
  #endif
@@ -52,7 +52,7 @@ index 8329f59e3..d5a00d90f 100644
  	}
      }
      if (OPT_ISSET(ops,'t')) {
-@@ -6484,8 +6528,8 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+@@ -6484,8 +6527,8 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
  			   timeout)) {
  		if (keys && !zleactive && !isem)
  		    settyinfo(&shttyinfo);
@@ -63,7 +63,7 @@ index 8329f59e3..d5a00d90f 100644
  		if (haso) {
  		    fclose(shout);
  		    shout = oshout;
-@@ -6596,7 +6640,7 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+@@ -6596,7 +6639,7 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
  	    if (isem)
  		while (val > 0 && read(SHTTY, &d, 1) == 1 && d != '\n');
  	    else if (resettty) {
@@ -72,7 +72,7 @@ index 8329f59e3..d5a00d90f 100644
  		resettty = 0;
  	    }
  	    if (haso) {
-@@ -6625,8 +6669,8 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+@@ -6625,8 +6668,8 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
  	    setsparam(reply, metafy(buf, bptr - buf, META_REALLOC));
  	else
  	    zfree(buf, bptr - buf + 1);
@@ -83,7 +83,7 @@ index 8329f59e3..d5a00d90f 100644
  	return eof;
      }
  
-@@ -6836,8 +6880,8 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+@@ -6836,8 +6879,8 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
  	    *pp++ = NULL;
  	    setaparam(reply, p);
  	}
@@ -94,7 +94,7 @@ index 8329f59e3..d5a00d90f 100644
  	return c == EOF;
      }
      buf = bptr = (char *)zalloc(bsiz = 64);
-@@ -6965,8 +7009,8 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+@@ -6965,8 +7008,8 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
  	    break;
      }
      *bptr = '\0';

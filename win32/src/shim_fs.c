@@ -743,9 +743,36 @@ int wzsh_access(const char *pathname, int mode) {
     return 0;
 }
 
+/*
+ * path で始まる名前が 1 つも無いと言い切れるか。PATH の検索はほとんどが「無い」で終わるため、
+ * 拡張子ごとに調べる前に、1 回の問い合わせで済ませる。判断できないときは 0 を返す。
+ */
+static int no_name_starts_with(const char *path) {
+    /* 実体が無くても存在するように見せている名前 */
+    if (strcmp(path, "/usr/bin/env") == 0 || strcmp(path, "/bin/env") == 0) return 0;
+    wchar_t pattern[WZSH_PATH_CHARS];
+    if (wzsh_path_to_win32(path, pattern, WZSH_PATH_CHARS, NULL) != WZSH_PATH_NORMAL) return 0;
+    size_t len = wcslen(pattern);
+    /* 260 文字以上のパスは、Windows の設定によっては検索だけが失敗する */
+    if (len == 0 || len + 1 >= MAX_PATH || wzsh_is_verbatim_path(pattern)) return 0;
+    /* 末尾の '.' と空白は、開くときには無視されるが、検索では文字として比べられる */
+    if (wcschr(L". \\", pattern[len - 1])) return 0;
+    wcscpy(pattern + len, L"*");
+    WIN32_FIND_DATAW data;
+    HANDLE h = FindFirstFileExW(pattern, FindExInfoBasic, &data, FindExSearchNameMatch, NULL, 0);
+    if (h == INVALID_HANDLE_VALUE) {
+        /* 一覧を禁止したフォルダでも、名前を指定すれば開ける。無いとは言い切れない */
+        DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+    }
+    FindClose(h);
+    return 0;
+}
+
 /* コマンド探索 (iscom) 用: PATHEXT (.exe/.com/.cmd/.bat) を含めて実行可能ファイルが存在するか判定する */
 int wzsh_has_win32_executable(const char *posix_path) {
     if (!posix_path || !*posix_path) return 0;
+    if (no_name_starts_with(posix_path)) return 0;
     struct wzsh_stat st;
     if (do_stat_path(posix_path, &st, 1) == 0 && S_ISREG(st.st_mode) && (st.st_mode & S_IXUSR)) {
         return 1;

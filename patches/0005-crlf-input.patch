@@ -7,7 +7,7 @@ CRLF で書かれたスクリプト・関数ファイルと、CRLF を出力す�
   Src/parse.c  +4 -0
 
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..3016bd173 100644
+index 5b4370441..257cc7742 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -4838,6 +4885,12 @@ readoutput(int in, int qt, int *readerror)
