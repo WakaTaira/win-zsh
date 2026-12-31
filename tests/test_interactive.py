@@ -867,7 +867,7 @@ def test_ctrl_z_after_other_keys(s: Session) -> None:
 def test_ctrl_z_in_nested_shell(s: Session) -> None:
     """外側と内側の zsh が同じキーを見ていても、内側のジョブが毎回止まり、後ろに打った行も失われないこと。"""
     s.mark()
-    s.send("PROMPT='PROMPT> ' zsh -f\r")
+    s.send("PROMPT='PROMPT> ' RPROMPT='<RP>' zsh -f\r")
     expect(s, r"\n.*" + PROMPT)
     for _ in range(10):
         press_during_ping(s, "", "\x1aprint next=$((40+2))\r", r"suspended.*\nnext=42")
@@ -875,11 +875,13 @@ def test_ctrl_z_in_nested_shell(s: Session) -> None:
 
 
 def run_under_python(*command: str) -> str:
-    """コマンドを、別のプログラム (python) を間に挟んで動かす行を返す。"""
+    """コマンドを、別のプログラム (python) を間に挟んで動かす行を返す。
+
+    古い conhost は行の終わりの空白を出力しない。プロンプトの後の空白を待てるよう、右のプロンプトも付ける。
+    """
     words = ", ".join(f'"{word}"' for word in command)
-    return (
-        f"PROMPT='PROMPT> ' {PYTHON} -c 'import subprocess; subprocess.run([{words}])'"
-    )
+    code = f"import subprocess; subprocess.run([{words}])"
+    return f"PROMPT='PROMPT> ' RPROMPT='<RP>' {PYTHON} -c '{code}'"
 
 
 def test_terminal_keys_in_shell_under_program(s: Session) -> None:

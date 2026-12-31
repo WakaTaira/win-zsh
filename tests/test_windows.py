@@ -2908,10 +2908,10 @@ def test_cd_through_mounted_drive(exe: Path) -> None:
             ]
             for line in tries:
                 script = f"{line} >/dev/null; print -r -- $PWD"
-                got = run_in(exe, work, script, M=mounted, W=str(folder), N=name)
+                got = run_in(exe, str(folder), script, M=mounted, W=str(folder), N=name)
                 check((line, got), (line, [want]))
             script = "cd $M/top/$N/no-such-dir"
-            got = run_in(exe, work, script, M=mounted, N=name)
+            got = run_in(exe, str(folder), script, M=mounted, N=name)
             error = "zsh:cd:1: no such file or directory: "
             check(got, [f"{error}{want}/no-such-dir"])
 

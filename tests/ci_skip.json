@@ -1,4 +1,11 @@
 {
   "説明": "GitHub Actions の環境では動かない検査。書き方は tests/skips.py を参照",
-  "skips": []
+  "skips": [
+    {
+      "script": "test_interactive",
+      "test": "test_narrow_emoji_keep_prompt",
+      "reason": "古い conhost は、1 桁の絵文字を 2 桁で表示する",
+      "below_build": 26100
+    }
+  ]
 }
