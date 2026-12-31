@@ -26,7 +26,7 @@ index df3c901ae..d33008267 100644
      return &st;
  }
 diff --git a/Src/glob.c b/Src/glob.c
-index 89dc6859b..2f6d0fc97 100644
+index 89dc6859b..106f20c7b 100644
 --- a/Src/glob.c
 +++ b/Src/glob.c
 @@ -273,6 +273,47 @@ addpath(char *s, int l)

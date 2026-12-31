@@ -77,6 +77,7 @@ char *wzsh_default_path(void);
 extern char **wzsh_environ;
 char *wzsh_getenv(const char *name);
 struct tm *wzsh_localtime(const time_t *t);
+struct tm *wzsh_gmtime(const time_t *t);
 time_t wzsh_mktime(struct tm *tm);
 int wzsh_setenv(const char *name, const char *value, int overwrite);
 int wzsh_unsetenv(const char *name);
@@ -198,6 +199,7 @@ int wzsh_inet_aton(const char *cp, void *inp);
 
 #ifndef WINZSH_SHIM_IMPL
 #define localtime  wzsh_localtime
+#define gmtime     wzsh_gmtime
 #define mktime     wzsh_mktime
 #define qsort(b, n, sz, cmp) wzsh_qsort(b, n, sz, cmp)
 #define exit       wzsh_exit

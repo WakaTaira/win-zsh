@@ -36,6 +36,7 @@ import windows_broker
 import windows_build
 import windows_clipboard
 import windows_close
+import windows_files
 import windows_mkfifo
 import windows_notify
 import windows_trace
@@ -1319,6 +1320,11 @@ def test_fifo_files(exe: Path) -> None:
     run_script(windows_mkfifo, exe)
 
 
+def test_file_operations(exe: Path) -> None:
+    """リンク・読み取り専用・名前の扱い (tests/windows_files.py)。"""
+    run_script(windows_files, exe)
+
+
 def test_trace_log(exe: Path) -> None:
     """WINZSH_TRACE (tests/windows_trace.py)。"""
     run_script(windows_trace, exe)
@@ -1530,12 +1536,12 @@ def test_inherited_pwd_spelling(exe: Path) -> None:
         parent = place.parent.as_posix()
         for pwd in spellings:
             env = os.environ | {"PWD": pwd, "HOME": f"/{drive.lower()}{rest}/none"}
-            done = run_in(exe, place, script, env)
+            done = run_with_env(exe, place, script, env)
             here = place.as_posix() + "/" * pwd.endswith("\\")
             want = [here, here, parent, str(place.parent), parent]
             check((pwd, done), (pwd, want))
         env = os.environ | {"HOME": f"/{drive.lower()}{rest}"}
-        done = run_in(exe, place, "print -r -- $PWD; print -P %~", env)
+        done = run_with_env(exe, place, "print -r -- $PWD; print -P %~", env)
         check(done, [place.as_posix(), "~"])
 
 
@@ -1547,11 +1553,11 @@ def test_home_on_missing_drive(exe: Path) -> None:
         print("    (空いているドライブ文字が無いため省略)")
         return
     home = f"/{free[-1]}/none"
-    done = run_in(exe, ROOT, "print -r -- $HOME", os.environ | {"HOME": home})
+    done = run_with_env(exe, ROOT, "print -r -- $HOME", os.environ | {"HOME": home})
     check(done, [home])
 
 
-def run_in(exe: Path, folder: Path, script: str, env: dict[str, str]) -> list[str]:
+def run_with_env(exe: Path, folder: Path, script: str, env: dict[str, str]) -> list[str]:
     done = subprocess.run(
         [str(exe), "-fc", script],
         cwd=folder,

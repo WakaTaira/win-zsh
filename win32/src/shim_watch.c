@@ -28,6 +28,7 @@ typedef struct {
     const char *kind;
     char *path;
     char *old_path;
+    wchar_t *file;                  /* 書き込みの続きを調べるファイル。調べないものは NULL */
     uint32_t hash;
 } watch_event_t;
 
@@ -68,11 +69,14 @@ static char *join_path(const char *dir, const char *relative) {
     return out;
 }
 
+static void free_event(watch_event_t *e) {
+    free(e->path);
+    free(e->old_path);
+    free(e->file);
+}
+
 static void clear_batch(watcher_t *w) {
-    for (int i = 0; i < w->count; i++) {
-        free(w->batch[i].path);
-        free(w->batch[i].old_path);
-    }
+    for (int i = 0; i < w->count; i++) free_event(&w->batch[i]);
     w->count = 0;
 }
 
@@ -103,8 +107,8 @@ static int is_redundant(const watcher_t *w, const char *kind, const char *path, 
     return 0;
 }
 
-/* 記録を加える。path と old_path の所有権は一覧へ移る */
-static void push_event(watcher_t *w, const char *kind, char *path, char *old_path) {
+/* 記録を加える。path と old_path の所有権は一覧へ移る。file は写しを作る */
+static void push_event(watcher_t *w, const char *kind, char *path, char *old_path, const wchar_t *file) {
     uint32_t hash = hash_text(path);
     w->last_tick = GetTickCount64();
     if (w->count == 0) w->first_tick = w->last_tick;
@@ -117,6 +121,7 @@ static void push_event(watcher_t *w, const char *kind, char *path, char *old_pat
     e->kind = kind;
     e->path = path;
     e->old_path = old_path;
+    e->file = file ? _wcsdup(file) : NULL;
     e->hash = hash;
 }
 
@@ -127,19 +132,18 @@ static void push_overflow(watcher_t *w) {
         if (w->batch[i].kind == KIND_GONE) {
             w->batch[kept++] = w->batch[i];
         } else {
-            free(w->batch[i].path);
-            free(w->batch[i].old_path);
+            free_event(&w->batch[i]);
         }
     }
     w->count = kept;
     for (int i = 0; i < w->spec->count; i++) {
-        if (w->dirs[i].dir) push_event(w, KIND_OVERFLOW, join_path(w->dirs[i].shown, ""), NULL);
+        if (w->dirs[i].dir) push_event(w, KIND_OVERFLOW, join_path(w->dirs[i].shown, ""), NULL, NULL);
     }
 }
 
 /* 絞り込みを通った変更だけを記録する。改名は、前後どちらかの名前が通ればよい */
 static void add_event(watcher_t *w, const watched_dir_t *d, unsigned bit, const char *kind,
-                      const char *name, const char *old_name) {
+                      const char *name, const char *old_name, const wchar_t *file) {
     int (*accept)(const char *) = w->spec->accept;
     if (!(w->spec->kinds & bit)) return;
     if (accept && !accept(name) && !(old_name && accept(old_name))) return;
@@ -148,35 +152,39 @@ static void add_event(watcher_t *w, const watched_dir_t *d, unsigned bit, const 
         push_overflow(w);
         return;
     }
-    push_event(w, kind, join_path(d->shown, name), old_name ? join_path(d->shown, old_name) : NULL);
+    push_event(w, kind, join_path(d->shown, name), old_name ? join_path(d->shown, old_name) : NULL, file);
 }
 
 /* --- 変更通知の受信 --- */
 
-/* 中の項目が増減しただけのフォルダは、変更として数えない */
-static int is_directory(const watched_dir_t *d, const wchar_t *name) {
+/* 監視プロセスは作業フォルダを手放しているため、絶対パスにする。戻り値は free() で解放する */
+static wchar_t *full_path(const watched_dir_t *d, const wchar_t *name) {
     size_t n = wcslen(d->full) + wcslen(name) + 2;
     wchar_t *path = (wchar_t *)malloc(n * sizeof(wchar_t));
-    if (!path) return 0;
+    if (!path) wzsh_exit(1);
     _snwprintf(path, n, L"%ls\\%ls", d->full, name);
+    return path;
+}
+
+/* 中の項目が増減しただけのフォルダは、変更として数えない */
+static int is_directory(const wchar_t *path) {
     DWORD attr = GetFileAttributesW(path);
-    free(path);
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 /* 新しい名前の現れなかった改名は、監視範囲の外へ出たものとして削除に数える */
 static void settle_rename(watcher_t *w, watched_dir_t *d) {
     if (!d->renamed_from) return;
-    add_event(w, d, WZSH_WATCH_DELETE, KIND_DELETE, d->renamed_from, NULL);
+    add_event(w, d, WZSH_WATCH_DELETE, KIND_DELETE, d->renamed_from, NULL, NULL);
     free(d->renamed_from);
     d->renamed_from = NULL;
 }
 
-static void add_renamed(watcher_t *w, watched_dir_t *d, const char *name) {
+static void add_renamed(watcher_t *w, watched_dir_t *d, const char *name, const wchar_t *file) {
     if (d->renamed_from) {
-        add_event(w, d, WZSH_WATCH_RENAME, KIND_RENAME, name, d->renamed_from);
+        add_event(w, d, WZSH_WATCH_RENAME, KIND_RENAME, name, d->renamed_from, file);
     } else {
-        add_event(w, d, WZSH_WATCH_CREATE, KIND_CREATE, name, NULL);
+        add_event(w, d, WZSH_WATCH_CREATE, KIND_CREATE, name, NULL, file);
     }
     free(d->renamed_from);
     d->renamed_from = NULL;
@@ -188,7 +196,8 @@ static void take_notification(watcher_t *w, watched_dir_t *d, const FILE_NOTIFY_
     wchar_t *wide = (wchar_t *)calloc(len + 1, sizeof(wchar_t));
     if (!wide) wzsh_exit(1);
     memcpy(wide, info->FileName, len * sizeof(wchar_t));
-    int is_dir = info->Action == FILE_ACTION_MODIFIED && is_directory(d, wide);
+    wchar_t *file = full_path(d, wide);
+    int is_dir = info->Action == FILE_ACTION_MODIFIED && is_directory(file);
     wzsh_restore_names(wide);
     char *name = wzsh_wide_dup_utf8(wide);
     if (!name) wzsh_exit(1);
@@ -197,32 +206,33 @@ static void take_notification(watcher_t *w, watched_dir_t *d, const FILE_NOTIFY_
     if (info->Action != FILE_ACTION_RENAMED_NEW_NAME) settle_rename(w, d);
     switch (info->Action) {
     case FILE_ACTION_ADDED:
-        add_event(w, d, WZSH_WATCH_CREATE, KIND_CREATE, name, NULL);
+        add_event(w, d, WZSH_WATCH_CREATE, KIND_CREATE, name, NULL, file);
         break;
     case FILE_ACTION_REMOVED:
-        add_event(w, d, WZSH_WATCH_DELETE, KIND_DELETE, name, NULL);
+        add_event(w, d, WZSH_WATCH_DELETE, KIND_DELETE, name, NULL, NULL);
         break;
     case FILE_ACTION_MODIFIED:
-        if (!is_dir) add_event(w, d, WZSH_WATCH_MODIFY, KIND_MODIFY, name, NULL);
+        if (!is_dir) add_event(w, d, WZSH_WATCH_MODIFY, KIND_MODIFY, name, NULL, file);
         break;
     case FILE_ACTION_RENAMED_OLD_NAME:
         d->renamed_from = name;
         name = NULL;
         break;
     case FILE_ACTION_RENAMED_NEW_NAME:
-        add_renamed(w, d, name);
+        add_renamed(w, d, name, file);
         break;
     default:
         break;
     }
     free(name);
+    free(file);
     free(wide);
 }
 
 /* 監視を続けられなくなったフォルダを外し、その旨を記録する */
 static void retire_dir(watcher_t *w, watched_dir_t *d) {
     settle_rename(w, d);
-    push_event(w, KIND_GONE, join_path(d->shown, ""), NULL);
+    push_event(w, KIND_GONE, join_path(d->shown, ""), NULL, NULL);
     CloseHandle(d->dir);
     d->dir = NULL;
     w->live--;
@@ -309,6 +319,40 @@ static DWORD time_until_send(const watcher_t *w) {
     return due > now ? (DWORD)(due - now) : 0;
 }
 
+/*
+ * ファイルが最後に書かれてからの時間 (ミリ秒) を返す。調べられないものとフォルダは、ずっと静かなものとして扱う。
+ * ネットワーク上では相手の時計が進んでいることがあるため、差の大きさだけを見る。
+ */
+static ULONGLONG quiet_time(const wchar_t *file) {
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    FILETIME now;
+    if (!GetFileAttributesExW(file, GetFileExInfoStandard, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return MAXULONGLONG;
+    }
+    GetSystemTimePreciseAsFileTime(&now);
+    LONGLONG written = (LONGLONG)info.ftLastWriteTime.dwHighDateTime << 32 | info.ftLastWriteTime.dwLowDateTime;
+    LONGLONG age = ((LONGLONG)now.dwHighDateTime << 32 | now.dwLowDateTime) - written;
+    return (ULONGLONG)(age < 0 ? -age : age) / 10000;
+}
+
+/*
+ * 伝えようとしたファイルへの書き込みがまだ続いていれば、最後の書き込みから数えて待ち直す。
+ * NTFS は、開いたままのファイルへの書き込みを、閉じられるまで通知しないことがある。通知の間隔だけを見ると、
+ * 時間をかけて書かれるファイルを、書きかけのまま伝えてしまう。
+ * 後から記録したものほど書き込みが続いている見込みが高いため、後ろから調べ、1 つ見つければ止める。
+ */
+static int postpone_for_writer(watcher_t *w) {
+    ULONGLONG settle = (ULONGLONG)w->spec->settle_ms, now = GetTickCount64();
+    if (w->live == 0 || now >= w->first_tick + settle * SETTLE_LIMIT) return 0;
+    for (int i = w->count - 1; i >= 0; i--) {
+        ULONGLONG quiet = w->batch[i].file ? quiet_time(w->batch[i].file) : settle;
+        if (quiet >= settle) continue;
+        w->last_tick = now - quiet;
+        return 1;
+    }
+    return 0;
+}
+
 /* --- 監視プロセス --- */
 
 /* 読み手の消滅を知るための、決して満たされない読み取りを出す */
@@ -331,7 +375,7 @@ static void __attribute__((noreturn)) run_watcher(watcher_t *w) {
         for (int i = 0; i < w->spec->count; i++) {
             if (w->dirs[i].dir) collect_dir(w, &w->dirs[i]);
         }
-        if (time_until_send(w) == 0) send_batch(w);
+        if (time_until_send(w) == 0 && !postpone_for_writer(w)) send_batch(w);
     }
     CloseHandle(w->pipe);
     wzsh_exit(0);
@@ -389,8 +433,9 @@ static int open_dir(watched_dir_t *d, const char *path) {
         return -1;
     }
     d->dir = h;
-    BY_HANDLE_FILE_INFORMATION info;
-    if (GetFileInformationByHandle(h, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    /* GetFileInformationByHandle は使わない。共有フォルダでは、その後の最初の監視がすぐにエラーで終わる (実測) */
+    FILE_BASIC_INFO info;
+    if (GetFileInformationByHandleEx(h, FileBasicInfo, &info, sizeof(info)) && !(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         errno = ENOTDIR;
         return -1;
     }

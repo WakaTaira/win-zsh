@@ -39,6 +39,7 @@ static HANDLE duplicate(HANDLE h, DWORD access) {
 /*
  * 追記でファイルを開き、追記専用のハンドルを返す。書き込み可能なハンドルは *writable に置く。
  * 追記だけを許すアクセス権のファイルでは、*writable を NULL にして追記専用で開く。
+ * 成功したときの GetLastError は、CreateFileW と同じく、既にあったファイルかどうかを表す。
  */
 HANDLE wzsh_open_for_append(const wchar_t *path, int readable, DWORD disposition, DWORD attributes, HANDLE *writable) {
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -46,9 +47,11 @@ HANDLE wzsh_open_for_append(const wchar_t *path, int readable, DWORD disposition
     *writable = NULL;
     HANDLE full = CreateFileW(path, access | FILE_WRITE_DATA, SHARE_ALL, &sa, disposition, attributes, NULL);
     if (full != INVALID_HANDLE_VALUE) {
+        DWORD existed = GetLastError();
         HANDLE limited = duplicate(full, access);
         if (limited) {
             *writable = full;
+            SetLastError(existed);
             return limited;
         }
         CloseHandle(full);

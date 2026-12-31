@@ -130,8 +130,11 @@
 #define HAVE_LSTAT 1
 #define HAVE_FSTAT 1
 #define HAVE_READLINK 1
-#define HAVE_SYMLINK 1
-#define HAVE_LINK 1
+/*
+ * HAVE_SYMLINK と HAVE_LINK は定義しない。どちらも、履歴ファイルのロックの作り方だけを決める。
+ * シンボリックリンクを作るには開発者モードか管理者権限が要り、無ければ履歴が保存されない。
+ * ハードリンクは、FAT や一部のネットワーク上のフォルダで作れない。無ければ O_EXCL でファイルを作る方法になる。
+ */
 #define HAVE_FTRUNCATE 1
 #define HAVE_FCHMOD 1
 #define HAVE_FCHOWN 1

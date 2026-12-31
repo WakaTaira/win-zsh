@@ -862,7 +862,7 @@ static int resolve_win32_executable_file(const char *pathname, wchar_t *wresolve
         return -1;
     }
     if (!wbase[0] || wcslen(wbase) + 5 > (size_t)wcap) {
-        errno = pathname[0] ? ENAMETOOLONG : ENOENT;
+        errno = wbase[0] ? ENAMETOOLONG : wzsh_unusable_path_errno(pathname);
         return -1;
     }
     if (locate_executable(wbase, wresolved, wcap) != 0) return -1;

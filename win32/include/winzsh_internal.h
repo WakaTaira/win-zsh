@@ -420,6 +420,8 @@ typedef enum {
 
 wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd);
 wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd);
+int wzsh_unusable_path_errno(const char *path);
+void wzsh_cwd_init(void);
 void wzsh_win32_to_posix(const wchar_t *wpath, char *out, int out_cap);
 void wzsh_win32_to_posix_as_is(const wchar_t *wpath, char *out, int out_cap);
 int wzsh_is_drive_letter(wchar_t c);
@@ -428,11 +430,13 @@ void wzsh_store_names(wchar_t *path);
 void wzsh_restore_names(wchar_t *path);
 void wzsh_win32_err_to_errno(DWORD err);
 int wzsh_is_document(const wchar_t *path);
+int wzsh_is_being_deleted(DWORD err);
+DWORD wzsh_missing_path_error(const wchar_t *wpath, DWORD err);
 
 /* --- 開かずに属性を得る stat の近道 (shim_stat.c) --- */
 typedef enum { WZSH_NAME_UNKNOWN = 0, WZSH_NAME_FOUND, WZSH_NAME_MISSING } wzsh_name_result_t;
 void wzsh_stat_init(void);
-wzsh_name_result_t wzsh_query_by_name(const wchar_t *wpath, BY_HANDLE_FILE_INFORMATION *out);
+wzsh_name_result_t wzsh_query_by_name(const wchar_t *wpath, BY_HANDLE_FILE_INFORMATION *out, FILETIME *changed);
 DWORD wzsh_get_attributes(const wchar_t *wpath);
 
 int wzsh_run_broker_main(const wchar_t *pipe_name, uint64_t sentinel_read_val);

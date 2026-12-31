@@ -37,6 +37,16 @@ typedef struct _WZSH_REPARSE_DATA_BUFFER {
 #define FILE_DISPOSITION_DELETE          0x00000001
 #define FILE_DISPOSITION_POSIX_SEMANTICS 0x00000002
 #endif
+/* 読み取り専用でも、属性を外さずに削除する (Windows 10 1809 以降) */
+#ifndef FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE
+#define FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE 0x00000010
+#endif
+/* 中身が手元に無く、読むと取得が始まるファイルの印 (OneDrive の「オンラインのみ」など) */
+#ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
+#endif
+
+#define SHARE_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 
 typedef struct _WZSH_FILE_DISPOSITION_INFO_EX {
     DWORD Flags;
@@ -48,9 +58,13 @@ int wzsh_utf8_to_wide(const char *utf8, wchar_t *wbuf, int wbuf_cap) {
         wbuf[0] = L'\0';
         return 1;
     }
-    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, wbuf_cap);
-    if (n == 0) {
-        n = MultiByteToWideChar(CP_ACP, 0, utf8, -1, wbuf, wbuf_cap);
+    /*
+     * 不正なバイトを「U+FFFD」に置き換えさせない。置き換えると、違う名前が同じファイルを指して上書きし合う。
+     * UTF-8 でなければ Windows の既定の文字コードで読み、それでも読めなければ失敗とする。
+     */
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wbuf, wbuf_cap);
+    if (n == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION) {
+        n = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, utf8, -1, wbuf, wbuf_cap);
     }
     /* 入りきらない名前を途中で切ると、別のファイルを指しうる。どこも指さない空の名前にする */
     if (n == 0) wbuf[0] = L'\0';
@@ -68,7 +82,7 @@ int wzsh_wide_to_utf8(const wchar_t *wide, char *ubuf, int ubuf_cap) {
     return n;
 }
 
-/* 長さ制限なしの UTF-8 -> UTF-16 変換。戻り値は free() で解放する */
+/* 長さ制限なしの UTF-8 -> UTF-16 変換。引数や環境変数に使うため、読めないバイトがあっても失敗しない。戻り値は free() で解放する */
 wchar_t *wzsh_utf8_dup_wide(const char *utf8) {
     UINT cp = CP_UTF8;
     int n = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
@@ -208,6 +222,7 @@ void wzsh_win32_err_to_errno(DWORD err) {
     case ERROR_DISK_FULL:
     case ERROR_HANDLE_DISK_FULL:    errno = ENOSPC; break;
     case ERROR_DIRECTORY:           errno = ENOTDIR; break;
+    case ERROR_DIRECTORY_NOT_SUPPORTED: errno = EISDIR; break;
     case ERROR_CANT_RESOLVE_FILENAME: errno = ELOOP; break;
     case ERROR_PRIVILEGE_NOT_HELD:  errno = EPERM; break;
     case ERROR_BAD_EXE_FORMAT:
@@ -229,6 +244,17 @@ void wzsh_win32_err_to_errno(DWORD err) {
     case ERROR_FILENAME_EXCED_RANGE: errno = ENAMETOOLONG; break;
     default:                        errno = EINVAL; break;
     }
+}
+
+__declspec(dllimport) NTSTATUS NTAPI RtlGetLastNtStatus(void);
+
+/*
+ * 直前の API が err で断られた理由は、別のプロセスがその名前を消している途中だからか。
+ * 消し終わるまでの短い間は「アクセス拒否」になり、権限が無い場合と区別が付かない。
+ */
+int wzsh_is_being_deleted(DWORD err) {
+    const NTSTATUS DELETE_PENDING = (NTSTATUS)0xC0000056L;
+    return err == ERROR_ACCESS_DENIED && RtlGetLastNtStatus() == DELETE_PENDING;
 }
 
 /*
@@ -266,13 +292,15 @@ static int map_global_startup_file(const char *path, wchar_t *wout, int wout_cap
     return 0;
 }
 
-/* 「前半\後半」を作る。入りきらないときは、途中で切らずに空にする */
+/* 「前半\後半」を作る。入りきらないときと後半を読めないときは、別の場所を指さないよう、空にする */
 static void join_mapped(wchar_t *wout, int wout_cap, const wchar_t *head, const char *rest) {
-    wchar_t *tail = wzsh_utf8_dup_wide(rest);
-    size_t need = tail ? wcslen(head) + wcslen(tail) + 2 : 0;
-    if (tail && need <= (size_t)wout_cap) _snwprintf(wout, (size_t)wout_cap, L"%ls\\%ls", head, tail);
-    else wout[0] = L'\0';
-    free(tail);
+    int used = (int)wcslen(head) + 1;
+    if (used >= wout_cap || !wzsh_utf8_to_wide(rest, wout + used, wout_cap - used)) {
+        wout[0] = L'\0';
+        return;
+    }
+    wmemcpy(wout, head, (size_t)used - 1);
+    wout[used - 1] = L'\\';
     for (int i = 0; wout[i]; i++) if (wout[i] == L'/') wout[i] = L'\\';
 }
 
@@ -294,6 +322,13 @@ int wzsh_is_drive_mount(const char *path) {
     if (path[0] != '/' || !isalpha((unsigned char)path[1]) || (path[2] != '/' && path[2] != '\0')) return 0;
     char root[] = { path[1], ':', '\\', '\0' };
     return GetDriveTypeA(root) != DRIVE_NO_ROOT_DIR;
+}
+
+/* "C:" だけの名前は、そのドライブの現在のフォルダを意味する。直下を指すよう "C:\" に直す */
+static void complete_drive_root(wchar_t *path, int cap) {
+    if (cap < 4 || !wzsh_is_drive_letter(path[0]) || path[1] != L':' || path[2] != L'\0') return;
+    path[2] = L'\\';
+    path[3] = L'\0';
 }
 
 /*
@@ -370,6 +405,7 @@ wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wo
         if (tlen > 0 && wtmp[tlen - 1] == L'\\') wtmp[tlen - 1] = L'\0';
         if (posix_path[4] == '\0') {
             wcsncpy(wout, wtmp, wout_cap - 1);
+            complete_drive_root(wout, wout_cap);
         } else {
             join_mapped(wout, wout_cap, wtmp, posix_path + 5);
         }
@@ -393,30 +429,149 @@ wzsh_special_path_t wzsh_path_to_win32_as_is(const char *posix_path, wchar_t *wo
     for (int i = 0; wout[i]; i++) {
         if (wout[i] == L'/') wout[i] = L'\\';
     }
-    /* "C:" 単体はカレント相対になるのを避けるため "C:\" に補完 (明示 C:/ の場合のみは既に変換済) */
-    if (wzsh_is_drive_letter(wout[0]) && wout[1] == L':' && wout[2] == L'\0') {
-        wout[2] = L'\\';
-        wout[3] = L'\0';
-    }
+    complete_drive_root(wout, wout_cap);
     return WZSH_PATH_NORMAL;
 }
 
-/* ファイルを指すパスを、Windows の API へ渡せる形に変換する */
-wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd) {
+/* 書かれた文字のとおりに変換する。「..」の手前にあるリンクはたどらない (cd の引数、リンクに書き込む文字列) */
+static wzsh_special_path_t path_to_win32_literally(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd) {
     wzsh_special_path_t kind = wzsh_path_to_win32_as_is(posix_path, wout, wout_cap, out_dev_fd);
     if (kind == WZSH_PATH_NORMAL && posix_path && wout && wout_cap > 0) wzsh_store_names(wout);
     return kind;
 }
 
-/* Win32 FILETIME (1601年起点 100ns 単位) を POSIX struct timespec へ変換する */
+/*
+ * リンクをたどった実際の場所を、"\\?\" を付けない形で out (WZSH_PATH_CHARS 文字) に書く。
+ * 成功で 1、たどれなければ -1、開けたが場所の名前が得られなければ 0 を返す (一部の RAM ディスクなど)。
+ */
+static int physical_path(const wchar_t *wpath, wchar_t *out) {
+    HANDLE h = CreateFileW(wpath, FILE_READ_ATTRIBUTES, SHARE_ALL, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD n = GetFinalPathNameByHandleW(h, out, WZSH_PATH_CHARS, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= WZSH_PATH_CHARS) return 0;
+    if (_wcsnicmp(out, L"\\\\?\\UNC\\", 8) == 0) {
+        wmemmove(out + 1, out + 7, wcslen(out + 7) + 1);
+    } else if (wcsncmp(out, L"\\\\?\\", 4) == 0 && wzsh_is_drive_letter(out[4]) && out[5] == L':') {
+        wmemmove(out, out + 4, wcslen(out + 4) + 1);
+    }
+    return 1;
+}
+
+/* path の中で、最初に「\..」の要素がある位置を返す。無ければ NULL */
+static wchar_t *find_parent_step(wchar_t *path) {
+    for (wchar_t *p = wcsstr(path, L"\\.."); p; p = wcsstr(p + 1, L"\\..")) {
+        if (p[3] == L'\\' || p[3] == L'\0') return p;
+    }
+    return NULL;
+}
+
+/* 作業場所が、リンクの名前のままになっている (enter_physical_dir の例外)。fork した子にも引き継がれる */
+static int s_cwd_is_link_name = 0;
+
+/* 先頭の "." を除くと、".." で始まる相対パスか */
+static int starts_with_parent(const wchar_t *path) {
+    while (path[0] == L'.' && path[1] == L'\\') path += 2;
+    return path[0] == L'.' && path[1] == L'.' && (path[2] == L'\\' || path[2] == L'\0');
+}
+
+/* 相対パスの前に、作業場所の実際の場所を付ける。長すぎて付けられなければ 0 を返す */
+static __attribute__((noinline)) int prepend_physical_cwd(wchar_t *path, int cap) {
+    wchar_t physical[WZSH_PATH_CHARS];
+    if (physical_path(L".", physical) <= 0) return 1;
+    size_t head = wcslen(physical), rest = wcslen(path) + 1;
+    if (head + 1 + rest > (size_t)cap) return 0;
+    wmemmove(path + head + 1, path, rest);
+    wmemcpy(path, physical, head);
+    path[head] = L'\\';
+    return 1;
+}
+
+/* 先頭に並ぶ "." と ".." の要素を飛ばす。相対パスの起点になる作業場所は、ここではリンクを含まない */
+static wchar_t *skip_leading_dots(wchar_t *path) {
+    for (;;) {
+        size_t n = wcsspn(path, L".");
+        if (n < 1 || n > 2 || path[n] != L'\\') return path;
+        path += n + 1;
+    }
+}
+
+/* step (「\..」の位置) の手前がリンクなら、実際の場所に書き換える。戻り値は書き換えた後の step。失敗なら NULL */
+static __attribute__((noinline)) wchar_t *follow_link_before(wchar_t *path, wchar_t *step, int cap) {
+    wchar_t physical[WZSH_PATH_CHARS];
+    wchar_t *end = step;
+    while (end > path && end[-1] == L'\\') end--;
+    if (end == path || end[-1] == L':') return step;
+    wchar_t saved = *end;
+    *end = L'\0';
+    DWORD attr = wzsh_get_attributes(path);
+    int is_link = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT);
+    int found = is_link ? physical_path(path, physical) : 0;
+    *end = saved;
+    if (found == 0) return step;
+    if (found < 0) return NULL;
+    size_t head = wcslen(physical), rest = wcslen(step) + 1;
+    if (head > 0 && physical[head - 1] == L'\\') head--;
+    if (head + rest > (size_t)cap) return NULL;
+    wmemmove(path + head, step, rest);
+    wmemcpy(path, physical, head);
+    return path + head;
+}
+
+/*
+ * 「リンク\..」を、リンク先の親を指すように直す。Win32 はリンクをたどる前に「..」を文字の上で打ち消すため、
+ * そのまま渡すとリンクを置いた場所の親になり、別のファイルを読み書きしたり消したりする。
+ * 調べるのは「名前\..」の形があるときだけで、それ以外のパスの速さは変わらない。
+ * リンクをたどれないときは、別のファイルを指さないよう、空の名前にして失敗させる。
+ */
+static void follow_links_before_parent(wchar_t *path, int cap) {
+    if (wzsh_is_verbatim_path(path)) return;
+    if (s_cwd_is_link_name && starts_with_parent(path) && !prepend_physical_cwd(path, cap)) {
+        path[0] = L'\0';
+        return;
+    }
+    wchar_t *step = find_parent_step(skip_leading_dots(path));
+    while (step) {
+        step = follow_link_before(path, step, cap);
+        if (!step) {
+            path[0] = L'\0';
+            return;
+        }
+        step = find_parent_step(step + 3);
+    }
+}
+
+/* ファイルを指すパスを、Windows の API へ渡せる形に変換する */
+wzsh_special_path_t wzsh_path_to_win32(const char *posix_path, wchar_t *wout, int wout_cap, int *out_dev_fd) {
+    wzsh_special_path_t kind = path_to_win32_literally(posix_path, wout, wout_cap, out_dev_fd);
+    if (kind == WZSH_PATH_NORMAL && posix_path && wout && wout_cap > 0) follow_links_before_parent(wout, wout_cap);
+    return kind;
+}
+
+/* path を変換した結果が空になった理由。長すぎる場合と、読めない文字やたどれないリンクを含む場合がある */
+int wzsh_unusable_path_errno(const char *path) {
+    return strlen(path) >= WZSH_PATH_CHARS ? ENAMETOOLONG : ENOENT;
+}
+
+static int64_t filetime_ticks(FILETIME ft) {
+    return (int64_t)(((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime);
+}
+
+/*
+ * Win32 FILETIME (1601年起点 100ns 単位) を POSIX struct timespec へ変換する。1970 年より前は負の秒数になる。
+ * 0 は「時刻の記録が無い」ことを表すため、1601 年とはみなさず {0, 0} を返す。
+ */
 static struct timespec filetime_to_timespec(FILETIME ft) {
     struct timespec ts = {0, 0};
-    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-    const uint64_t EPOCH_DIFF = 116444736000000000ULL;
-    if (ticks < EPOCH_DIFF) return ts;
+    const int64_t EPOCH_DIFF = 116444736000000000LL, TICKS_PER_SECOND = 10000000LL;
+    int64_t ticks = filetime_ticks(ft);
+    if (ticks == 0) return ts;
     ticks -= EPOCH_DIFF;
-    ts.tv_sec = (time_t)(ticks / 10000000ULL);
-    ts.tv_nsec = (long)((ticks % 10000000ULL) * 100ULL);
+    int64_t rest = ticks % TICKS_PER_SECOND;
+    /* tv_nsec は負にできないため、秒を切り下げる */
+    if (rest < 0) rest += TICKS_PER_SECOND;
+    ts.tv_sec = (time_t)((ticks - rest) / TICKS_PER_SECOND);
+    ts.tv_nsec = (long)(rest * 100);
     return ts;
 }
 
@@ -443,11 +598,20 @@ int wzsh_is_document(const wchar_t *path) {
     return has_extension_in(path, s_unread_exts) || has_extension_in(path, others);
 }
 
-/* ファイル拡張子または先頭バイトから実行権ビット (S_IXUGO) を付与すべきか判定する */
-static int has_windows_exec_permission(const wchar_t *wpath, uint64_t size) {
+/* 中身が手元に無いファイルか。読むと、取得が終わるまで待たされ、通信と容量も使う */
+static int is_not_fetched(DWORD attributes) {
+    return (attributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)) != 0;
+}
+
+/*
+ * ファイル拡張子または先頭バイトから実行権ビット (S_IXUGO) を付与すべきか判定する。
+ * 手元に中身が無いファイルは、fetch が真のときだけ読む。
+ */
+static int has_windows_exec_permission(const wchar_t *wpath, uint64_t size, DWORD attributes, int fetch) {
     static const wchar_t *const programs[] = { L".exe", L".com", L".cmd", L".bat", L".ps1", NULL };
     if (has_extension_in(wpath, programs)) return 1;
-    if (size < 2 || has_extension_in(wpath, s_unread_exts)) return 0;
+    if (has_extension_in(wpath, s_unread_exts)) return 0;
+    if (size < 2 || (!fetch && is_not_fetched(attributes))) return 0;
 
     /* 先頭 2 バイト (#! または MZ) を確認 */
     if (g_trace_enabled) wzsh_trace_read_head(wpath);
@@ -468,9 +632,16 @@ static int has_windows_exec_permission(const wchar_t *wpath, uint64_t size) {
     return 0;
 }
 
-/* ファイル情報から struct wzsh_stat を構築する。wpath_hint が NULL なら実行ビットを求めない */
-static void fill_stat_from_info(const BY_HANDLE_FILE_INFORMATION *info, const wchar_t *wpath_hint, int is_symlink,
-                                struct wzsh_stat *buf) {
+/* do_stat_path の動作。STAT_FETCH は、手元に無い中身を取得してでも、実行できるかを調べる */
+enum { STAT_FOLLOW = 1, STAT_NO_EXEC = 2, STAT_FETCH = 4 };
+
+/*
+ * ファイル情報から struct wzsh_stat を構築する。options に STAT_NO_EXEC があれば実行ビットを求めない。
+ * changed は、中身、属性、名前のどれかを最後に変えた時刻。作成時刻とは別のもので、記録しないファイルシステム
+ * (FAT など) では 0 になる。
+ */
+static void fill_stat_from_info(const BY_HANDLE_FILE_INFORMATION *info, FILETIME changed, const wchar_t *wpath, int options,
+                                int is_symlink, struct wzsh_stat *buf) {
     ZeroMemory(buf, sizeof(*buf));
     buf->st_dev = (uint64_t)info->dwVolumeSerialNumber;
     buf->st_ino = ((uint64_t)info->nFileIndexHigh << 32) | (uint64_t)info->nFileIndexLow;
@@ -482,7 +653,7 @@ static void fill_stat_from_info(const BY_HANDLE_FILE_INFORMATION *info, const wc
     buf->st_blocks = (blkcnt_t)((buf->st_size + 511) / 512);
     buf->st_atim = filetime_to_timespec(info->ftLastAccessTime);
     buf->st_mtim = filetime_to_timespec(info->ftLastWriteTime);
-    buf->st_ctim = filetime_to_timespec(info->ftCreationTime);
+    buf->st_ctim = filetime_to_timespec(filetime_ticks(changed) ? changed : info->ftLastWriteTime);
 
     unsigned int perm = 0444;
     /* ディレクトリの読み取り専用属性は、配下への書き込みを禁止する意味を持たない */
@@ -496,15 +667,27 @@ static void fill_stat_from_info(const BY_HANDLE_FILE_INFORMATION *info, const wc
     } else if (info->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         buf->st_mode = S_IFDIR | perm | 0111;
     } else {
-        if (wpath_hint && has_windows_exec_permission(wpath_hint, (uint64_t)buf->st_size)) {
+        if (!(options & STAT_NO_EXEC) &&
+            has_windows_exec_permission(wpath, (uint64_t)buf->st_size, info->dwFileAttributes, options & STAT_FETCH)) {
             perm |= 0111;
         }
         buf->st_mode = S_IFREG | perm;
     }
 }
 
+/* 開いたファイルの、中身、属性、名前のどれかを最後に変えた時刻。得られなければ 0 を返す */
+static FILETIME change_time_of(HANDLE h) {
+    FILE_BASIC_INFO basic;
+    FILETIME ft = {0, 0};
+    if (GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) {
+        ft.dwLowDateTime = basic.ChangeTime.LowPart;
+        ft.dwHighDateTime = (DWORD)basic.ChangeTime.HighPart;
+    }
+    return ft;
+}
+
 /* Win32 ハンドル情報から struct wzsh_stat を構築する */
-static int fill_stat_from_handle(HANDLE h, const wchar_t *wpath_hint, int is_symlink, struct wzsh_stat *buf) {
+static int fill_stat_from_handle(HANDLE h, const wchar_t *wpath, int options, int is_symlink, struct wzsh_stat *buf) {
     ZeroMemory(buf, sizeof(*buf));
     DWORD ftype = GetFileType(h);
     if (ftype == FILE_TYPE_CHAR) {
@@ -528,7 +711,7 @@ static int fill_stat_from_handle(HANDLE h, const wchar_t *wpath_hint, int is_sym
         return -1;
     }
 
-    fill_stat_from_info(&info, wpath_hint, is_symlink, buf);
+    fill_stat_from_info(&info, change_time_of(h), wpath, options, is_symlink, buf);
     return 0;
 }
 
@@ -570,6 +753,34 @@ static DWORD reparse_tag_of(const wchar_t *wpath) {
     return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? fd.dwReserved0 : 0;
 }
 
+/* attr を持つ wpath が、別の場所を指すもの (シンボリックリンク、ジャンクション) であるか */
+static int is_link(const wchar_t *wpath, DWORD attr) {
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           IsReparseTagNameSurrogate(reparse_tag_of(wpath));
+}
+
+/*
+ * 「パスが見つからない」というエラー err の理由が、途中に普通のファイルがあるためなら、ERROR_DIRECTORY に直す。
+ * 途中がリンクのときは、行き先が無いだけのこともあるため、そのままにする。
+ */
+DWORD wzsh_missing_path_error(const wchar_t *wpath, DWORD err) {
+    wchar_t part[WZSH_PATH_CHARS];
+    if (err != ERROR_PATH_NOT_FOUND || wcslen(wpath) >= WZSH_PATH_CHARS) return err;
+    wcscpy(part, wpath);
+    for (wchar_t *sep; (sep = wcsrchr(part, L'\\')) != NULL;) {
+        *sep = L'\0';
+        DWORD attr = wzsh_get_attributes(part);
+        if (attr == INVALID_FILE_ATTRIBUTES) continue;
+        return attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) ? err : ERROR_DIRECTORY;
+    }
+    return err;
+}
+
+/* attr を持つ wpath が、リンクではない本物のフォルダであるか */
+static int is_real_folder(const wchar_t *wpath, DWORD attr) {
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) && !is_link(wpath, attr);
+}
+
 /* UNIX ソケットの種別 (再解析ポイント) を st_mode に反映する */
 static void mark_unix_socket(const wchar_t *wpath, struct wzsh_stat *buf) {
     enum { TAG_AF_UNIX = (int)0x80000023 };
@@ -599,30 +810,34 @@ int wzsh_is_app_exec_link(const wchar_t *wpath) {
  * ファイルを開かずに stat を済ませる。結果が確定したら 1 を返し、戻り値を rc に入れる。
  * リンクなど、開いて調べる必要があるものは 0 を返す。
  */
-static int stat_without_open(wchar_t *wpath, size_t cap, int want_exec, struct wzsh_stat *buf, int *rc) {
+static int stat_without_open(wchar_t *wpath, size_t cap, int options, struct wzsh_stat *buf, int *rc) {
     BY_HANDLE_FILE_INFORMATION info;
-    wzsh_name_result_t found = wzsh_query_by_name(wpath, &info);
+    FILETIME changed;
+    wzsh_name_result_t found = wzsh_query_by_name(wpath, &info, &changed);
     if (found == WZSH_NAME_MISSING) {
         if (GetLastError() == ERROR_FILE_NOT_FOUND && append_exe_suffix(wpath, cap)) {
-            found = wzsh_query_by_name(wpath, &info);
+            found = wzsh_query_by_name(wpath, &info, &changed);
         }
         errno = ENOENT;
         *rc = -1;
     }
     if (found == WZSH_NAME_FOUND) {
-        fill_stat_from_info(&info, want_exec ? wpath : NULL, 0, buf);
+        fill_stat_from_info(&info, changed, wpath, options, 0, buf);
         mark_fifo(wpath, buf);
         *rc = 0;
     }
     return found != WZSH_NAME_UNKNOWN;
 }
 
-/* do_stat_path の動作 */
-enum { STAT_FOLLOW = 1, STAT_NO_EXEC = 2 };
+/* 直前の API の失敗を、stat の失敗として返す。消している途中の名前は、もう無いものとする */
+static int fail_stat(void) {
+    DWORD err = GetLastError();
+    wzsh_win32_err_to_errno(wzsh_is_being_deleted(err) ? ERROR_FILE_NOT_FOUND : err);
+    return -1;
+}
 
 static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
     int follow_links = options & STAT_FOLLOW;
-    int want_exec = !(options & STAT_NO_EXEC);
     if (!path || !buf) {
         errno = EFAULT;
         return -1;
@@ -672,7 +887,7 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
     }
 
     int by_name_rc;
-    if (stat_without_open(wpath, WZSH_PATH_CHARS, want_exec, buf, &by_name_rc)) return by_name_rc;
+    if (stat_without_open(wpath, WZSH_PATH_CHARS, options, buf, &by_name_rc)) return by_name_rc;
     resolve_exe_suffix(wpath, WZSH_PATH_CHARS);
 
     DWORD open_flags = FILE_FLAG_BACKUP_SEMANTICS;
@@ -680,10 +895,7 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
 
     if (!follow_links) {
         DWORD raw_attr = GetFileAttributesW(wpath);
-        if (raw_attr == INVALID_FILE_ATTRIBUTES) {
-            wzsh_win32_err_to_errno(GetLastError());
-            return -1;
-        }
+        if (raw_attr == INVALID_FILE_ATTRIBUTES) return fail_stat();
         if (raw_attr & FILE_ATTRIBUTE_REPARSE_POINT) {
             open_flags |= FILE_FLAG_OPEN_REPARSE_POINT;
             is_symlink = 1;
@@ -695,7 +907,7 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, open_flags, NULL);
     if (h != INVALID_HANDLE_VALUE) {
-        int rc = fill_stat_from_handle(h, want_exec ? wpath : NULL, is_symlink, buf);
+        int rc = fill_stat_from_handle(h, wpath, options, is_symlink, buf);
         CloseHandle(h);
         if (rc == 0 && is_symlink) {
             char target[WZSH_PATH_BYTES];
@@ -710,16 +922,12 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
     /* ハンドルオープン不可時の GetFileAttributesExW フォールバック */
     DWORD open_err = GetLastError();
     WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
-        wzsh_win32_err_to_errno(GetLastError());
-        return -1;
-    }
+    if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) return fail_stat();
     /*
      * リンクの場合、得られるのはリンク自身の属性である。先をたどれなかったときに「存在する」と答えない。
      * UNIX ソケットやストアアプリの別名も再解析ポイントだが、別の場所を指すリンクではないため対象外とする。
      */
-    if (follow_links && (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-        is_broken_link_error(open_err) && IsReparseTagNameSurrogate(reparse_tag_of(wpath))) {
+    if (follow_links && is_broken_link_error(open_err) && is_link(wpath, fad.dwFileAttributes)) {
         wzsh_win32_err_to_errno(open_err);
         return -1;
     }
@@ -733,7 +941,7 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
     buf->st_blocks = (blkcnt_t)((buf->st_size + 511) / 512);
     buf->st_atim = filetime_to_timespec(fad.ftLastAccessTime);
     buf->st_mtim = filetime_to_timespec(fad.ftLastWriteTime);
-    buf->st_ctim = filetime_to_timespec(fad.ftCreationTime);
+    buf->st_ctim = buf->st_mtim; /* この API は、変更の時刻を返さない */
 
     unsigned int perm = (fad.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0644;
     if (!follow_links && (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -741,7 +949,10 @@ static int do_stat_path(const char *path, struct wzsh_stat *buf, int options) {
     } else if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
         buf->st_mode = S_IFDIR | perm | 0111;
     } else {
-        if (want_exec && has_windows_exec_permission(wpath, (uint64_t)buf->st_size)) perm |= 0111;
+        if (!(options & STAT_NO_EXEC) &&
+            has_windows_exec_permission(wpath, (uint64_t)buf->st_size, fad.dwFileAttributes, options & STAT_FETCH)) {
+            perm |= 0111;
+        }
         buf->st_mode = S_IFREG | perm;
     }
     if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) mark_unix_socket(wpath, buf);
@@ -775,7 +986,7 @@ int wzsh_fstat_fn(int fd, struct wzsh_stat *buf) {
         errno = EBADF;
         return -1;
     }
-    int rc = fill_stat_from_handle(h, NULL, 0, buf);
+    int rc = fill_stat_from_handle(h, NULL, STAT_NO_EXEC, 0, buf);
     if (rc == 0 && g_fd_meta[fd].type == WZSH_FD_SOCKET) buf->st_mode = S_IFSOCK | 0777;
     if (rc == 0 && g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN) buf->st_atim.tv_sec = wzsh_console_last_input();
     return rc;
@@ -823,12 +1034,15 @@ static int no_name_starts_with(const char *path) {
     return 0;
 }
 
-/* コマンド探索 (iscom) 用: PATHEXT (.exe/.com/.cmd/.bat) を含めて実行可能ファイルが存在するか判定する */
+/*
+ * コマンド探索 (iscom) 用: PATHEXT (.exe/.com/.cmd/.bat) を含めて実行可能ファイルが存在するか判定する。
+ * これから実行するファイルであり、中身はどのみち要るため、手元に無ければ取得する。
+ */
 int wzsh_has_win32_executable(const char *posix_path) {
     if (!posix_path || !*posix_path) return 0;
     if (no_name_starts_with(posix_path)) return 0;
     struct wzsh_stat st;
-    if (do_stat_path(posix_path, &st, 1) == 0 && S_ISREG(st.st_mode) && (st.st_mode & S_IXUSR)) {
+    if (do_stat_path(posix_path, &st, STAT_FOLLOW | STAT_FETCH) == 0 && S_ISREG(st.st_mode) && (st.st_mode & S_IXUSR)) {
         return 1;
     }
     static const char *exts[] = { ".exe", ".com", ".cmd", ".bat", NULL };
@@ -860,6 +1074,30 @@ int wzsh_is_data_name(const char *name) {
     return dot && bsearch(dot + 1, suffixes, sizeof(suffixes) / sizeof(*suffixes), sizeof(*suffixes), compare_suffix);
 }
 
+/* mode の書き込み権を、読み取り専用属性に反映した値を返す */
+static DWORD attributes_for_mode(DWORD attr, mode_t mode) {
+    attr = mode & S_IWUSR ? attr & ~(DWORD)FILE_ATTRIBUTE_READONLY : attr | FILE_ATTRIBUTE_READONLY;
+    return attr ? attr : FILE_ATTRIBUTE_NORMAL;
+}
+
+/* リンク先の属性を変える。SetFileAttributesW は末尾のリンクをたどらず、リンク自体の属性を変えてしまう */
+static BOOL chmod_link_target(const wchar_t *wlink, mode_t mode) {
+    FILE_BASIC_INFO info;
+    HANDLE h = CreateFileW(wlink, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, SHARE_ALL, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = GetFileInformationByHandleEx(h, FileBasicInfo, &info, sizeof(info));
+    if (ok) {
+        /* 時刻は、0 を渡すと変わらない */
+        FILE_BASIC_INFO changed = { .FileAttributes = attributes_for_mode(info.FileAttributes, mode) };
+        ok = SetFileInformationByHandle(h, FileBasicInfo, &changed, sizeof(changed));
+    }
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    SetLastError(err);
+    return ok;
+}
+
 int wzsh_chmod(const char *path, mode_t mode) {
     wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
@@ -869,9 +1107,8 @@ int wzsh_chmod(const char *path, mode_t mode) {
         wzsh_win32_err_to_errno(GetLastError());
         return -1;
     }
-    if (mode & S_IWUSR) attr &= ~FILE_ATTRIBUTE_READONLY;
-    else attr |= FILE_ATTRIBUTE_READONLY;
-    if (!SetFileAttributesW(wpath, attr ? attr : FILE_ATTRIBUTE_NORMAL)) {
+    if (!(is_link(wpath, attr) ? chmod_link_target(wpath, mode)
+                               : SetFileAttributesW(wpath, attributes_for_mode(attr, mode)))) {
         wzsh_win32_err_to_errno(GetLastError());
         return -1;
     }
@@ -933,7 +1170,8 @@ const char *wzsh_normalize_cd_path(const char *path) {
     if (isalpha((unsigned char)buf[0]) && buf[1] == ':') buf[0] = (char)toupper((unsigned char)buf[0]);
     if (buf[0] != '/' || is_unc) return buf;
 
-    if (wzsh_path_to_win32(buf, wpath, WZSH_PATH_CHARS, &dfd) != WZSH_PATH_NORMAL) return buf;
+    /* cd は既定で「..」を文字の上で処理する。リンクをたどる -P でも、たどるのは移動するときである */
+    if (path_to_win32_literally(buf, wpath, WZSH_PATH_CHARS, &dfd) != WZSH_PATH_NORMAL) return buf;
     /* 長すぎて変換できない名前は、元のまま返して cd を失敗させる。空にすると、移動せずに成功してしまう */
     if (!wpath[0]) return buf;
     if (wpath[0] == L'\\') {
@@ -953,15 +1191,75 @@ const char *wzsh_normalize_cd_path(const char *path) {
     return buf;
 }
 
+/* パスの根元 ("C:\" や "\\server\share\") の長さ。根元はリンクになりえず、調べる必要が無い。相対パスには根元が無い */
+static size_t root_length(const wchar_t *path) {
+    if (wzsh_is_drive_letter(path[0]) && path[1] == L':') return 3;
+    if (path[0] != L'\\') return 0;
+    if (path[1] != L'\\') return 1;
+    const wchar_t *share = wcschr(path + 2, L'\\');
+    const wchar_t *end = share ? wcschr(share + 1, L'\\') : NULL;
+    return end ? (size_t)(end - path) + 1 : wcslen(path);
+}
+
+/* 相対パスでは、書かれた部分だけを調べる。作業場所の側のリンクは、enter_physical_dir が扱う */
+static int path_contains_reparse_point(const wchar_t *path) {
+    wchar_t part[WZSH_PATH_CHARS];
+    if (wcslen(path) >= WZSH_PATH_CHARS) return 0;
+    wcscpy(part, path);
+    size_t root = root_length(path);
+    for (;;) {
+        DWORD attr = wzsh_get_attributes(part);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
+        wchar_t *sep = wcsrchr(part, L'\\');
+        if (!sep || (size_t)(sep - part) < root) return 0;
+        *sep = L'\0';
+    }
+}
+
+/*
+ * 途中にリンクがあれば、実際の場所へ移って TRUE を返す。リンクが無ければ、subst やネットワークドライブの表記を
+ * 保つため、何もせず FALSE を返す。
+ * 続く「../名前」が、zsh でも外部プログラムでも、リンク先の親から始まるようにするためである。$PWD は zsh が別に
+ * 持つため、見た目の場所は変わらない。
+ * 次の 2 つでは、実際の場所にするとプログラムが正しく動かないため、リンクの名前のままにする。このとき「../名前」が
+ * リンク先の親から始まるのは zsh だけで、外部プログラムではリンクを置いた場所の親から始まる。
+ *   実際の場所が共有フォルダ    cmd.exe は共有フォルダを作業場所にできず、Windows のフォルダに移って動き出す
+ *   実際の場所が長すぎる        プログラムを起動できない (shim_long_cwd.c)
+ */
+static BOOL enter_physical_dir(const wchar_t *wpath) {
+    wchar_t full[WZSH_PATH_CHARS], physical[WZSH_PATH_CHARS];
+    if (!path_contains_reparse_point(wpath)) return FALSE;
+    DWORD n = GetFullPathNameW(wpath, WZSH_PATH_CHARS, full, NULL);
+    if (n == 0 || n >= WZSH_PATH_CHARS || physical_path(full, physical) <= 0) return FALSE;
+    int leaves_drive = full[1] == L':' && physical[1] != L':';
+    if (!leaves_drive && SetCurrentDirectoryW(physical) && !wzsh_cwd_is_too_long()) {
+        s_cwd_is_link_name = 0;
+        return TRUE;
+    }
+    if (!SetCurrentDirectoryW(full)) return FALSE;
+    s_cwd_is_link_name = 1;
+    return TRUE;
+}
+
+/* 起動した場所がリンクの中であれば、cd したときと同じ状態にする */
+void wzsh_cwd_init(void) {
+    wchar_t cwd[WZSH_PATH_CHARS];
+    DWORD n = GetCurrentDirectoryW(WZSH_PATH_CHARS, cwd);
+    if (n > 0 && n < WZSH_PATH_CHARS) enter_physical_dir(cwd);
+}
+
 int wzsh_chdir(const char *path) {
     if (!path || !*path) { errno = ENOENT; return -1; }
     wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
     wzsh_path_to_win32(path, wpath, WZSH_PATH_CHARS, &dfd);
+    if (enter_physical_dir(wpath)) return 0;
     if (!SetCurrentDirectoryW(wpath)) {
-        wzsh_win32_err_to_errno(GetLastError());
+        wzsh_win32_err_to_errno(wzsh_missing_path_error(wpath, GetLastError()));
         return -1;
     }
+    /* 相対パスで下へ移ったときは、リンクの名前の中にいるままである */
+    if (root_length(wpath) > 0) s_cwd_is_link_name = 0;
     return 0;
 }
 
@@ -977,19 +1275,6 @@ int wzsh_fchdir(int fd) {
     char posix[WZSH_PATH_BYTES];
     wzsh_win32_to_posix(wpath, posix, sizeof(posix));
     return wzsh_chdir(posix);
-}
-
-static int path_contains_reparse_point(const wchar_t *path) {
-    wchar_t part[WZSH_PATH_CHARS];
-    if (wcslen(path) >= WZSH_PATH_CHARS) return 0;
-    wcscpy(part, path);
-    for (;;) {
-        DWORD attr = wzsh_get_attributes(part);
-        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
-        wchar_t *sep = wcsrchr(part, L'\\');
-        if (!sep || sep - part < 3) return 0;
-        *sep = L'\0';
-    }
 }
 
 char *wzsh_getcwd(char *buf, size_t size) {
@@ -1042,18 +1327,71 @@ int wzsh_mkdir(const char *path, mode_t mode) {
     return 0;
 }
 
+/*
+ * 開かれていてもすぐに名前を消す、POSIX 方式の削除。読み取り専用の属性は外さずに無視させる。属性はハードリンクどうしで
+ * 共有されるため、外すと、残る方の保護まで消える。失敗したときの理由は GetLastError() で得られる。
+ */
+static BOOL delete_posix(const wchar_t *wpath) {
+    WZSH_FILE_DISPOSITION_INFO_EX disp = { FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS |
+                                           FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE };
+    enum { DISPOSITION_INFO_EX = 21 };
+    HANDLE h = CreateFileW(wpath, DELETE, SHARE_ALL, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)DISPOSITION_INFO_EX, &disp, sizeof(disp));
+    if (!ok && GetLastError() == ERROR_INVALID_PARAMETER) {
+        /* 読み取り専用を無視する指定を知らない、古い Windows */
+        disp.Flags &= ~(DWORD)FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+        ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)DISPOSITION_INFO_EX, &disp, sizeof(disp));
+    }
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    SetLastError(err);
+    return ok;
+}
+
+/*
+ * 従来の API (remove) で削除する。POSIX 方式に対応しないファイルシステムのための予備である。
+ * 読み取り専用のために断られたときだけ属性を外してやり直し、それでも消せなければ元へ戻す。
+ */
+static BOOL delete_legacy(const wchar_t *wpath, BOOL (WINAPI *remove)(LPCWSTR)) {
+    if (remove(wpath)) return TRUE;
+    DWORD err = GetLastError(), attr = GetFileAttributesW(wpath);
+    if (err == ERROR_ACCESS_DENIED && attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY) &&
+        SetFileAttributesW(wpath, attributes_for_mode(attr, S_IWUSR))) {
+        if (remove(wpath)) return TRUE;
+        err = GetLastError();
+        SetFileAttributesW(wpath, attr);
+    }
+    SetLastError(err);
+    return FALSE;
+}
+
+/* 空のフォルダか、フォルダへのリンクを消す。RemoveDirectoryW は、読み取り専用の属性があると断る */
+static BOOL remove_directory(const wchar_t *wpath) {
+    if (RemoveDirectoryW(wpath)) return TRUE;
+    if (GetLastError() != ERROR_ACCESS_DENIED) return FALSE;
+    DWORD attr = GetFileAttributesW(wpath);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_READONLY) || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (delete_posix(wpath)) return TRUE;
+    return GetLastError() != ERROR_DIR_NOT_EMPTY && delete_legacy(wpath, RemoveDirectoryW);
+}
+
 int wzsh_rmdir(const char *pathname) {
     wchar_t wpath[WZSH_PATH_CHARS];
     int dfd = -1;
     wzsh_path_to_win32(pathname, wpath, WZSH_PATH_CHARS, &dfd);
-    if (!RemoveDirectoryW(wpath)) {
+    if (!remove_directory(wpath)) {
         wzsh_win32_err_to_errno(GetLastError());
         return -1;
     }
     return 0;
 }
 
-/* unlink() 実装: Named Pipe クリーンアップ・ReadOnly 解除・開いたままの POSIX 削除対応 */
+/* unlink() 実装: Named Pipe クリーンアップ・読み取り専用のファイルと、開いたままのファイルの削除に対応 */
 int wzsh_unlink(const char *pathname) {
     if (!pathname) { errno = EFAULT; return -1; }
     if (wzsh_unlink_fifo(pathname)) return 0;
@@ -1068,38 +1406,21 @@ int wzsh_unlink(const char *pathname) {
     }
     /* ディレクトリ型シンボリックリンク / ジャンクションは RemoveDirectoryW で削除する */
     if ((attr & FILE_ATTRIBUTE_DIRECTORY) && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        if (RemoveDirectoryW(wpath)) return 0;
+        if (remove_directory(wpath)) return 0;
     }
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
         errno = EISDIR;
         return -1;
     }
-    if (attr & FILE_ATTRIBUTE_READONLY) {
-        SetFileAttributesW(wpath, attr & ~FILE_ATTRIBUTE_READONLY);
-    }
-
-    /* Windows 10/11 POSIX 削除セマンティクス (オープン中ファイルでも即座に名前空間から除去) */
-    HANDLE hDel = CreateFileW(wpath, DELETE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (hDel != INVALID_HANDLE_VALUE) {
-        WZSH_FILE_DISPOSITION_INFO_EX disp = { FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS };
-        /* FileDispositionInfoEx = 21 */
-        BOOL ok_ex = SetFileInformationByHandle(hDel, (FILE_INFO_BY_HANDLE_CLASS)21, &disp, sizeof(disp));
-        CloseHandle(hDel);
-        if (ok_ex) return 0;
-    }
-
-    if (!DeleteFileW(wpath)) {
-        wzsh_win32_err_to_errno(GetLastError());
-        return -1;
-    }
-    return 0;
+    if (delete_posix(wpath) || delete_legacy(wpath, DeleteFileW)) return 0;
+    wzsh_win32_err_to_errno(GetLastError());
+    return -1;
 }
 
 /*
  * 置き換え先が開かれていても成功する、POSIX 方式の名前変更 (NTFS、Windows 10 1709 以降)。
  * MoveFileEx は開かれているファイルを置き換えられず、履歴ファイルをロックしたまま更新する zsh が失敗する。
+ * POSIX の rename() は置き換え先の権限を見ないため、読み取り専用も無視させる (Windows 10 1809 以降)。
  */
 static int rename_posix(const wchar_t *from, const wchar_t *to) {
     struct {
@@ -1108,18 +1429,32 @@ static int rename_posix(const wchar_t *from, const wchar_t *to) {
         DWORD name_bytes;
         WCHAR name[WZSH_PATH_CHARS];
     } info;
-    enum { RENAME_INFO_EX = 22, REPLACE_IF_EXISTS = 0x1, POSIX_SEMANTICS = 0x2 };
+    enum { RENAME_INFO_EX = 22, REPLACE_IF_EXISTS = 0x1, POSIX_SEMANTICS = 0x2, IGNORE_READONLY = 0x40 };
     info.root = NULL;
     DWORD len = GetFullPathNameW(to, WZSH_PATH_CHARS, info.name, NULL);
     if (len == 0 || len >= WZSH_PATH_CHARS) return 0;
     HANDLE h = CreateFileW(from, DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    info.flags = REPLACE_IF_EXISTS | POSIX_SEMANTICS;
+    info.flags = REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY;
     info.name_bytes = len * sizeof(WCHAR);
     BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)RENAME_INFO_EX, &info, sizeof(info));
+    if (!ok && GetLastError() == ERROR_INVALID_PARAMETER) {
+        info.flags = REPLACE_IF_EXISTS | POSIX_SEMANTICS;
+        ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)RENAME_INFO_EX, &info, sizeof(info));
+    }
     CloseHandle(h);
     return ok;
+}
+
+/*
+ * フォルダを、ファイルやリンクの上へ移そうとしているか。NTFS はこの置き換えを許し、移動先の中身が失われる。
+ * POSIX の rename() は断る決まりであり、zsh の mv はそれを当てにして自分では調べない。
+ */
+static int folder_would_replace_file(const wchar_t *from, const wchar_t *to) {
+    if (!is_real_folder(from, wzsh_get_attributes(from))) return 0;
+    DWORD attr = wzsh_get_attributes(to);
+    return attr != INVALID_FILE_ATTRIBUTES && !is_real_folder(to, attr);
 }
 
 int wzsh_rename(const char *oldpath, const char *newpath) {
@@ -1127,6 +1462,10 @@ int wzsh_rename(const char *oldpath, const char *newpath) {
     int d1 = -1, d2 = -1;
     wzsh_path_to_win32(oldpath, wold, WZSH_PATH_CHARS, &d1);
     wzsh_path_to_win32(newpath, wnew, WZSH_PATH_CHARS, &d2);
+    if (folder_would_replace_file(wold, wnew)) {
+        errno = ENOTDIR;
+        return -1;
+    }
     if (rename_posix(wold, wnew)) return 0;
     /* 別ボリュームへの移動や、POSIX 方式に対応しないファイルシステムでは従来の方式を使う */
     if (!MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
@@ -1318,25 +1657,38 @@ static DWORD link_target_attributes(const wchar_t *wlnk, const wchar_t *wtgt) {
     if (!sep || wtgt[0] == L'\\' || (wtgt[0] && wtgt[1] == L':')) return GetFileAttributesW(wtgt);
     wchar_t joined[WZSH_PATH_CHARS * 2];
     _snwprintf(joined, WZSH_PATH_CHARS * 2, L"%.*ls%ls", (int)(sep - wlnk + 1), wlnk, wtgt);
+    follow_links_before_parent(joined, WZSH_PATH_CHARS * 2);
     return GetFileAttributesW(joined);
+}
+
+/*
+ * フォルダ用のリンクとして作るべきか。Windows のリンクは作るときに用途が決まり、後からは変わらない。
+ * リンク先がまだ無いときは、名前の末尾が「/」であればフォルダ用とみなす。
+ */
+static int is_folder_link(const wchar_t *wlnk, const wchar_t *wtgt) {
+    DWORD attr = link_target_attributes(wlnk, wtgt);
+    size_t len = wcslen(wtgt);
+    if (attr == INVALID_FILE_ATTRIBUTES) return len > 0 && wtgt[len - 1] == L'\\';
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 int wzsh_symlink(const char *target, const char *linkpath) {
     wchar_t wtgt[WZSH_PATH_CHARS], wlnk[WZSH_PATH_CHARS];
     int d1 = -1, d2 = -1;
-    wzsh_path_to_win32(target, wtgt, WZSH_PATH_CHARS, &d1);
-    wzsh_path_to_win32(linkpath, wlnk, WZSH_PATH_CHARS, &d2);
+    if (path_to_win32_literally(target, wtgt, WZSH_PATH_CHARS, &d1) != WZSH_PATH_NORMAL ||
+        wzsh_path_to_win32(linkpath, wlnk, WZSH_PATH_CHARS, &d2) != WZSH_PATH_NORMAL) {
+        /* デバイス (/dev/null など) を指すリンクは作れない。作ると、NUL という名前のファイルを指すリンクになる */
+        errno = EPERM;
+        return -1;
+    }
 
     if (!wtgt[0] && target[0]) {
-        errno = ENAMETOOLONG;
+        errno = wzsh_unusable_path_errno(target);
         return -1;
     }
 
     DWORD flags = 0x2; /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */
-    DWORD attr = link_target_attributes(wlnk, wtgt);
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
-    }
+    if (is_folder_link(wlnk, wtgt)) flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
     if (!CreateSymbolicLinkW(wlnk, wtgt, flags)) {
         wzsh_win32_err_to_errno(GetLastError());
         return -1;

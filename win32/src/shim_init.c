@@ -735,6 +735,7 @@ int wzsh_runtime_init(int *argc, char ***argv) {
     wzsh_env_init();
     wzsh_time_init();
     wzsh_stat_init();
+    wzsh_cwd_init();
 
     _setmaxstdio(WZSH_MAX_FDS);
     _fmode = _O_BINARY;

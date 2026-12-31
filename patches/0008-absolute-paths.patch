@@ -2,7 +2,7 @@
 
 先頭が '/' かどうかの判定を IS_ABSPATH へ置き換え、ドライブ名を根として扱う。
 
-  Src/Modules/files.c  +1 -1
+  Src/Modules/files.c  +6 -1
   Src/Zle/compctl.c  +1 -1
   Src/builtin.c  +55 -11
   Src/exec.c  +20 -15
@@ -14,10 +14,22 @@
   Src/utils.c  +45 -18
 
 diff --git a/Src/Modules/files.c b/Src/Modules/files.c
-index a3fec1daa..be3c00485 100644
+index a3fec1daa..3d05a43b5 100644
 --- a/Src/Modules/files.c
 +++ b/Src/Modules/files.c
-@@ -395,7 +395,7 @@ recursivecmd(char *nam, int opt_noerr, int opt_recurse, int opt_safe,
+@@ -84,6 +84,11 @@ bin_mkdir(char *nam, char **args, Options ops, UNUSED(int func))
+ 	if(OPT_ISSET(ops,'p')) {
+ 	    char *ptr = *args;
+ 
++#ifdef _WIN32
++	    /* "//server" is not a directory that can be tested or made */
++	    if(ptr[0] == '/' && ptr[1] == '/' && ptr[2] != '/')
++		ptr += 2 + strcspn(ptr + 2, "/");
++#endif
+ 	    for(;;) {
+ 		while(*ptr == '/')
+ 		    ptr++;
+@@ -395,7 +400,7 @@ recursivecmd(char *nam, int opt_noerr, int opt_recurse, int opt_safe,
      init_dirsav(&ds);
      if (opt_recurse || opt_safe) {
  	if ((ds.dirfd = open(".", O_RDONLY|O_NOCTTY)) < 0 &&
@@ -328,7 +340,7 @@ index 5b4370441..257cc7742 100644
  	else
  	    us = ztrdup(s);
 diff --git a/Src/glob.c b/Src/glob.c
-index 89dc6859b..2f6d0fc97 100644
+index 89dc6859b..106f20c7b 100644
 --- a/Src/glob.c
 +++ b/Src/glob.c
 @@ -810,10 +865,26 @@ parsepat(char *str)

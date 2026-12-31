@@ -313,6 +313,14 @@ static long guess_offset(const zone_t *z, int64_t civil) {
     return is_dst_at(z, civil - larger) == larger_is_dst ? larger : smaller;
 }
 
+/* C ライブラリの gmtime は、1970 年より前に対して NULL を返す */
+struct tm *wzsh_gmtime(const time_t *t) {
+    static struct tm result;
+    civil_from_seconds(*t, &result);
+    result.tm_isdst = 0;
+    return &result;
+}
+
 time_t wzsh_mktime(struct tm *tm) {
     const zone_t *z = current_zone();
     int64_t months = tm->tm_year * 12LL + tm->tm_mon;

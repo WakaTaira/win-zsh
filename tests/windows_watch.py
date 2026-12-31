@@ -157,6 +157,64 @@ zfswatch -w 0 -v fd w; print x > w/b; zfswatch -u $fd -t 5; print $?
     check(run(exe, script), ["create|w/a|", "n=1", "0"])
 
 
+def write_slowly(path: Path, seconds: float) -> float:
+    """path を開いたまま少しずつ書き、書き込みの間隔が最も長く空いた時間を返す。"""
+    end, last, longest = time.monotonic() + seconds, time.monotonic(), 0.0
+    with path.open("wb", buffering=0) as f:
+        while last < end:
+            time.sleep(0.2)
+            f.write(b"x" * 1000)
+            longest = max(longest, time.monotonic() - last)
+            last = time.monotonic()
+        f.write(b"end")
+    return longest
+
+
+def test_waits_for_slow_writer(exe: Path) -> None:
+    """開いたまま書き続けられるファイルを、書き終わる前に伝えないこと。"""
+    script = """
+zfswatch -w 2 -v fd w; print ready; zfswatch -u $fd -t 30; show; [[ $(<w/a) == *end ]]; print $?
+"""
+    for _ in range(3):
+        with work_dir() as work:
+            Path(work, "w").mkdir()
+            process = start(exe, work, script)
+            try:
+                check(process.stdout.readline().strip(), b"ready")
+                longest = write_slowly(Path(work, "w", "a"), 5)
+                out, _ = process.communicate(timeout=40)
+            finally:
+                process.kill()
+        # 混んでいて書き込みが途切れたときは、途中で伝わるのが正しいため、やり直す
+        if longest < 1.5:
+            check([line.strip() for line in out.splitlines()], [b"create|w/a|", b"0"])
+            return
+    print("SKIP test_waits_for_slow_writer: 混んでいて、間を空けずに書けない")
+
+
+def test_network_folder(exe: Path) -> None:
+    """ネットワーク上のフォルダも監視できること。変更が無いうちに監視が終わらないこと。"""
+    script = """
+for args in "$SHARE/w" "-r $SHARE/w" .; do
+  cd $SHARE/w; zfswatch -v fd $=args; zfswatch -u $fd -t 0.5; print -n "$? "
+  : > new; zfswatch -u $fd -t 20; print "$? $reply[1] ${reply[2]:t}"; zfswatch -c $fd; rm new
+done
+"""
+    with work_dir() as work:
+        here = Path(work).as_posix()
+        os.environ["SHARE"] = share = f"//localhost/{here[0]}${here[2:]}"
+        if not os.access(share, os.W_OK):
+            print("SKIP test_network_folder: 管理用の共有を使えない")
+            return
+        Path(work, "w").mkdir()
+        process = start(exe, work, script)
+        try:
+            out, _ = process.communicate(timeout=60)
+        finally:
+            process.kill()
+    check(out.decode().split("\n")[:-1], ["1 0 create new"] * 3)
+
+
 def test_overflow_is_reported(exe: Path) -> None:
     """個別に伝えられないほど多い変更は、黙って捨てずに overflow と伝えること。"""
     script = "zfswatch -w 3 -v fd w; for i in {1..4500}; do : > w/$i; done; zfswatch -u $fd; print ${reply[1,2]}"

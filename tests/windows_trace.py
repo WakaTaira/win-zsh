@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -163,6 +164,32 @@ def test_files_are_not_read_needlessly(exe: Path) -> None:
     # 関数の読み込みと source は、更新時刻を比べるだけで足りる
     check(heads_read(exe, f"{make}fpath=($PWD/d); autoload -U a; whence x; a"), [])
     check(heads_read(exe, f"{make}x() :; . d/a"), [])
+
+
+def test_unfetched_files_are_not_read(exe: Path) -> None:
+    """手元に中身が無いファイル (OneDrive の「オンラインのみ」など) を、一覧や属性の表示のために読まないこと。
+
+    読むと取得が始まる。ここでは、同じ扱いになるオフラインの属性を付けて確かめる。
+    """
+    make = "print '#!/bin/sh' > a.pdf; print '#!/bin/sh' > tool; print MZ > b.exe; attrib +o a.pdf; attrib +o tool; attrib +o b.exe; "
+    make += "zmodload zsh/stat; "
+    for legacy in ({}, {"WINZSH_NO_STAT_BY_NAME": "1"}):
+        script = "[[ -x a.pdf ]]; print $?; zstat +size a.pdf; print -r -- *(N*); print -rl -- *.pdf(T)"
+        events, out, _ = trace(exe, make + script, **legacy)
+        check([r for _, e, r in events if e == "read-head"], [])
+        check(out.splitlines(), ["1", "10", "b.exe", "a.pdf "])
+    # コマンドとして探すときは、これから実行するため、取得してでも調べる
+    _, out, _ = trace(exe, f"{make}path=($PWD); whence -w tool; whence -w a.pdf none")
+    check(out.splitlines(), ["tool: command", "a.pdf: command", "none: none"])
+
+
+def test_history_lock_is_a_file(exe: Path) -> None:
+    """履歴のロックに普通のファイルを使うこと。シンボリックリンクは、開発者モードか管理者権限が無いと作れない。"""
+    script = f"{shlex.quote(exe.as_posix())} -fic 'HISTFILE=h SAVEHIST=9; print -s a; fc -W'; print $(<h)"
+    events, out, _ = trace(exe, script)
+    check(out.split(), ["a"])
+    locks = [r for _, e, r in events if e == "open" and 'h.LOCK"' in r]
+    check([("exclusive" in r, "error=" in r) for r in locks], [(True, False)])
 
 
 def test_long_path_is_written_whole(exe: Path) -> None:

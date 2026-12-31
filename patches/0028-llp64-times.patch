@@ -4,6 +4,8 @@
 64bit Windows の long は 32bit であり、2038 年以降と 1970 年より前の時刻が化ける。Unix では動作が変わらない。
 
   Src/Modules/datetime.c  +2 -2
+  Src/Modules/stat.c  +1 -1
+  Src/glob.c  +6 -6
 
 diff --git a/Src/Modules/datetime.c b/Src/Modules/datetime.c
 index 085e4cc26..b3870976d 100644
@@ -27,3 +29,41 @@ index 085e4cc26..b3870976d 100644
      arr[0] = dupstring(buf);
      sprintf(buf, "%ld", (long)now.tv_nsec);
      arr[1] = dupstring(buf);
+diff --git a/Src/Modules/stat.c b/Src/Modules/stat.c
+index 1237913ea..cdc74364d 100644
+--- a/Src/Modules/stat.c
++++ b/Src/Modules/stat.c
+@@ -191,7 +191,7 @@ static void
+ stattimeprint(time_t tim, long nsecs, char *outbuf, int flags)
+ {
+     if (flags & STF_RAW) {
+-	sprintf(outbuf, "%ld", (long)tim);
++	convbase(outbuf, tim, 0);
+ 	if (flags & STF_STRING)
+ 	    strcat(outbuf, " (");
+     }
+diff --git a/Src/glob.c b/Src/glob.c
+index 89dc6859b..106f20c7b 100644
+--- a/Src/glob.c
++++ b/Src/glob.c
+@@ -51,14 +51,14 @@ struct gmatch {
+      */
+     char **sortstrs;
+     off_t size ALIGN64;
+-    long atime;
+-    long mtime;
+-    long ctime;
++    time_t atime;
++    time_t mtime;
++    time_t ctime;
+     long links;
+     off_t _size ALIGN64;
+-    long _atime;
+-    long _mtime;
+-    long _ctime;
++    time_t _atime;
++    time_t _mtime;
++    time_t _ctime;
+     long _links;
+ #ifdef GET_ST_ATIME_NSEC
+     long ansec;

@@ -396,6 +396,123 @@ int wzsh_pipe(int pipefd[2]) {
     return 0;
 }
 
+#define SHARE_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+
+/* 通常のファイルを開いた結果 */
+typedef struct {
+    HANDLE file;
+    HANDLE writable;    /* 追記のときに控える、書き込み可能なハンドル (shim_append.c) */
+    int created;        /* 既にあったものを開いたのではなく、新しく作った */
+} opened_t;
+
+static void close_opened(opened_t *o) {
+    if (o->file != INVALID_HANDLE_VALUE) CloseHandle(o->file);
+    if (o->writable) CloseHandle(o->writable);
+    o->file = INVALID_HANDLE_VALUE;
+    o->writable = NULL;
+}
+
+/* 以下の open_* は、成功なら 1 を返す。失敗なら 0 を返し、理由は GetLastError で分かる */
+
+/* O_ACCMODE と O_APPEND に合わせて開く */
+static int open_as(opened_t *o, const wchar_t *wpath, int flags, DWORD disp, DWORD attributes) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    int acc = flags & O_ACCMODE;
+    o->writable = NULL;
+    if ((flags & O_APPEND) && acc != O_RDONLY) {
+        o->file = wzsh_open_for_append(wpath, acc == O_RDWR, disp, attributes, &o->writable);
+    } else {
+        DWORD access = (acc != O_WRONLY ? GENERIC_READ : 0) | (acc != O_RDONLY ? GENERIC_WRITE : 0);
+        o->file = CreateFileW(wpath, access, SHARE_ALL, &sa, disp, attributes, NULL);
+    }
+    o->created = disp == CREATE_NEW || (disp == OPEN_ALWAYS && GetLastError() != ERROR_ALREADY_EXISTS);
+    return o->file != INVALID_HANDLE_VALUE;
+}
+
+/*
+ * O_NOFOLLOW で開く。リンクであれば、中身にも行き先にも触れずに失敗する。
+ * OneDrive の未取得のファイルなど、リンクではない再解析ポイントは、そのままでは中身を読めないため、普通に開き直す。
+ */
+static int open_nofollow(opened_t *o, const wchar_t *wpath, int flags, DWORD disp, DWORD attributes) {
+    FILE_ATTRIBUTE_TAG_INFO info;
+    if (!open_as(o, wpath, flags, disp, attributes | FILE_FLAG_OPEN_REPARSE_POINT)) return 0;
+    if (!GetFileInformationByHandleEx(o->file, FileAttributeTagInfo, &info, sizeof(info)) ||
+        !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
+    close_opened(o);
+    if (!IsReparseTagNameSurrogate(info.ReparseTag)) return open_as(o, wpath, flags, OPEN_EXISTING, attributes);
+    SetLastError(ERROR_CANT_RESOLVE_FILENAME);
+    return 0;
+}
+
+/* 普通のファイルとしては開けなかったフォルダを開く。読むだけの指定でなければ、フォルダであることを理由に失敗する */
+static int open_folder(opened_t *o, const wchar_t *wpath, int flags) {
+    int found = (flags & O_NOFOLLOW ? open_nofollow : open_as)(o, wpath, O_RDONLY, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    if (!found || ((flags & O_ACCMODE) == O_RDONLY && !(flags & (O_CREAT | O_TRUNC)))) return found;
+    close_opened(o);
+    SetLastError(ERROR_DIRECTORY_NOT_SUPPORTED);
+    return 0;
+}
+
+/*
+ * O_EXCL で新しく作る。行き先の無いリンクも「既にある」とみなす。たどらせると、行き先の側にファイルを作ろうとする。
+ * 別のプロセスがその名前を消している途中であれば、消え終わるのを待ってから作る。Linux では、消した名前はすぐに使える。
+ * 普通は一瞬で終わる。相手が開いたままで終わらないときは、「アクセス拒否」で諦める。「既にある」と返すと、
+ * zsh の履歴のロックが、休まずに、いつまでもやり直す。
+ */
+static int create_exclusive(opened_t *o, const wchar_t *wpath, int flags) {
+    const ULONGLONG WAIT_MS = 2000, start = GetTickCount64();
+    int (*open_new)(opened_t *, const wchar_t *, int, DWORD, DWORD) = flags & O_NOFOLLOW ? open_nofollow : open_as;
+    while (!open_new(o, wpath, flags, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT)) {
+        DWORD err = GetLastError();
+        if (wzsh_is_being_deleted(err) && GetTickCount64() - start < WAIT_MS) {
+            Sleep(10);
+            continue;
+        }
+        /* 同じ名前のフォルダがある場合も「アクセス拒否」になる */
+        int exists = err == ERROR_ACCESS_DENIED && GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES;
+        SetLastError(exists ? ERROR_FILE_EXISTS : wzsh_missing_path_error(wpath, err));
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * 通常のファイルかフォルダを開く。O_TRUNC の切り詰めは、開いたものを確かめた後に truncate_opened で行う。
+ * CREATE_ALWAYS は、隠し属性のファイルを拒み、拡張属性 (代替データストリーム) も消す。リンクや FIFO の目印と
+ * 分かる前に、中身を消すことにもなる。
+ */
+static int open_regular(opened_t *o, const wchar_t *wpath, int flags) {
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return create_exclusive(o, wpath, flags);
+    DWORD disp = (flags & O_CREAT) ? OPEN_ALWAYS : OPEN_EXISTING;
+    if ((flags & O_NOFOLLOW ? open_nofollow : open_as)(o, wpath, flags, disp, FILE_ATTRIBUTE_NORMAL)) return 1;
+
+    DWORD err = GetLastError();
+    if (err == ERROR_ACCESS_DENIED) {
+        DWORD attr = GetFileAttributesW(wpath);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) return open_folder(o, wpath, flags);
+    }
+    SetLastError(wzsh_missing_path_error(wpath, err));
+    return 0;
+}
+
+/*
+ * 開いたファイルの長さを 0 にする。空のファイルでも、更新時刻を進めるために行う。
+ * 作ったばかりのファイルでは行わない。監視している側に、作成とは別の変更として伝わるためである。
+ * デバイスには長さが無いため、何もしない。
+ */
+static int truncate_opened(const opened_t *o, int flags) {
+    if (o->created || GetFileType(o->file) != FILE_TYPE_DISK) return 1;
+    if ((flags & O_ACCMODE) != O_RDONLY) return SetEndOfFile(o->writable ? o->writable : o->file);
+    /* 読むだけのハンドルでは切り詰められない */
+    HANDLE h = ReOpenFile(o->file, GENERIC_WRITE, SHARE_ALL, 0);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BOOL ok = SetEndOfFile(h);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    SetLastError(err);
+    return ok;
+}
+
 /* 仮想デバイス・Named Pipe FIFO・FILE_SHARE_DELETE 付き通常ファイルを開く */
 static int open_path(const char *pathname, int flags) {
     if (!pathname) {
@@ -489,71 +606,35 @@ static int open_path(const char *pathname, int flags) {
     }
 
     /* 通常ファイル */
-    DWORD desired = 0;
-    int acc = flags & O_ACCMODE;
-    if (acc == O_RDONLY) desired = GENERIC_READ;
-    else if (acc == O_WRONLY) {
-        desired = GENERIC_WRITE;
-    } else {
-        desired = GENERIC_READ | GENERIC_WRITE;
-    }
-    int appends = (flags & O_APPEND) && acc != O_RDONLY;
-
-    DWORD disp = OPEN_EXISTING;
-    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) disp = CREATE_NEW;
-    else if ((flags & (O_CREAT | O_TRUNC)) == (O_CREAT | O_TRUNC)) disp = CREATE_ALWAYS;
-    else if (flags & O_CREAT) disp = OPEN_ALWAYS;
-    else if (flags & O_TRUNC) disp = TRUNCATE_EXISTING;
-
-    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    DWORD fattr = FILE_ATTRIBUTE_NORMAL;
-    if (flags & O_NOFOLLOW) fattr |= FILE_FLAG_OPEN_REPARSE_POINT;
-
-    /* 目印の中身を消さないよう、切り詰めて開くときは先に確かめる */
-    if (flags & O_TRUNC) {
-        int fifo = wzsh_open_fifo_file(wpath, flags, cloexec);
-        if (fifo != WZSH_FIFO_NOT_MINE) return fifo;
-    }
-
-    HANDLE writable = NULL;
-    HANDLE hFile = appends ? wzsh_open_for_append(wpath, acc == O_RDWR, disp, fattr, &writable)
-                           : CreateFileW(wpath, desired, share, &sa, disp, fattr, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        DWORD err = GetLastError();
-        /* ディレクトリに対する O_RDONLY オープンへの対応 */
-        if (acc == O_RDONLY && (err == ERROR_ACCESS_DENIED)) {
-            DWORD dattr = GetFileAttributesW(wpath);
-            if (dattr != INVALID_FILE_ATTRIBUTES && (dattr & FILE_ATTRIBUTE_DIRECTORY)) {
-                hFile = CreateFileW(wpath, GENERIC_READ, share, &sa, OPEN_EXISTING,
-                                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
-            }
-        }
-        if (hFile == INVALID_HANDLE_VALUE) {
-            wzsh_win32_err_to_errno(err);
-            return -1;
-        }
+    opened_t o;
+    if (!open_regular(&o, wpath, flags)) {
+        wzsh_win32_err_to_errno(GetLastError());
+        return -1;
     }
 
     LARGE_INTEGER size;
-    if (GetFileSizeEx(hFile, &size) && wzsh_may_be_fifo_size((uint64_t)size.QuadPart) && wzsh_is_fifo_file(wpath)) {
-        CloseHandle(hFile);
-        if (writable) CloseHandle(writable);
+    if (GetFileSizeEx(o.file, &size) && wzsh_may_be_fifo_size((uint64_t)size.QuadPart) && wzsh_is_fifo_file(wpath)) {
+        close_opened(&o);
         return wzsh_open_fifo_file(wpath, flags, cloexec);
+    }
+    if ((flags & O_TRUNC) && !truncate_opened(&o, flags)) {
+        wzsh_win32_err_to_errno(GetLastError());
+        close_opened(&o);
+        return -1;
     }
 
     int crt_flags = _O_BINARY;
-    if (acc == O_RDONLY) crt_flags |= _O_RDONLY;
+    if ((flags & O_ACCMODE) == O_RDONLY) crt_flags |= _O_RDONLY;
     /* _O_APPEND は付けない。CRT が書き込みのたびに位置を動かすようになる。ハンドルが追記専用のため、付けなくても末尾へ書かれる */
 
-    int fd = _open_osfhandle((intptr_t)hFile, crt_flags);
+    int fd = _open_osfhandle((intptr_t)o.file, crt_flags);
     if (fd < 0) {
-        CloseHandle(hFile);
-        if (writable) CloseHandle(writable);
+        close_opened(&o);
         errno = EMFILE;
         return -1;
     }
     wzsh_fd_register(fd, WZSH_FD_FILE, cloexec, flags);
-    g_fd_meta[fd].append_writable = writable;
+    g_fd_meta[fd].append_writable = o.writable;
     return fd;
 }
 

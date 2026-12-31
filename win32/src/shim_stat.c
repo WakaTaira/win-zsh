@@ -63,8 +63,9 @@ static void to_handle_info(const name_info_t *src, BY_HANDLE_FILE_INFORMATION *o
  * パス自身の情報を得る (末尾のリンクは辿らない)。
  * リンクなどの再解析ポイント、ディスク以外、判断できない失敗は WZSH_NAME_UNKNOWN とする。
  * WZSH_NAME_MISSING のときは GetLastError() で理由を区別できる。
+ * changed には、中身、属性、名前のどれかを最後に変えた時刻が入る。out の形には、この欄が無い。
  */
-wzsh_name_result_t wzsh_query_by_name(const wchar_t *wpath, BY_HANDLE_FILE_INFORMATION *out) {
+wzsh_name_result_t wzsh_query_by_name(const wchar_t *wpath, BY_HANDLE_FILE_INFORMATION *out, FILETIME *changed) {
     name_info_t info;
     if (!s_query) return WZSH_NAME_UNKNOWN;
     if (!s_query(wpath, INFO_CLASS_STAT_BASIC, &info, sizeof(info))) {
@@ -75,13 +76,15 @@ wzsh_name_result_t wzsh_query_by_name(const wchar_t *wpath, BY_HANDLE_FILE_INFOR
         return WZSH_NAME_UNKNOWN;
     }
     to_handle_info(&info, out);
+    *changed = to_filetime(info.change_time);
     return WZSH_NAME_FOUND;
 }
 
 /* GetFileAttributesW と同じ結果を、可能なら開かずに得る */
 DWORD wzsh_get_attributes(const wchar_t *wpath) {
     BY_HANDLE_FILE_INFORMATION info;
-    switch (wzsh_query_by_name(wpath, &info)) {
+    FILETIME changed;
+    switch (wzsh_query_by_name(wpath, &info, &changed)) {
     case WZSH_NAME_FOUND:   return info.dwFileAttributes;
     case WZSH_NAME_MISSING: return INVALID_FILE_ATTRIBUTES;
     default:                return GetFileAttributesW(wpath);
