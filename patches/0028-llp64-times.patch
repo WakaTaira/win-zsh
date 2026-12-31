@@ -3,10 +3,33 @@
 時刻を long に入れている箇所を time_t へ直す。
 64bit Windows の long は 32bit であり、2038 年以降と 1970 年より前の時刻が化ける。Unix では動作が変わらない。
 
+  Src/Builtins/sched.c  +2 -2
   Src/Modules/datetime.c  +2 -2
   Src/Modules/stat.c  +1 -1
   Src/glob.c  +6 -6
 
+diff --git a/Src/Builtins/sched.c b/Src/Builtins/sched.c
+index 835e72cb7..382c54a4c 100644
+--- a/Src/Builtins/sched.c
++++ b/Src/Builtins/sched.c
+@@ -252,7 +252,7 @@ bin_sched(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
+ 		zwarnnam("sched", "bad time specifier");
+ 		return 1;
+ 	    }
+-	    t = time(NULL) + (long)zl * 3600 + m * 60 + sec;
++	    t = time(NULL) + (time_t)zl * 3600 + m * 60 + sec;
+ 	} else if (!*s) {
+ 	    /*
+ 	     * Alternatively, it may simply be a number of seconds.
+@@ -298,7 +298,7 @@ bin_sched(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
+ 	    /*
+ 	     * Otherwise, it must be a raw time specifier.
+ 	     */
+-	    t = (long)zl;
++	    t = (time_t)zl;
+ 	} else {
+ 	    zwarnnam("sched", "bad time specifier");
+ 	    return 1;
 diff --git a/Src/Modules/datetime.c b/Src/Modules/datetime.c
 index 085e4cc26..b3870976d 100644
 --- a/Src/Modules/datetime.c

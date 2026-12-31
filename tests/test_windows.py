@@ -3099,6 +3099,17 @@ def test_unprintable_time_in_history(exe: Path) -> None:
     check(lines[8:], [["1", "echo", "c"]])
 
 
+def test_schedule_after_2038(exe: Path) -> None:
+    """2038 年以降の予定が、過去の時刻に化けて、すぐに実行されないこと。+700000:00 は約 80 年後である。"""
+    script = """zmodload zsh/sched; sched +700000:00 echo ran; sched 9000000000 echo ran
+        print ${zsh_scheduled_events%%:*}; sched"""
+    lines = zsh(exe, "-fc", script).stdout.splitlines()
+    relative, absolute = map(int, lines[0].split())
+    check(abs(relative - time.time() - 700000 * 3600) < 60, True)
+    check(absolute, 9000000000)
+    check([line.split()[-2:] for line in lines[1:]], [["echo", "ran"]] * 2)
+
+
 def character_class(exe: Path, text: str, name: str) -> str:
     """text のうち、[[:name:]] に一致する文字だけを返す。"""
     script = f"x={shlex.quote(text)}; print -rn -- ${{x//[^[:{name}:]]/}}"
