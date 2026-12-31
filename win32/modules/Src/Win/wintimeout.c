@@ -85,7 +85,7 @@ run_windows_timeout(char *nam, char **argv)
 /* コマンドを実行する子を作る。子は戻らない */
 /**/
 static pid_t
-timeout_spawn(char *nam, char **words, char *text)
+timeout_spawn(const struct timeout_request *r, char **words, char *text)
 {
     pid_t pid;
 
@@ -93,15 +93,10 @@ timeout_spawn(char *nam, char **words, char *text)
     fflush(stderr);
     if ((pid = fork()) == 0) {
 	child_unblock();
-	/* 小道具をもう一度 fork すると、--foreground のシグナルが、間に残る zsh で止まる */
-	if ((tool_runs_in_place = tool_is_own(*words))) {
-	    struct sigaction now;
-	    /* 受け継いだハンドラを外し、小道具が登録するものを自分のものにする。Ctrl-C で終わったことが親に伝わる */
-	    sigaction(SIGINT, NULL, &now);
-	    if (now.sa_handler != SIG_IGN)
-		signal_default(SIGINT);
-	}
-	_exit(tool_run_text(text, 1, nam));
+	/* bash などの中で動いているプログラムも一緒に止め、$(...) やパイプが時間どおりに終わるようにする */
+	if (!r->foreground)
+	    wzsh_contain_programs();
+	_exit(tool_become(words, text, r->nam));
     }
     return pid;
 }
@@ -238,7 +233,7 @@ timeout_supervise(struct timeout_request *r, char **words)
 	setpgid(0, 0);
     child_block();
     interrupts = wzsh_count_interrupts();
-    if ((pid = timeout_spawn(r->nam, words, text)) < 0) {
+    if ((pid = timeout_spawn(r, words, text)) < 0) {
 	zwarnnam(r->nam, "fork failed: %e", errno);
 	child_unblock();
 	return TIMEOUT_FAILED;

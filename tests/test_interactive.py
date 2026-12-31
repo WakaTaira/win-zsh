@@ -1237,6 +1237,23 @@ def test_ctrl_c_reaches_program_ignoring_console(s: Session) -> None:
         run(s, "print rc=$?", r"rc=130")
 
 
+def test_ctrl_c_reaches_program_in_bash_once(s: Session) -> None:
+    """timeout の下の bash が起動したネイティブ製のプログラムへ、1 回の Ctrl-C が 1 度だけ届くこと。"""
+    code = (
+        r"import signal, time\nseen = []\n"
+        r"signal.signal(signal.SIGINT, lambda *_: seen.append(1))\n"
+        r"print(8, flush=True)\nwhile not seen: time.sleep(0.05)\n"
+        r"time.sleep(1); print(chr(67) * 3, len(seen))"
+    )
+    s.command(f"export code=$'{code}'", PROMPT)
+    command = f"timeout 60 bash -c '{Path(sys.executable).as_posix()} -c \"$code\"; :'"
+    for line in (command, f"print | {command}"):
+        enter(s, line, r"\n8")
+        s.send("\x03")
+        expect(s, r"CCC 1\s")
+        expect(s, PROMPT)
+
+
 def test_ctrl_c_reaches_stopped_program_under_timeout(s: Session) -> None:
     """timeout の下で止まっているプログラムも、Ctrl-C で再開して終わること。"""
     enter(s, "timeout 60 zsh -fc 'print ${:-8}; kill -STOP $$'", r"\n8")

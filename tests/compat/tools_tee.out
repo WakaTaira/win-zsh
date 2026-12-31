@@ -44,3 +44,5 @@ bg
 cs cs
 five
 five
+exit 1
+exit-nopipe 1

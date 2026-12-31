@@ -185,6 +185,8 @@ int wzsh_has_win32_executable(const char *posix_path);
 int wzsh_is_drive_mount(const char *path);
 int wzsh_is_data_name(const char *name);
 char *wzsh_alloc_namedpipe_path(void);
+/* 以後、このシェル自身はパイプ path を開かない。本家が /dev/fd/N の FD を手放すのと同じ場所で呼ぶ */
+void wzsh_fifo_shell_done(const char *path);
 
 /* zsh/zpty 用の擬似端末 */
 int wzsh_posix_openpt(int flags);

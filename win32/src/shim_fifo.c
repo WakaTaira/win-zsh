@@ -5,28 +5,41 @@
  * 1 インスタンスにつき 1 回しか開けない。一方、FIFO を受け取るプログラムの多くは、本来の読み書きの前に
  * 属性確認のために何度か開閉する (Rust 製は 1 回、MSYS 製の sort や wc は 3 回)。
  * そこで複数のインスタンスを用意しておき、実際に読み書きを始めた接続だけを本命として採用する。
+ * 読み書きせずに閉じられた分は待ち受けに戻す。ただし、間を空けずに確認が続き、戻すほうが遅れて待ち受けを
+ * 使い切ると、相手は「パイプがビジー」のエラーを受け取る (FIFO_LISTENERS)。
+ *
+ * 待つ側は、もう誰も開かないことを自分では判断できない。作り手の zsh が判断し、共有メモリの印で知らせる。
  */
 #include "winzsh_internal.h"
 
 #define FIFO_MAX 32
-#define FIFO_INSTANCES 8
+#define FIFO_INSTANCES 8            /* 作り手が用意する数。待つ側が FIFO_LISTENERS まで増やす */
+/*
+ * 待ち受けの数。Python の os.stat() は 1 回で 3 つの接続を使い、約 10 マイクロ秒で次に移る。待つ側が気付いて
+ * 待ち受けに戻し始めるまでを、途切れずに受けられる数にする。戻す速さは、この確認の速さと同じ程度である。
+ */
+#define FIFO_LISTENERS 64
+#define FIFO_SPIN 200               /* 確認のための接続を受けた後、眠らずに次を待つ回数 */
 #define FIFO_BUFFER_SIZE 65536
 #define FIFO_IDLE_CLIENT_MS 50      /* 読み書きを始めない接続も、これだけ続けば本命とみなす */
 #define FIFO_MAGIC_PROBE_SIZE 3     /* MSYS / Cygwin の stat() が実行形式の判定のために読む長さ */
-#define FIFO_EMPTY_WRITER_MS 25     /* 何も書かずに閉じた接続の後、次の接続を待つ時間 */
 
 /* 接続を待つ側へ fork で引き渡すサーバハンドル */
 typedef struct {
     int in_use;
     DWORD creator_pid;
+    DWORD creator_real_pid;
+    int record;                 /* s_created での位置 */
     char posix_path[256];
     HANDLE server[FIFO_INSTANCES];
 } pending_fifo_t;
 
 /* 自分が作り、まだ後始末していないパイプの記録。相手の現れない接続待ちを終わらせるために使う */
 typedef struct {
-    DWORD creator_pid;
+    DWORD creator_pid;          /* 0 = 空き */
+    DWORD waiter_pid;           /* 相手が開くのを待つ子 */
     LONG seq;
+    int shell_done;             /* このパイプを渡したコマンドを始め終えた。以後、自分が開くことは無い */
     wchar_t name[128];
 } created_fifo_t;
 
@@ -40,7 +53,8 @@ enum { PIPE_LOCAL_INFORMATION_CLASS = 24 };
 enum { PIPE_STATE_LISTENING = 2, PIPE_STATE_CONNECTED = 3 };
 
 static pending_fifo_t s_pending[FIFO_MAX];
-static created_fifo_t s_created[FIFO_MAX];
+static created_fifo_t *s_created;
+static int s_created_cap;
 
 static LONG next_seq(void) {
     return g_shm ? InterlockedIncrement(&g_shm->fifo_seq) : (LONG)GetTickCount();
@@ -65,22 +79,42 @@ static void pipe_path_to_wide(const char *path, wchar_t out[128]) {
     _snwprintf(out, 128, L"\\\\.\\pipe\\%ls", leaf);
 }
 
-static void close_servers(pending_fifo_t *f, HANDLE keep) {
+static void close_servers(pending_fifo_t *f) {
     for (int k = 0; k < FIFO_INSTANCES; k++) {
-        if (f->server[k] && f->server[k] != keep) CloseHandle(f->server[k]);
+        if (f->server[k]) CloseHandle(f->server[k]);
         f->server[k] = NULL;
     }
     f->in_use = 0;
 }
 
-static void remember_created(const wchar_t *name) {
-    for (int i = 0; i < FIFO_MAX; i++) {
-        if (s_created[i].creator_pid == g_my_pid) continue;
-        s_created[i].creator_pid = g_my_pid;
-        s_created[i].seq = next_seq();
-        wcsncpy(s_created[i].name, name, 127);
-        return;
+/* 記録の空きを探す。無ければ表を広げる。広げられなければ -1 を返す */
+static int find_free_record(void) {
+    for (int i = 0; i < s_created_cap; i++) {
+        if (s_created[i].creator_pid != g_my_pid) return i;
     }
+    int old = s_created_cap, grown = old ? old * 2 : 8;
+    created_fifo_t *moved = (created_fifo_t *)realloc(s_created, (size_t)grown * sizeof(*moved));
+    if (!moved) return -1;
+    ZeroMemory(moved + old, (size_t)(grown - old) * sizeof(*moved));
+    s_created = moved;
+    s_created_cap = grown;
+    return old;
+}
+
+/*
+ * 接続を受け付けている間は、待ち受けに戻す呼び出しが相手を待って止まらないよう、待たない設定にしておく。
+ * 採用したものは、読み書きの前に、待つ設定へ直す。
+ */
+static void set_waiting(HANDLE h, int waits) {
+    DWORD mode = PIPE_READMODE_BYTE | (waits ? PIPE_WAIT : PIPE_NOWAIT);
+    SetNamedPipeHandleState(h, &mode, NULL, NULL);
+}
+
+static HANDLE create_instance(const wchar_t *name, int is_first) {
+    HANDLE h = wzsh_create_named_pipe(name, PIPE_ACCESS_DUPLEX | (is_first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+                                      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT, PIPE_UNLIMITED_INSTANCES,
+                                      FIFO_BUFFER_SIZE, TRUE);
+    return h == INVALID_HANDLE_VALUE ? NULL : h;
 }
 
 /*
@@ -89,9 +123,7 @@ static void remember_created(const wchar_t *name) {
  */
 static int create_servers(pending_fifo_t *f, const wchar_t *name) {
     for (int k = 0; k < FIFO_INSTANCES; k++) {
-        HANDLE h = wzsh_create_named_pipe(name, PIPE_ACCESS_DUPLEX | (k == 0 ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
-                                          PIPE_TYPE_BYTE | PIPE_READMODE_BYTE, FIFO_INSTANCES, FIFO_BUFFER_SIZE, TRUE);
-        f->server[k] = h == INVALID_HANDLE_VALUE ? NULL : h;
+        f->server[k] = create_instance(name, k == 0);
         if (k == 0 && !f->server[0]) {
             wzsh_win32_err_to_errno(GetLastError());
             return -1;
@@ -111,15 +143,19 @@ int wzsh_mkfifo(const char *path, mode_t mode) {
         if (!s_pending[i].in_use) f = &s_pending[i];
     }
     if (!f) { errno = ENFILE; return -1; }
+    int record = find_free_record();
+    if (record < 0) { errno = ENOMEM; return -1; }
 
-    wchar_t name[128];
-    pipe_path_to_wide(path, name);
-    if (create_servers(f, name) != 0) return -1;
+    created_fifo_t c = { .creator_pid = g_my_pid, .seq = next_seq() };
+    pipe_path_to_wide(path, c.name);
+    if (create_servers(f, c.name) != 0) return -1;
 
+    s_created[record] = c;
     f->in_use = 1;
     f->creator_pid = g_my_pid;
+    f->creator_real_pid = g_real_pid;
+    f->record = record;
     strncpy(f->posix_path, path, sizeof(f->posix_path) - 1);
-    remember_created(name);
     WZSH_TRACE("mkfifo", "path=\"%s\"", path);
     return 0;
 }
@@ -131,10 +167,16 @@ int wzsh_mknod(const char *path, mode_t mode, dev_t dev) {
     return -1;
 }
 
-/* fork 完了直後に親プロセス側で余剰なサーバハンドルを閉じ、子終了時の即座の EOF を保証する */
-void wzsh_close_parent_pending_fifos(void) {
+/*
+ * fork 完了直後に親プロセス側で余剰なサーバハンドルを閉じ、子終了時の即座の EOF を保証する。
+ * パイプは、その中身を担う子を fork する直前に作られる。そのため、child が待つ子である。
+ */
+void wzsh_close_parent_pending_fifos(DWORD child) {
     for (int i = 0; i < FIFO_MAX; i++) {
-        if (s_pending[i].in_use && s_pending[i].creator_pid == g_my_pid) close_servers(&s_pending[i], NULL);
+        pending_fifo_t *f = &s_pending[i];
+        if (!f->in_use || f->creator_pid != g_my_pid) continue;
+        s_created[f->record].waiter_pid = child;
+        close_servers(f);
     }
 }
 
@@ -143,7 +185,7 @@ int wzsh_release_pending_fifo_by_path(const char *path) {
     if (!path) return 0;
     for (int i = 0; i < FIFO_MAX; i++) {
         if (!s_pending[i].in_use || strcmp(s_pending[i].posix_path, path) != 0) continue;
-        close_servers(&s_pending[i], NULL);
+        close_servers(&s_pending[i]);
         return 1;
     }
     return 0;
@@ -151,41 +193,56 @@ int wzsh_release_pending_fifo_by_path(const char *path) {
 
 /* --- 相手の現れない接続待ちの解放 --- */
 
-/* 待ち受け中の全インスタンスへ空の接続を行う。待つ側は本命が来ないと分かり、EOF / EPIPE へ進む */
+/* もう誰も開かないことを、待っている子へ知らせる。待つ側は EOF / EPIPE へ進む。既に相手がいれば何も起きない */
 static void release_waiter(created_fifo_t *f) {
-    for (int i = 0; i < FIFO_INSTANCES; i++) {
-        HANDLE h = CreateFileW(f->name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                               SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
-        if (h == INVALID_HANDLE_VALUE) break;
-        CloseHandle(h);
-    }
+    int waiting = 0;
     f->creator_pid = 0;
+    if (!g_shm || !f->waiter_pid) return;
+    wzsh_shm_lock();
+    wzsh_proc_slot_t *slot = wzsh_shm_find_proc(f->waiter_pid);
+    if (slot && slot->ppid == g_my_pid) {
+        waiting = InterlockedOr(&slot->flags, WZSH_FLAG_FIFO_RELEASED) & WZSH_FLAG_FIFO_WAITING;
+    }
+    wzsh_shm_unlock();
+    if (waiting) wzsh_notify_pid_event(f->waiter_pid);
 }
 
 /* 自プロセスの終了時に、作ったパイプすべての待ち手を解放する */
 void wzsh_release_created_fifos(void) {
-    for (int i = 0; i < FIFO_MAX; i++) {
+    for (int i = 0; i < s_created_cap; i++) {
         if (s_created[i].creator_pid == g_my_pid) release_waiter(&s_created[i]);
     }
+}
+
+/* path が、自分の作ったパイプの名前であれば、その記録を返す */
+static created_fifo_t *find_created(const char *path) {
+    wchar_t name[128];
+    if (!is_pipe_path(path)) return NULL;
+    pipe_path_to_wide(path, name);
+    for (int i = 0; i < s_created_cap; i++) {
+        if (s_created[i].creator_pid == g_my_pid && _wcsicmp(name, s_created[i].name) == 0) return &s_created[i];
+    }
+    return NULL;
+}
+
+/* 本家が /dev/fd/N の FD を手放す時点で呼ばれる。以後にパイプを開くのは、既に生まれている子だけである */
+void wzsh_fifo_shell_done(const char *path) {
+    created_fifo_t *f = find_created(path);
+    if (f) f->shell_done = 1;
 }
 
 /* unlink() のうちパイプ名に対する処理。対象がパイプであれば 1 を返す */
 int wzsh_unlink_fifo(const char *path) {
     int was_pending = wzsh_release_pending_fifo_by_path(path);
     if (!is_pipe_path(path)) return was_pending;
-    wchar_t name[128];
-    pipe_path_to_wide(path, name);
-    for (int i = 0; i < FIFO_MAX; i++) {
-        if (s_created[i].creator_pid == g_my_pid && _wcsicmp(name, s_created[i].name) == 0) {
-            release_waiter(&s_created[i]);
-        }
-    }
+    created_fifo_t *f = find_created(path);
+    if (f) release_waiter(f);
     return 1;
 }
 
 /*
  * パイプの作成後に生まれた子がすべて接続待ちであるかを調べる (ロック保持前提)。
- * 自分が子を待って眠る間にこの状態になれば、パイプを開き得るプロセスはもう存在しない。
+ * 自分も開かないと決まった後にこの状態になれば、パイプを開き得るプロセスはもう存在しない。
  */
 static int only_waiters_remain(LONG seq) {
     int waiters = 0;
@@ -193,7 +250,7 @@ static int only_waiters_remain(LONG seq) {
         const wzsh_proc_slot_t *p = &g_shm->procs[i];
         if (!p->in_use || p->ppid != g_my_pid || p->birth_seq - seq <= 0) continue;
         if (p->state != WZSH_PROC_RUNNING && p->state != WZSH_PROC_STOPPED) continue;
-        if (!p->fifo_waiting) return 0;
+        if (!(p->flags & WZSH_FLAG_FIFO_WAITING)) return 0;
         waiters++;
     }
     return waiters > 0;
@@ -202,11 +259,12 @@ static int only_waiters_remain(LONG seq) {
 /*
  * 子の終了を待つ間に呼ぶ。`true >(cat)` のように誰も開かなかったパイプの待ち手を解放する
  * (zsh は待ち手自身の終了を待ってからパイプを unlink するため、ここで解放しないと互いに待ち続ける)。
+ * 関数の中で別のジョブを待っているときは、この後で自分が開くことがあるため、解放しない。
  */
 void wzsh_release_orphaned_fifos(void) {
     if (!g_shm || !g_my_slot) return;
-    for (int i = 0; i < FIFO_MAX; i++) {
-        if (s_created[i].creator_pid != g_my_pid) continue;
+    for (int i = 0; i < s_created_cap; i++) {
+        if (s_created[i].creator_pid != g_my_pid || !s_created[i].shell_done) continue;
         wzsh_shm_lock();
         /* 未処理の SIGCHLD があれば、待機から戻った自分自身がこの後でパイプを開く可能性がある */
         int child_pending = (g_my_slot->pending_sigs >> SIGCHLD) & 1ULL;
@@ -223,7 +281,10 @@ static int query_pipe(HANDLE h, pipe_local_info_t *info) {
     return g_NtQueryInformationFile(h, io_status, info, sizeof(*info), PIPE_LOCAL_INFORMATION_CLASS) >= 0;
 }
 
-/* 接続相手が同じセッションの zsh であるか。zsh は属性確認のためだけにパイプを開くことがない */
+/*
+ * 接続相手が同じセッションの zsh であるか。zsh は属性確認のためだけにパイプを開くことがない。ただし、`: < $1` のように
+ * 開いてすぐ閉じることはあるため、時刻の刻みが進むまで開いたままであることを確かめてから採用する。
+ */
 static int client_is_zsh(HANDLE h) {
     ULONG pid = 0;
     if (!g_shm || !GetNamedPipeClientProcessId(h, &pid)) return 0;
@@ -256,76 +317,217 @@ static int client_has_started(const pipe_local_info_t *info, int we_write) {
     return we_write ? pending_read_size(info) > 0 : info->read_data_available > 0;
 }
 
+/* 相手が MSYS / Cygwin 製であるか。調べられなければ、そうみなす */
+static int client_is_msys(HANDLE h) {
+    wchar_t image[WZSH_PATH_CHARS];
+    char dll[16];
+    ULONG pid = 0;
+    DWORD len = WZSH_PATH_CHARS;
+    if (!GetNamedPipeClientProcessId(h, &pid)) return 1;
+    HANDLE process = wzsh_open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid);
+    if (!process) return 1;
+    BOOL known = QueryFullProcessImageNameW(process, 0, image, &len);
+    CloseHandle(process);
+    return !known || wzsh_msys_runtime_of(image, dll, sizeof(dll));
+}
+
+/*
+ * 実行形式を判定するための読み取りか。中身を渡すと本命へ届かなくなるため、失敗させる必要がある。
+ * MSYS 製のプログラムが本当に 3 バイトだけを読む場合とは見分けられない。
+ */
+static int is_magic_probe(HANDLE h, const pipe_local_info_t *info) {
+    return pending_read_size(info) == FIFO_MAGIC_PROBE_SIZE && client_is_msys(h);
+}
+
+/* 接続を待つ側の状態。1 つのプロセスが待つパイプは 1 本だけである */
 typedef struct {
-    ULONGLONG connected_at[FIFO_INSTANCES];     /* 最初に接続を確認した時刻 (0 = 未接続) */
-    ULONGLONG last_activity;
-    int listening;
-    int connected;
-} accept_state_t;
+    HANDLE server[FIFO_LISTENERS];
+    ULONGLONG connected_at[FIFO_LISTENERS];     /* 最初に接続を確認した時刻 (0 = 未接続) */
+    wchar_t name[128];
+    ULONGLONG order[FIFO_LISTENERS];            /* 待ち受けを始めた順。相手は、最も古い待ち受けにつながる */
+    ULONGLONG last_order;
+    HANDLE watcher;                             /* 次の接続を待つスレッド (NULL = 動いていない) */
+    int watched;                                /* watcher が待つインスタンス。待つ間は、問い合わせると止まる */
+    HANDLE creator;                             /* 作り手のプロセス */
+    int we_write;
+    int listening, connected;                   /* 直前の 1 巡で数えた、待ち受け中と接続中のインスタンス */
+    int reopened;                               /* 直前の 1 巡で待ち受けに戻したか */
+} acceptor_t;
+
+static acceptor_t s_acceptor;
+
+/* 閉じられた接続を待ち受けに戻す。作り直すより速く、続けて確認する相手にも追い付ける */
+static void listen_again(acceptor_t *a, int k) {
+    DisconnectNamedPipe(a->server[k]);
+    ConnectNamedPipe(a->server[k], NULL);
+    a->order[k] = ++a->last_order;
+    a->connected_at[k] = 0;
+    a->reopened = 1;
+    a->listening++;
+}
+
+/* --- 接続をすぐに知るための見張り --- */
+
+static DWORD WINAPI wait_for_connection(LPVOID server) {
+    ConnectNamedPipe((HANDLE)server, NULL);
+    return 0;
+}
+
+/*
+ * 次に接続される、最も古い待ち受けを別のスレッドで見張る。間隔を空けて調べるだけでは、続けて確認する相手が、
+ * 眠っている間に待ち受けを使い切る。始められなければ、間隔を空けて調べる動作だけになる。
+ * 採用したハンドルはそのままプログラムの標準入出力になるため、非同期の入出力 (OVERLAPPED) では開けない。
+ */
+static void start_watching(acceptor_t *a) {
+    int oldest = -1;
+    if (a->watcher) return;
+    for (int k = 0; k < FIFO_LISTENERS; k++) {
+        if (!a->server[k] || a->connected_at[k]) continue;
+        if (oldest < 0 || a->order[k] < a->order[oldest]) oldest = k;
+    }
+    if (oldest < 0) return;
+    a->watched = oldest;
+    set_waiting(a->server[oldest], 1);
+    a->watcher = CreateThread(NULL, 65536, wait_for_connection, a->server[oldest], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!a->watcher) set_waiting(a->server[oldest], 0);
+}
+
+/* 終わった見張りを片付ける */
+static void end_watch(acceptor_t *a) {
+    CloseHandle(a->watcher);
+    a->watcher = NULL;
+    set_waiting(a->server[a->watched], 0);
+}
+
+/* 見張りが接続を知らせていれば、片付けて 1 を返す */
+static int take_watch_result(acceptor_t *a) {
+    if (!a->watcher || WaitForSingleObject(a->watcher, 0) != WAIT_OBJECT_0) return 0;
+    end_watch(a);
+    return 1;
+}
+
+/* 見張りをやめる。取り消しは、スレッドが待ち始める前には効かないため、終わるまで繰り返す */
+static void stop_watching(acceptor_t *a) {
+    if (!a->watcher) return;
+    do {
+        CancelSynchronousIo(a->watcher);
+    } while (WaitForSingleObject(a->watcher, 1) == WAIT_TIMEOUT);
+    end_watch(a);
+}
 
 /*
  * まだ読み書きを始めていない接続 idle を採用する前に、読み書きを始めた接続が他に無いかを調べ直す。
- * 書き手が終わると、作り手の zsh が残りのインスタンスへ空の接続を行う (release_waiter)。1 巡する間に
- * 書き手の接続と終了、空の接続が続けて起きると、中身のある方を通り過ぎた後で空の接続に当たる。
- * 空の接続が見えた時点で書き込みは済んでいるため、調べ直せば必ず中身のある方が見つかる。
+ * 1 巡する間に書き手の接続と終了が起きると、中身のある方を通り過ぎていることがある。
  */
-static int prefer_started_client(const pending_fifo_t *f, int idle, int we_write) {
-    for (int k = 0; k < FIFO_INSTANCES; k++) {
+static int prefer_started_client(acceptor_t *a, int idle) {
+    stop_watching(a);
+    for (int k = 0; k < FIFO_LISTENERS; k++) {
         pipe_local_info_t info;
-        if (!f->server[k] || !query_pipe(f->server[k], &info) || info.state == PIPE_STATE_LISTENING) continue;
-        if (pending_read_size(&info) != FIFO_MAGIC_PROBE_SIZE && client_has_started(&info, we_write)) return k;
+        if (!a->server[k] || !query_pipe(a->server[k], &info) || info.state == PIPE_STATE_LISTENING) continue;
+        if (client_has_started(&info, a->we_write) && !is_magic_probe(a->server[k], &info)) return k;
     }
     return idle;
 }
 
 /* 全インスタンスを 1 巡調べ、本命の接続があればその番号を、無ければ -1 を返す */
-static int find_active_client(const pending_fifo_t *f, accept_state_t *st, int we_write) {
+static int find_active_client(acceptor_t *a) {
     ULONGLONG now = GetTickCount64();
-    st->listening = st->connected = 0;
-    for (int k = 0; k < FIFO_INSTANCES; k++) {
+    a->listening = a->connected = a->reopened = 0;
+    for (int k = 0; k < FIFO_LISTENERS; k++) {
         pipe_local_info_t info;
-        if (!f->server[k] || !query_pipe(f->server[k], &info)) continue;
-        if (info.state == PIPE_STATE_LISTENING) { st->listening++; continue; }
-        if (pending_read_size(&info) == FIFO_MAGIC_PROBE_SIZE) {
-            /* 形式判定のための読み取りに中身を渡すと本命へ届かなくなるため、切断して失敗させる */
-            DisconnectNamedPipe(f->server[k]);
+        if (a->watcher && k == a->watched) { a->listening++; continue; }
+        if (!a->server[k] || !query_pipe(a->server[k], &info)) continue;
+        if (info.state == PIPE_STATE_LISTENING) { a->listening++; continue; }
+        if (is_magic_probe(a->server[k], &info)) {
+            /* 切断すると、相手の読み取りは失敗する。閉じるだけでは EOF に見え、本当の読み取りだったときに空の入力と取り違える */
+            listen_again(a, k);
             continue;
         }
-        if (client_has_started(&info, we_write)) return k;
-        if (!st->connected_at[k]) st->connected_at[k] = st->last_activity = now;
-        if (info.state != PIPE_STATE_CONNECTED) continue;
-        st->connected++;
-        if (client_is_zsh(f->server[k]) || now - st->connected_at[k] >= FIFO_IDLE_CLIENT_MS) {
-            return prefer_started_client(f, k, we_write);
+        if (client_has_started(&info, a->we_write)) return k;
+        if (info.state != PIPE_STATE_CONNECTED) { listen_again(a, k); continue; }
+        if (!a->connected_at[k]) a->connected_at[k] = now;
+        a->connected++;
+        if (now - a->connected_at[k] >= (client_is_zsh(a->server[k]) ? 1 : FIFO_IDLE_CLIENT_MS)) {
+            return prefer_started_client(a, k);
         }
     }
     return -1;
 }
 
-/* 本命の接続が現れるまで待つ。現れないと判断した場合は切断済みのインスタンス (EOF / EPIPE になる) を返す */
-static int wait_for_client(const pending_fifo_t *f, int we_write) {
-    accept_state_t st = {0};
+/* もう誰も開かないと、作り手が知らせてきたか。作り手が強制終了された場合も、知らせが来ないため同じに扱う */
+static int is_released(const acceptor_t *a) {
+    if (g_my_slot && (g_my_slot->flags & WZSH_FLAG_FIFO_RELEASED)) return 1;
+    return a->creator && WaitForSingleObject(a->creator, 0) == WAIT_OBJECT_0;
+}
+
+/* 本命の接続が現れるまで待ち、その番号を返す。もう現れなければ -1 を返す */
+static int wait_for_client(acceptor_t *a) {
+    int spin = 0;
     for (unsigned idle = 0;; ) {
-        int k = find_active_client(f, &st, we_write);
+        /* 知らせの前に書かれて閉じられた接続を見落とさないよう、知らせの有無を先に調べる */
+        int released = is_released(a);
+        if (released) stop_watching(a);
+        int noticed = take_watch_result(a);
+        int k = find_active_client(a);
         if (k >= 0) return k;
-        if (!st.connected) {
-            if (!st.listening) return 0;
-            if (!we_write && st.last_activity && GetTickCount64() - st.last_activity >= FIFO_EMPTY_WRITER_MS) return 0;
+        if (!a->connected && (released || !a->listening)) return -1;
+        if (noticed || a->reopened) {
+            idle = 0;
+            spin = FIFO_SPIN;
         }
         wzsh_check_signals();
-        wzsh_wait_poll_tick(idle++);
+        if (spin > 0) {
+            spin--;
+            SwitchToThread();
+        } else {
+            if (!released) start_watching(a);
+            wzsh_wait_poll_tick_or(idle++, a->watcher);
+        }
     }
 }
 
-static HANDLE accept_client(pending_fifo_t *f, int we_write) {
-    if (g_my_slot) g_my_slot->fifo_waiting = 1;
-    HANDLE active = f->server[wait_for_client(f, we_write)];
-    if (g_my_slot) {
-        g_my_slot->fifo_waiting = 0;
-        g_my_slot->feeds_procsubst = we_write;
+/* fork で引き取ったインスタンスで待ち始める。続けて何度も確認する相手に備え、待ち受けを増やす */
+static void start_accepting(acceptor_t *a, pending_fifo_t *f, int we_write) {
+    ZeroMemory(a, sizeof(*a));
+    a->we_write = we_write;
+    a->creator = wzsh_open_process(SYNCHRONIZE, f->creator_real_pid);
+    pipe_path_to_wide(f->posix_path, a->name);
+    for (int k = 0; k < FIFO_LISTENERS; k++) {
+        a->server[k] = k < FIFO_INSTANCES ? f->server[k] : create_instance(a->name, 0);
+        a->order[k] = ++a->last_order;
     }
-    close_servers(f, active);
+    f->in_use = 0;
+}
+
+static void finish_accepting(acceptor_t *a, HANDLE keep) {
+    stop_watching(a);
+    for (int k = 0; k < FIFO_LISTENERS; k++) {
+        if (a->server[k] && a->server[k] != keep) CloseHandle(a->server[k]);
+    }
+    if (a->creator) CloseHandle(a->creator);
+}
+
+/* 本命の接続を返す。もう誰も開かなければ NULL を返す */
+static HANDLE accept_client(pending_fifo_t *f, int we_write) {
+    acceptor_t *a = &s_acceptor;
+    if (g_my_slot) InterlockedOr(&g_my_slot->flags, WZSH_FLAG_FIFO_WAITING);
+    start_accepting(a, f, we_write);
+    int k = wait_for_client(a);
+    if (g_my_slot) InterlockedAnd(&g_my_slot->flags, ~WZSH_FLAG_FIFO_WAITING);
+    HANDLE active = k >= 0 ? a->server[k] : NULL;
+    finish_accepting(a, active);
+    if (active) set_waiting(active, 1);
+    if (g_my_slot) g_my_slot->feeds_procsubst = active && we_write;
     return active;
+}
+
+/* 相手側が既に閉じているパイプの FD を返す。読めば EOF、書けば EPIPE になる */
+static int open_ended_pipe(int we_write, int cloexec) {
+    int ends[2];
+    if (wzsh_pipe(ends) != 0) return -1;
+    wzsh_close(ends[!we_write]);
+    g_fd_meta[ends[we_write]].cloexec = cloexec;
+    return ends[we_write];
 }
 
 /*
@@ -337,7 +539,9 @@ int wzsh_fifo_open_server(const char *path, int flags, int cloexec) {
     for (int i = 0; i < FIFO_MAX; i++) {
         pending_fifo_t *f = &s_pending[i];
         if (!f->in_use || f->creator_pid == g_my_pid || strcmp(f->posix_path, path) != 0) continue;
-        HANDLE h = accept_client(f, (flags & O_ACCMODE) == O_WRONLY);
+        int we_write = (flags & O_ACCMODE) == O_WRONLY;
+        HANDLE h = accept_client(f, we_write);
+        if (!h) return open_ended_pipe(we_write, cloexec);
         int fd = _open_osfhandle((intptr_t)h, _O_BINARY);
         if (fd < 0) { CloseHandle(h); errno = EMFILE; return -1; }
         wzsh_fd_register(fd, WZSH_FD_FIFO_SERVER, cloexec, flags);

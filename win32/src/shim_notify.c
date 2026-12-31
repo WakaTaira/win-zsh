@@ -27,9 +27,12 @@ __declspec(dllimport) NTSTATUS NTAPI NtGetNextThread(HANDLE process, HANDLE thre
 #define PEB_IMAGE_BASE 0x10
 /* MSYS の kill.exe を待つ時間の上限。通常は 50 ミリ秒以内に終わる */
 #define MSYS_KILL_LIMIT_MS 3000
+/* 親から順に届けるために、kill.exe を 1 つずつ待つ時間の合計の上限。過ぎたら、残りへは同時に届ける */
+#define MSYS_ORDER_LIMIT_MS 500
 
 typedef struct {
     HANDLE process;
+    uint64_t born;                  /* 作られた時刻 */
     HANDLE thread;                  /* 相手の中で CtrlRoutine を走らせるスレッド */
     HANDLE msys_kill;               /* 相手へシグナルを送っている MSYS の kill.exe */
     uint64_t blocked_flags;         /* 「Ctrl-C を無視する」印を外したときの、印の番地 (0 = 外していない) */
@@ -355,10 +358,25 @@ static void block_interrupts(const targets_t *t) {
     }
 }
 
+/*
+ * 全員へ通知を始める。kill.exe は起動に時間がかかるため、次の相手へ進む前に、送り終えるのを待つ。待たないと、すぐに届く
+ * ネイティブ製の子が先に終わり、親の bash が、自分に届くまでの間に台本の続きを動かしてしまう。
+ */
+static void start_in_order(targets_t *t, int sig) {
+    ULONGLONG deadline = GetTickCount64() + MSYS_ORDER_LIMIT_MS;
+    for (DWORD i = 0; i < t->count; i++) {
+        start_notifying(&t->items[i], sig, i > 0);
+        ULONGLONG now = GetTickCount64();
+        if (t->items[i].msys_kill && i + 1 < t->count && now < deadline) {
+            WaitForSingleObject(t->items[i].msys_kill, (DWORD)(deadline - now));
+        }
+    }
+}
+
 /* 全員へ届ける。t の所有権を受け取る */
 static void notify_targets(targets_t *t, int sig) {
     if (sig == SIGINT) AcquireSRWLockExclusive(&s_unblocking);
-    for (DWORD i = 0; i < t->count; i++) start_notifying(&t->items[i], sig, i > 0);
+    start_in_order(t, sig);
     if (sig == SIGINT) {
         block_interrupts(t);
         ReleaseSRWLockExclusive(&s_unblocking);
@@ -401,15 +419,35 @@ DWORD wzsh_notify_process(DWORD pid, int sig) {
     return 0;
 }
 
-static void add_member(targets_t *t, HANDLE job, DWORD pid) {
+/*
+ * 作られた順に並べる。子のほうへ先に届くと、親のシェルは子が終わったのを見て、自分に届くまでの間に台本の続きを動かして
+ * しまう。Job の一覧の順は、入れ子の Job があると、作られた順にならない。
+ */
+static void insert_by_age(targets_t *t, HANDLE process) {
+    FILETIME created = {0}, unused;
+    GetProcessTimes(process, &created, &unused, &unused, &unused);
+    target_t item = { .process = process, .born = ((uint64_t)created.dwHighDateTime << 32) | created.dwLowDateTime };
+    DWORD at = t->count++;
+    for (; at > 0 && t->items[at - 1].born > item.born; at--) t->items[at] = t->items[at - 1];
+    t->items[at] = item;
+}
+
+/* 端末の Ctrl-C を、自分で受け取れる相手であるか。MSYS 製は、標準入力が端末でなければ無視する */
+static int takes_terminal_interrupt(HANDLE process) {
+    wchar_t path[WZSH_PATH_CHARS];
+    uint64_t peb = wzsh_peb_address(process);
+    return peb && !wzsh_is_initializing(process, peb) && !find_msys_kill(process, path, WZSH_PATH_CHARS);
+}
+
+static void add_member(targets_t *t, HANDLE job, DWORD pid, int msys_only) {
     HANDLE process = open_target(pid);
     if (!process) return;
-    if (is_eligible(process, job)) t->items[t->count++].process = process;
+    if (is_eligible(process, job) && !(msys_only && takes_terminal_interrupt(process))) insert_by_age(t, process);
     else CloseHandle(process);
 }
 
-/* Job の全員へ届ける */
-DWORD wzsh_notify_job(HANDLE job, int sig) {
+/* Job の全員へ届ける。msys_only が真なら、端末の Ctrl-C の取り次ぎとして、自分で受け取れる相手を除く (二重に届くため) */
+DWORD wzsh_notify_job(HANDLE job, int sig, int msys_only) {
     HANDLE self = GetCurrentProcess();
     JOBOBJECT_BASIC_PROCESS_ID_LIST *list = list_members(job);
     if (!list) return GetLastError();
@@ -419,7 +457,7 @@ DWORD wzsh_notify_job(HANDLE job, int sig) {
         return ERROR_OUTOFMEMORY;
     }
     DuplicateHandle(self, job, self, &t->job, 0, FALSE, DUPLICATE_SAME_ACCESS);
-    for (DWORD i = 0; i < list->NumberOfProcessIdsInList; i++) add_member(t, job, (DWORD)list->ProcessIdList[i]);
+    for (DWORD i = 0; i < list->NumberOfProcessIdsInList; i++) add_member(t, job, (DWORD)list->ProcessIdList[i], msys_only);
     free(list);
     notify_targets(t, sig);
     return 0;

@@ -11,6 +11,7 @@
 #include "winzsh_internal.h"
 
 #define RELAY_MAX 8
+#define COPY_MAX 32
 #define RELAY_CHUNK 65536
 #define RELAY_SPIN 200          /* 読み手の次の要求を、眠らずに待つ回数 */
 
@@ -21,11 +22,13 @@ typedef struct {
 
 static relay_t s_relays[RELAY_MAX];
 static int s_relay_count;
-static wchar_t *s_copies[RELAY_MAX];    /* 終了後に消す一時ファイル */
+static wchar_t *s_copies[COPY_MAX];     /* 終了後に消す一時ファイル */
 static int s_copy_count;
+static DWORD s_copy_owner;              /* 写しを作ったプロセス。fork した中継役は、記録を受け継いでも消さない */
 static const char *s_fifo_args[RELAY_MAX];  /* 代わりに開いて中継する引数 */
 static int s_fifo_arg_count;
-static const char *s_script_arg;        /* 一時ファイルに写してから渡すべき引数 */
+static const char *s_copy_args[COPY_MAX];   /* 一時ファイルに写してから渡すべき引数 */
+static int s_copy_arg_count;
 
 /* 引数全体が FD の名前であればその番号を、そうでなければ -1 を返す */
 static int parse_fd_name(const char *arg) {
@@ -107,31 +110,51 @@ static int copy_contents(int fd, HANDLE out) {
     }
 }
 
-/* FD の内容を写した一時ファイルを作り、その名前を返す。失敗すれば errno を設定して NULL を返す */
-static wchar_t *make_copy(int fd) {
-    if (s_copy_count >= RELAY_MAX) { errno = EMFILE; return NULL; }
+/*
+ * FD の内容を写した一時ファイルを作り、その名前を返す。失敗すれば errno を設定して NULL を返す。
+ * 写している間も、利用者から見れば起動先のプログラムが動いている。届いたシグナルをシェルが捕捉しないようにする。
+ */
+static wchar_t *make_copy(int fd, int use_backslash) {
+    wzsh_signal_reset_caught();
+    if (s_copy_count >= COPY_MAX) { errno = EMFILE; return NULL; }
     wchar_t path[MAX_PATH];
     if (!GetTempFileNameW(g_temp_dir_w, L"zfd", 0, path)) { errno = EIO; return NULL; }
     s_copies[s_copy_count++] = _wcsdup(path);
-    HANDLE out = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    s_copy_owner = g_real_pid;
+    /* 写している途中でも消せるよう、削除を許して開く */
+    HANDLE out = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_TEMPORARY, NULL);
     if (out == INVALID_HANDLE_VALUE) { wzsh_win32_err_to_errno(GetLastError()); return NULL; }
     int ok = copy_contents(fd, out);
     CloseHandle(out);
+    for (wchar_t *p = path; *p && !use_backslash; p++) if (*p == L'\\') *p = L'/';
     return ok ? _wcsdup(path) : NULL;
 }
 
-static void remove_copies(void) {
-    while (s_copy_count > 0) {
+/* 写しを消す。写している途中でシグナルを受けて終わるときにも、終了の処理から呼ばれる */
+void wzsh_remove_arg_copies(void) {
+    while (s_copy_count > 0 && s_copy_owner == g_real_pid) {
         wchar_t *path = s_copies[--s_copy_count];
         if (path) DeleteFileW(path);
         free(path);
     }
 }
 
+/* --- パイプのままでは正しく読めない引数 --- */
+
+static void note_copy_arg(const char *arg) {
+    if (arg && s_copy_arg_count < COPY_MAX) s_copy_args[s_copy_arg_count++] = arg;
+}
+
+static int must_copy(const char *arg) {
+    for (int i = 0; i < s_copy_arg_count; i++) if (s_copy_args[i] == arg) return 1;
+    return 0;
+}
+
 /*
  * 台本をパイプから読めない処理系。Python・bash・sh・dash は、Windows の名前付きパイプでも巻き戻しに
  * 成功したと誤認し、先頭を読み捨てて何も実行せずに成功する。node はパイプ名の解決に失敗する。
- * そこで、台本の位置にある引数だけは、末尾まで一時ファイルに写してから渡す。
+ * そこで、台本の位置にある引数だけは、末尾まで一時ファイルに写してから渡す。bash の --rcfile も同じである。
  */
 static const struct {
     const wchar_t *name;
@@ -168,19 +191,15 @@ static int scan_short_options(int k, const char *letters) {
     return 0;
 }
 
-static void note_fifo_args(const wchar_t *wapp, char *const argv[]);
-
-/* 起動先が上の処理系であれば、台本の位置にある引数を記録する */
-void wzsh_note_script_arg(const wchar_t *wapp, char *const argv[]) {
-    s_script_arg = NULL;
-    note_fifo_args(wapp, argv);
+/* 起動先が上の処理系であれば、台本の位置にある引数と、設定ファイルの引数を記録する */
+static void note_script_args(const wchar_t *wapp, char *const argv[]) {
     int k = find_interpreter(wapp);
     for (int i = 1; k >= 0 && argv[0] && argv[i]; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "--") == 0) { s_script_arg = argv[i + 1]; return; }
-        if ((a[0] != '-' && a[0] != '+') || a[1] == '\0') { s_script_arg = a; return; }
+        if (strcmp(a, "--") == 0) { note_copy_arg(argv[i + 1]); return; }
+        if ((a[0] != '-' && a[0] != '+') || a[1] == '\0') { note_copy_arg(a); return; }
         if (a[1] == '-') {
-            if (strcmp(a, "--rcfile") == 0 || strcmp(a, "--init-file") == 0) i++;
+            if (strcmp(a, "--rcfile") == 0 || strcmp(a, "--init-file") == 0) note_copy_arg(argv[++i]);
         } else {
             int next = scan_short_options(k, a + 1);
             if (next < 0) return;
@@ -190,11 +209,27 @@ void wzsh_note_script_arg(const wchar_t *wapp, char *const argv[]) {
     }
 }
 
-/* プロセス置換の名前で渡された台本を、一時ファイルへ写す */
-static wchar_t *copy_procsubst_script(const char *path) {
-    int fd = wzsh_open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return NULL;
-    wchar_t *copy = make_copy(fd);
+/*
+ * git diff --no-index は、パイプの大きさ (0) だけを見て空のファイルとみなし、中身が違っても「差なし」で終わる。
+ * サブコマンドの前には -C などが付くため、2 つの語の両方があるかどうかで判断する。
+ */
+static void note_git_diff_args(const wchar_t *wapp, char *const argv[]) {
+    const wchar_t *leaf = wcsrchr(wapp, L'\\');
+    int diff = 0, no_index = 0;
+    if (_wcsicmp(leaf ? leaf + 1 : wapp, L"git.exe") != 0 || !argv[0]) return;
+    for (int i = 1; argv[i]; i++) {
+        diff |= strcmp(argv[i], "diff") == 0;
+        no_index |= strcmp(argv[i], "--no-index") == 0;
+    }
+    for (int i = 1; diff && no_index && argv[i]; i++) if (argv[i][0] != '-') note_copy_arg(argv[i]);
+}
+
+/* 名前で渡された、プロセス置換のパイプか mkfifo の FIFO を開き、一時ファイルへ写す */
+static wchar_t *copy_named_pipe(const char *path, int use_backslash) {
+    int fd;
+    wzsh_signal_reset_caught();
+    while ((fd = wzsh_open(path, O_RDONLY | O_CLOEXEC)) < 0) if (errno != EINTR) return NULL;
+    wchar_t *copy = make_copy(fd, use_backslash);
     int err = errno;
     wzsh_close(fd);
     errno = err;
@@ -275,20 +310,22 @@ typedef struct {
     const char *reads_value;    /* そのうち、値が読むファイルであるもの */
     const char *gives_script;   /* 検索語や台本を与えるオプション。空でなければ、無いときは最初の引数がそれに当たる */
     int max_files;              /* 読むファイルの数の上限。後ろに出力先が続くもの (0 = 無い) */
+    int needs_copy;             /* 末尾から読むため、パイプを読めない。FIFO 以外のパイプも含めて、写しを渡す */
 } reader_t;
 
 static const reader_t s_readers[] = {
-    { L" grep egrep fgrep ", "efmABCdD", "f", "ef", 0 },
-    { L" rg ", "efmABCgtTjMrE", "f", "ef", 0 },
-    { L" sed ", "efl", "f", "ef", 0 },
-    { L" awk gawk ", "vFfeil", "f", "fe", 0 },
-    { L" jq ", "fL", "f", "f", 0 },
-    { L" sort ", "koStT", "", "", 0 },
-    { L" head tail ", "ncs", "", "", 0 },
-    { L" cut ", "dfcb", "", "", 0 },
-    { L" uniq ", "fsw", "", "", 1 },
-    { L" xxd ", "clsogn", "", "", 1 },
-    { L" cat tac wc nl paste join comm cmp diff less more od hexdump base64 md5sum sha1sum sha256sum bat ", "", "", "", 0 },
+    { L" grep egrep fgrep ", "efmABCdD", "f", "ef", 0, 0 },
+    { L" rg ", "efmABCgtTjMrE", "f", "ef", 0, 0 },
+    { L" sed ", "efl", "f", "ef", 0, 0 },
+    { L" awk gawk ", "vFfeil", "f", "fe", 0, 0 },
+    { L" jq ", "fL", "f", "f", 0, 0 },
+    { L" sort ", "koStT", "", "", 0, 0 },
+    { L" head tail ", "ncs", "", "", 0, 0 },
+    { L" cut ", "dfcb", "", "", 0, 0 },
+    { L" uniq ", "fsw", "", "", 1, 0 },
+    { L" xxd ", "clsogn", "", "", 1, 0 },
+    { L" tac ", "s", "", "", 0, 1 },
+    { L" cat wc nl paste join comm cmp diff less more od hexdump base64 md5sum sha1sum sha256sum bat ", "", "", "", 0, 0 },
 };
 
 static const reader_t *find_reader(const wchar_t *wapp) {
@@ -306,14 +343,17 @@ static const reader_t *find_reader(const wchar_t *wapp) {
     return NULL;
 }
 
-/* 引数が FIFO の目印であれば、中継の対象として覚える */
-static void note_if_fifo(const char *arg) {
+/* 引数が、mkfifo で作った FIFO の目印であるか */
+static int names_fifo(const char *arg) {
     wchar_t wpath[WZSH_PATH_CHARS];
     int dev_fd = -1;
-    if (s_fifo_arg_count < RELAY_MAX && arg[0] &&
-        wzsh_path_to_win32(arg, wpath, WZSH_PATH_CHARS, &dev_fd) == WZSH_PATH_NORMAL && wzsh_is_fifo_file(wpath)) {
-        s_fifo_args[s_fifo_arg_count++] = arg;
-    }
+    return arg[0] && wzsh_path_to_win32(arg, wpath, WZSH_PATH_CHARS, &dev_fd) == WZSH_PATH_NORMAL && wzsh_is_fifo_file(wpath);
+}
+
+/* 読むファイルの位置にある引数を、写しか中継の対象として覚える */
+static void note_file_arg(const reader_t *r, const char *arg) {
+    if (r->needs_copy) note_copy_arg(arg);
+    else if (s_fifo_arg_count < RELAY_MAX && names_fifo(arg)) s_fifo_args[s_fifo_arg_count++] = arg;
 }
 
 /* 短いオプションの並びを読む。次の引数を値として取るなら、そのオプションの文字を返す。無ければ 0 を返す */
@@ -349,27 +389,34 @@ static int has_script_option(const reader_t *r, char *const argv[]) {
     return found;
 }
 
-/* 起動先が読むだけのプログラムであれば、読むファイルの位置にある FIFO を覚える */
-static void note_fifo_args(const wchar_t *wapp, char *const argv[]) {
+/* 起動先が読むだけのプログラムであれば、読むファイルの位置にある引数を覚える */
+static void note_reader_args(const wchar_t *wapp, char *const argv[]) {
     const reader_t *r = find_reader(wapp);
     int only_files = 0, files = 0, unused = 0;
-    s_fifo_arg_count = 0;
     if (!r || !argv[0]) return;
     int awaits_script = *r->gives_script && !has_script_option(r, argv);
     for (int i = 1; argv[i]; i++) {
         const char *a = argv[i];
         if (only_files || a[0] != '-' || !a[1]) {
             if (awaits_script) awaits_script = 0;
-            else if (!r->max_files || files++ < r->max_files) note_if_fifo(a);
+            else if (!r->max_files || files++ < r->max_files) note_file_arg(r, a);
         } else if (strcmp(a, "--") == 0) {
             only_files = 1;
         } else {
             char option = a[1] == '-' ? 0 : scan_reader_options(r, a + 1, &unused);
             int skip = a[1] == '-' ? scan_long_option(r, a, &unused) : option != 0;
             while (skip-- > 0 && argv[i + 1]) i++;
-            if (option && argv[i] != a && strchr(r->reads_value, option)) note_if_fifo(argv[i]);
+            if (option && argv[i] != a && strchr(r->reads_value, option)) note_file_arg(r, argv[i]);
         }
     }
+}
+
+/* 起動先に応じて、写しや中継を必要とする引数を記録する。引数は、後で同じポインタで渡される */
+void wzsh_note_fd_args(const wchar_t *wapp, char *const argv[]) {
+    s_copy_arg_count = s_fifo_arg_count = 0;
+    note_script_args(wapp, argv);
+    note_git_diff_args(wapp, argv);
+    note_reader_args(wapp, argv);
 }
 
 static int is_noted_fifo(const char *arg) {
@@ -406,13 +453,14 @@ static int msys_can_open(int fd, wzsh_exe_kind_t kind) {
 }
 
 /*
- * 引数が開いている FD の名前 (またはプロセス置換で渡された台本) なら、相手が開ける名前を *out に置く (free() で解放する)。
+ * 引数が開いている FD の名前 (または、写しや中継が必要なパイプの名前) なら、相手が開ける名前を *out に置く (free() で解放する)。
  * 置き換えが不要なら *out は NULL のまま 0 を返す。用意できなければ errno を設定して -1 を返す。
  */
 int wzsh_translate_fd_arg(const char *arg, wzsh_exe_kind_t kind, int use_backslash, wchar_t **out) {
     *out = NULL;
-    if (arg == s_script_arg && strncmp(arg, WZSH_PROCSUBST_PREFIX, strlen(WZSH_PROCSUBST_PREFIX)) == 0) {
-        *out = copy_procsubst_script(arg);
+    int copied = must_copy(arg);
+    if (copied && (strncmp(arg, WZSH_PROCSUBST_PREFIX, strlen(WZSH_PROCSUBST_PREFIX)) == 0 || names_fifo(arg))) {
+        *out = copy_named_pipe(arg, use_backslash);
         return *out ? 0 : -1;
     }
     if (is_noted_fifo(arg)) {
@@ -436,10 +484,10 @@ int wzsh_translate_fd_arg(const char *arg, wzsh_exe_kind_t kind, int use_backsla
     case WZSH_FD_CONSOLE_OUT: *out = _wcsdup(native ? L"CONOUT$" : L"/dev/conout"); break;
     case WZSH_FD_DEVNULL:     *out = _wcsdup(native ? L"NUL" : L"/dev/null"); break;
     case WZSH_FD_FILE:
-        *out = deleted ? make_copy(fd) : name_of_file(wzsh_fd_get_handle(fd), use_backslash);
+        *out = deleted ? make_copy(fd, use_backslash) : name_of_file(wzsh_fd_get_handle(fd), use_backslash);
         break;
     default:
-        *out = arg == s_script_arg ? make_copy(fd) : start_relay(fd, NULL);
+        *out = copied ? make_copy(fd, use_backslash) : start_relay(fd, NULL);
     }
     if (!*out && !errno) errno = EIO;
     return *out ? 0 : -1;
@@ -450,7 +498,7 @@ int wzsh_translate_fd_arg(const char *arg, wzsh_exe_kind_t kind, int use_backsla
  * 相手へ渡す側は止めてよいが、相手から受け取る側は、書かれた内容を流し終えるまで待つ。
  */
 void wzsh_finish_fd_args(void) {
-    remove_copies();
+    wzsh_remove_arg_copies();
     if (!s_relay_count) return;
     wzsh_release_created_fifos();
     for (int i = 0; i < s_relay_count; i++) {

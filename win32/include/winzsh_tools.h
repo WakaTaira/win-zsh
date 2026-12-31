@@ -12,6 +12,8 @@
 #define LOCK_NB 4
 #define LOCK_UN 8
 int wzsh_flock(int fd, int operation);
+/* fd のロックを、fd を閉じた後も、このプロセスが終わるまで保つ。exec した先のプログラムが動いている間も保たれる */
+void wzsh_flock_keep(int fd);
 
 /* --- プロセスの一覧 (shim_tools.c) --- */
 #define WZSH_PS_CMDLINE 1       /* cmdline を取得する */
@@ -43,6 +45,11 @@ int wzsh_interrupted_by_terminal(long *seen);
  * 当たる。相手は、whole が真なら子 child を含む自分の子孫、偽なら child だけである。
  */
 void wzsh_relay_terminal_interrupt(int child, int whole);
+
+/* fork 元のプロセスがまだ動いているか */
+int wzsh_parent_is_alive(void);
+/* 以後に自分と子孫が起動する外部プログラムを、その子もまとめて止められるようにする。普通は、MSYS 製の子が対象から抜ける */
+void wzsh_contain_programs(void);
 
 /* pid と、その子孫のうち自分と同じプロセスグループに属するものへシグナルを送る */
 void wzsh_signal_with_descendants(int pid, int sig);

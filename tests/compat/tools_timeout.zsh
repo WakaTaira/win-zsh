@@ -33,3 +33,21 @@ sleep 0.5; kill $p; wait $p; print "killed $?"
 timeout 5 timeout 0.2 sleep 5; print "nested $?"
 timeout 5 flock lock echo locked
 SECONDS=0; timeout 0.3 sleep 20; (( SECONDS < 5 )); print "fast $?"
+
+# コマンドが起動した子も止め、台本の続きを動かさない。正常に終われば、残した背景の処理には触れない
+SECONDS=0; x=$(timeout 0.5 /bin/sh -c 'sleep 20; echo end'); print "child $? [$x]"
+x=$(timeout -s KILL 0.5 /bin/sh -c 'sleep 20; echo end'); print "child kill $? [$x]"
+timeout 0.5 /bin/sh -c '/bin/sh -c "sleep 20; echo inner"; echo end' | cat; print "deeper $pipestatus"
+(( SECONDS < 15 )); print "fast $?"
+timeout 20 /bin/sh -c '{ sleep 0.3; echo kept >kept; } & exit 6'; print "rc $?"
+until [[ -s kept ]]; do sleep 0.05; done; cat kept
+
+# 小文字のシグナル名と、期限なしの指定
+q timeout -s term 0.2 sleep 5
+q timeout -s sigterm 0.2 sleep 5
+q timeout -s Kill 0.2 sleep 5
+q timeout infinity echo forever
+q timeout INF echo forever
+q timeout -k inf 5 echo forever
+q timeout infinityx true
+q timeout nan true

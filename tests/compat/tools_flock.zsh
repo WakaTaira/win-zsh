@@ -56,3 +56,26 @@ for i in {1..8}; do
 done
 wait; cat n
 flock lock cat <<<stdin | tr a-z A-Z
+
+# ファイルができるのを待つ。できなければ、そのことを出力する
+arrive() { repeat 1000; do [[ -e $1 ]] && return; sleep 0.02; done; print "$1 did not appear" }
+
+# 中のコマンドが動いている間は、flock が timeout や kill で止められても、ロックが空かない
+timeout 30 flock f /bin/sh -c 'trap ": >cleaning; until test -e go; do sleep 0.05; done; exit" TERM; : >ready; while :; do sleep 0.05; done' &
+arrive ready; kill $!; arrive cleaning
+q flock -n f true
+: >go; wait
+q flock -w 10 f echo cleaned
+# flock だけを終わらせても、コマンドは残ってロックを持ち続ける。待っている flock を終わらせれば、コマンドは始まらない
+flock f /bin/sh -c ': >started; until test -e go2; do sleep 0.05; done' & holder=$!
+arrive started
+flock f echo never & sleep 0.3; kill $!; wait $!; print "waiter $?"
+kill $holder; wait $holder; print "holder $?"
+q flock -n f true
+: >go2
+q flock -w 10 f echo released
+flock -F f sleep 30 & sleep 0.3; kill $!; wait $!; print "killed $?"
+q flock -n f echo free
+q flock f timeout 0.3 sleep 20
+q flock f timeout 20 /bin/sh -c 'flock -n f true; exit $((40 + $?))'
+q flock f /bin/sh -c 'kill -9 $$'

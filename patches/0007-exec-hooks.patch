@@ -5,6 +5,7 @@
 外部コマンドの代わりをする組み込みは、外部コマンドと同じく fork して実行し、前置した変数を渡す。
 
   Src/exec.c  +45 -3
+  Src/jobs.c  +7 -1
 
 diff --git a/Src/exec.c b/Src/exec.c
 index 5b4370441..dec0e3365 100644
@@ -129,3 +130,23 @@ index 5b4370441..dec0e3365 100644
  
      if (!tnam) {
  	zerr("failed to create named pipe: %e", errno);
+diff --git a/Src/jobs.c b/Src/jobs.c
+index 6950d6ac9..0fe26616f 100644
+--- a/Src/jobs.c
++++ b/Src/jobs.c
+@@ -1354,8 +1358,14 @@ pipecleanfilelist(LinkList filelist, int proc_subst_only)
+ 	    (void)remnode(filelist, node);
+ 	    zfree(jf, sizeof(*jf));
+ 	    node = next;
+-	} else
++	} else {
++#ifdef _WIN32
++	    /* Named pipes stand in for the file descriptors closed above */
++	    if (!jf->is_fd)
++		wzsh_fifo_shell_done(jf->u.name);
++#endif
+ 	    incnode(node);
++	}
+     }
+ }
+ 

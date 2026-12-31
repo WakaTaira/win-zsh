@@ -647,7 +647,12 @@ static int64_t tick_span(unsigned idle) {
 
 /* パイプのポーリング 1 回分の待機。シグナルイベントでも起きる */
 void wzsh_wait_poll_tick(unsigned idle) {
-    wait_for_tick(tick_span(idle), NULL);
+    wzsh_wait_poll_tick_or(idle, NULL);
+}
+
+/* extra が NULL でなければ、それが知らせられたときにも戻る */
+void wzsh_wait_poll_tick_or(unsigned idle, HANDLE extra) {
+    wait_for_tick(tick_span(idle), extra);
 }
 
 /* 相手側が閉じたことを表すエラーか。パイプの読み手には、入力の終わりとして見せる */

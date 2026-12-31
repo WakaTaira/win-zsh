@@ -41,7 +41,7 @@ class Slot(C.Structure):
         ("interrupted_at", C.c_uint64),
         ("feeds_procsubst", C.c_int),
         ("birth_seq", W.LONG),
-        ("fifo_waiting", C.c_int),
+        ("flags", W.LONG),
         ("utime", C.c_uint64),
         ("stime", C.c_uint64),
         ("peak_memory", C.c_uint64),

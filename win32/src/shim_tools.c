@@ -266,6 +266,15 @@ void wzsh_signal_group_others(int sig, int child) {
     for (int i = 0; i < count; i++) wzsh_kill((pid_t)targets[i], sig);
 }
 
+int wzsh_parent_is_alive(void) {
+    if (!g_shm) return 1;
+    wzsh_shm_lock();
+    const wzsh_proc_slot_t *parent = wzsh_shm_find_proc(g_my_ppid);
+    int alive = parent && wzsh_slot_is_alive(parent) && wzsh_is_win32_pid_alive(parent->pid);
+    wzsh_shm_unlock();
+    return alive;
+}
+
 /* 自分のグループへ配られた端末の Ctrl-C が、s には届かないか（ロック保持前提） */
 static int misses_terminal_interrupt(const wzsh_proc_slot_t *s) {
     if (s->pgid != g_my_pgid) return s->awaits_session;
@@ -274,16 +283,22 @@ static int misses_terminal_interrupt(const wzsh_proc_slot_t *s) {
 
 void wzsh_relay_terminal_interrupt(int child, int whole) {
     DWORD targets[WZSH_MAX_PROCS];
+    char is_program[WZSH_MAX_PROCS];
     int count = 0;
     if (!g_shm) return;
     wzsh_shm_lock();
     for (int i = 0; i < g_shm->procs_used; i++) {
         const wzsh_proc_slot_t *s = &g_shm->procs[i];
         if (!wzsh_slot_is_alive(s) || !misses_terminal_interrupt(s)) continue;
-        if (s->pid == (DWORD)child || (whole && is_my_descendant(s))) targets[count++] = s->pid;
+        if (s->pid != (DWORD)child && !(whole && is_my_descendant(s))) continue;
+        is_program[count] = s->pgid == g_my_pgid;
+        targets[count++] = s->pid;
     }
     wzsh_shm_unlock();
-    for (int i = 0; i < count; i++) wzsh_signal_session_process(targets[i], SIGINT);
+    for (int i = 0; i < count; i++) {
+        if (is_program[i]) wzsh_relay_interrupt_to_program(targets[i]);
+        else wzsh_signal_session_process(targets[i], SIGINT);
+    }
 }
 
 /* 自分と同じグループにいる pid の子孫を、親が先になる順で found へ並べ、その数を返す（ロック保持前提） */

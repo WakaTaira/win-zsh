@@ -210,17 +210,18 @@ static HANDLE duplicate_job(DWORD key) {
 }
 
 /* key の Job の全員へ制御イベントを届ける。相手のハンドラを待つことがあるため、登録表のロックは握らない */
-static DWORD notify_registered_job(DWORD key, int sig) {
+static DWORD notify_registered_job(DWORD key, int sig, int msys_only) {
     HANDLE job = duplicate_job(key);
     if (!job) return ERROR_NOT_FOUND;
-    DWORD err = wzsh_notify_job(job, sig);
+    DWORD err = wzsh_notify_job(job, sig, msys_only);
     CloseHandle(job);
     return err;
 }
 
 /* key の Job に属する全プロセスへ一時停止・再開・強制終了を適用する */
 static DWORD apply_job_operation(DWORD key, uint32_t op, int sig) {
-    if (op == WZSH_BROKER_REQ_NOTIFY) return notify_registered_job(key, sig);
+    if (op == WZSH_BROKER_REQ_NOTIFY) return notify_registered_job(key, sig, 0);
+    if (op == WZSH_BROKER_REQ_RELAY_INT) return notify_registered_job(key, SIGINT, 1);
     if (op == WZSH_BROKER_REQ_NOTIFY_PID) return wzsh_notify_process(key, sig);
     DWORD err = ERROR_NOT_FOUND;
     EnterCriticalSection(&s_jobs_lock);

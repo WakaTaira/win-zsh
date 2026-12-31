@@ -42,3 +42,17 @@ released
 rc=0
 24
 STDIN
+rc=1
+cleaned
+rc=0
+waiter 143
+holder 143
+rc=1
+released
+rc=0
+killed 143
+free
+rc=0
+rc=124
+rc=41
+rc=137

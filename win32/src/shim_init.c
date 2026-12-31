@@ -430,8 +430,13 @@ static int adopt_exec_slot(void) {
     if (!slot) return 0;
     inherit_sentinel_from_wrapper(slot->pid);
     wzsh_limits_adopt(slot);
-    /* 抜け出せない上限の中で起動した Broker は、以後のすべてのプログラムにその上限を課してしまう */
-    if (!wzsh_limits_are_inescapable()) slot->starter_pid = g_real_pid;
+    int contained = (slot->flags & WZSH_FLAG_CONTAINS) != 0;
+    if (contained) wzsh_contain_programs();
+    /*
+     * 抜け出せない上限の中で起動した Broker は、以後のすべてのプログラムにその上限を課してしまう。
+     * timeout の中で起動すれば、時間切れの道連れになる
+     */
+    if (!contained && !wzsh_limits_are_inescapable()) slot->starter_pid = g_real_pid;
     return 1;
 }
 

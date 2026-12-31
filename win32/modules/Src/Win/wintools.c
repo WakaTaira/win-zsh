@@ -6,6 +6,7 @@
  */
 #include "wintools.mdh"
 #include "wintools.pro"
+#include <math.h>
 
 /* 引数は小道具が自分で解釈する。zsh に任せると、知らないオプションを外部コマンドへ引き継げない */
 #define TOOL(name, func) BUILTIN(name, BINF_HANDLES_OPTS, func, 0, -1, 0, NULL, NULL)
@@ -248,6 +249,25 @@ tool_run_text(char *text, int exiting, char *context)
 /**/
 int tool_runs_in_place;
 
+/*
+ * 自分のプロセスで、受け取ったコマンドを実行する。外部コマンドには exec で置き換わり、戻らない。
+ * 戻るのは組み込みコマンドを実行したときだけで、その終了コードを返す。
+ */
+/**/
+int
+tool_become(char **words, char *text, char *context)
+{
+    /* 小道具をもう一度 fork すると、自分に届くシグナルが、間に残る zsh で止まる */
+    if ((tool_runs_in_place = tool_is_own(*words))) {
+	struct sigaction now;
+	/* 受け継いだハンドラを外し、小道具が登録するものを自分のものにする。Ctrl-C で終わったことが親に伝わる */
+	sigaction(SIGINT, NULL, &now);
+	if (now.sa_handler != SIG_IGN)
+	    signal_default(SIGINT);
+    }
+    return tool_run_text(text, 1, context);
+}
+
 /* 自分がまだ fork されていない、起動されたままの zsh であるか */
 /**/
 int
@@ -365,7 +385,7 @@ tool_fallback(struct tool_args *a, int status)
     return tool_run_text(path, 0, a->nam);
 }
 
-/* 時間の指定を秒で返す。末尾に s m h d を付けられる。誤りなら -1 */
+/* 時間の指定を秒で返す。suffixes が真なら、末尾に s m h d を付けられ、infinity も使える。誤りなら -1 */
 /**/
 double
 tool_parse_seconds(const char *s, int suffixes)
@@ -373,6 +393,8 @@ tool_parse_seconds(const char *s, int suffixes)
     char *end;
     double n;
 
+    if (suffixes && (!strcasecmp(s, "inf") || !strcasecmp(s, "infinity")))
+	return HUGE_VAL;
     if (!idigit(*s) && *s != '.')
 	return -1;
     n = strtod(s, &end);
@@ -389,12 +411,12 @@ tool_parse_seconds(const char *s, int suffixes)
     return *end ? -1 : n;
 }
 
-/* シグナルの名前 (SIG は省略可) か番号を番号で返す。誤りなら -1 */
+/* シグナルの名前 (SIG は省略可。大文字と小文字を区別しない) か番号を番号で返す。誤りなら -1 */
 /**/
 int
 tool_parse_signal(const char *s)
 {
-    char *end;
+    char *end, *name, *p;
     int idx;
 
     if (idigit(*s)) {
@@ -402,7 +424,9 @@ tool_parse_signal(const char *s)
 	return *end || n >= NSIG ? -1 : (int)n;
     }
     /* getsigidx() は EXIT などの擬似シグナルにも番号を返す */
-    idx = getsigidx(s);
+    for (p = name = dupstring(s); *p; p++)
+	*p = toupper((unsigned char)*p);
+    idx = getsigidx(name);
     return idx > 0 && idx <= SIGCOUNT ? SIGNUM(idx) : -1;
 }
 

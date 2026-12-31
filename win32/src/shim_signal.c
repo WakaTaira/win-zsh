@@ -442,6 +442,14 @@ wzsh_sighandler_t wzsh_signal(int signum, wzsh_sighandler_t handler) {
     return oact.sa_handler;
 }
 
+/* 捕捉しているシグナルを既定の動作へ戻す。exec と同じく、無視しているものはそのまま残す */
+void wzsh_signal_reset_caught(void) {
+    for (int sig = 1; sig < NSIG; sig++) {
+        wzsh_sighandler_t fn = s_actions[sig].sa_handler;
+        if (fn != SIG_DFL && fn != SIG_IGN) wzsh_signal(sig, SIG_DFL);
+    }
+}
+
 int wzsh_sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
     if (oldset) *oldset = s_blocked_mask;
     if (set) {
@@ -736,7 +744,7 @@ static void apply_job_effect(DWORD job_key, const signal_effect_t *fx, int sig) 
     if (wzsh_broker_call_job_op(fx->job_op, job_key, sig) == 0) return;
     if (fx->job_op == WZSH_BROKER_REQ_KILL) {
         terminate_win32_pid(fx->exec_pid, 128 + (UINT)sig);
-    } else if (fx->job_op == WZSH_BROKER_REQ_NOTIFY) {
+    } else if (fx->job_op == WZSH_BROKER_REQ_NOTIFY || fx->job_op == WZSH_BROKER_REQ_RELAY_INT) {
         terminate_win32_pid(fx->exec_pid, EXIT_BY_CONSOLE_EVENT);
     } else {
         suspend_or_resume_win32_pid(fx->exec_pid, fx->job_op == WZSH_BROKER_REQ_SUSPEND);
@@ -744,10 +752,11 @@ static void apply_job_effect(DWORD job_key, const signal_effect_t *fx, int sig) 
 }
 
 /*
- * プロセス表にある PID へシグナルを配送する。表に無ければ 0 を返す。
+ * プロセス表にある PID へシグナルを配送する。表に無ければ 0 を返す。notify_op は、INT・HUP・TERM を外部プログラムの
+ * Job へ届ける方法である。
  * 別の端末から届いたシグナルを配るため、Broker の中でも動く (その場合の g_my_pid は 0 である)。
  */
-int wzsh_signal_session_process(DWORD target_pid, int sig) {
+static int signal_slot_owner(DWORD target_pid, int sig, uint32_t notify_op) {
     signal_effect_t fx = {0};
     if (!g_shm) return 0;
     wzsh_shm_lock();
@@ -757,11 +766,12 @@ int wzsh_signal_session_process(DWORD target_pid, int sig) {
     wzsh_shm_unlock();
     if (!slot) return 0;
 
+    if (fx.job_op == WZSH_BROKER_REQ_NOTIFY) fx.job_op = notify_op;
     if (fx.job_op) apply_job_effect(target_pid, &fx, sig);
     /* 強制終了された zsh は、自分では後始末ができない */
     if (sig == SIGKILL && target_pid != g_my_pid) wzsh_pty_hang_up_owned_by(target_pid);
     for (int held = 1; held < NSIG; held++) {
-        if (fx.held_sigs & SIGBIT(held)) wzsh_signal_session_process(target_pid, held);
+        if (fx.held_sigs & SIGBIT(held)) signal_slot_owner(target_pid, held, WZSH_BROKER_REQ_NOTIFY);
     }
     if (fx.notify_target) {
         wzsh_notify_pid_event(target_pid);
@@ -775,6 +785,18 @@ int wzsh_signal_session_process(DWORD target_pid, int sig) {
         wzsh_check_signals();
     }
     return 1;
+}
+
+int wzsh_signal_session_process(DWORD target_pid, int sig) {
+    return signal_slot_owner(target_pid, sig, WZSH_BROKER_REQ_NOTIFY);
+}
+
+/*
+ * 端末の Ctrl-C を無視して動く外部プログラムへ、INT を届ける。Job には、端末から自分で受け取るネイティブ製の子も
+ * いることがあるため、シグナルと違って全員へは送らない。
+ */
+void wzsh_relay_interrupt_to_program(DWORD pid) {
+    signal_slot_owner(pid, SIGINT, WZSH_BROKER_REQ_RELAY_INT);
 }
 
 /* PID 1 つへシグナルを送る。同じ端末のプロセス、別の端末の zsh、その他のプログラムの順に探す */

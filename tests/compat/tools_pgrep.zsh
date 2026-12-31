@@ -44,3 +44,7 @@ sleep 0.2
 [[ $(pidof sleep) == *$c* ]]; print "pidof $?"
 q pidof nosuchprocess-31337
 kill $c
+
+# シグナルの名前は、大文字と小文字を区別しない
+pkill -term -P $$ nosuch; print "none $?"
+sleep 30 & pkill -sigterm -P $$ -x sleep; wait $!; print "lower $?"

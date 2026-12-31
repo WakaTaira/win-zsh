@@ -163,6 +163,13 @@ typedef struct {
     uint64_t page_faults;
 } wzsh_usage_t;
 
+/* スロットの印 (flags)。複数のプロセスが同時に変えるため、Interlocked で操作する */
+enum {
+    WZSH_FLAG_FIFO_WAITING = 1,     /* 自分が中身を担うプロセス置換のパイプを、相手が開くのを待っている */
+    WZSH_FLAG_FIFO_RELEASED = 2,    /* そのパイプを、もう誰も開かないと作り手が知らせた */
+    WZSH_FLAG_CONTAINS = 4          /* exec 先の win-zsh も、起動するプログラムの子を Job から抜けさせない (timeout の中) */
+};
+
 typedef struct {
     volatile LONG in_use;
     DWORD pid;
@@ -186,7 +193,7 @@ typedef struct {
     uint64_t interrupted_at;        /* 外部プログラムの実行中に、最後に Ctrl-C が押された時刻 (FILETIME)。無ければ 0 */
     volatile int feeds_procsubst;   /* 別のプログラムが読む <(...) の中身を書いている */
     LONG birth_seq;                 /* 生成順。fifo_seq と同じ列から採番する */
-    volatile int fifo_waiting;      /* 自分が中身を担うプロセス置換を、相手が開くのを待っている */
+    volatile LONG flags;            /* WZSH_FLAG_* の組み合わせ */
     wzsh_usage_t usage;             /* 自身と待ち終えた子孫の使用量。終了したときに書く */
     struct rlimit rlimits[RLIM_NLIMITS];    /* exec 先の win-zsh へ引き継ぐ資源制限 */
     uint64_t start_time;            /* pid のプロセスの生成時刻。PID の再利用を見分ける (不明なら 0) */
@@ -296,6 +303,7 @@ typedef enum {
     WZSH_BROKER_REQ_NOTIFY_PID = 7, /* 同じことを、job_key に入れた PID のプロセス 1 つへ行う */
     WZSH_BROKER_REQ_FIFO_HOST = 8,  /* app_path に入れた名前の FIFO の世話を始める (shim_mkfifo.c) */
     WZSH_BROKER_REQ_FIFO_GUARD = 9, /* job_key に入れた番号の fifo_holds の、世話役が消えないかを見張る */
+    WZSH_BROKER_REQ_RELAY_INT = 10, /* 端末の Ctrl-C を、Job のうち、無視して動く MSYS 製だけへ届ける */
     WZSH_BROKER_REQ_LOGINS  = 5,    /* 応答は shim_logins.c が送る */
     WZSH_BROKER_REQ_SOCKET  = 64    /* 続けて wzsh_socket_req_t を送る (winzsh_socket_rpc.h) */
 } wzsh_broker_op_t;
@@ -480,7 +488,7 @@ void wzsh_fifo_guard_all(void);
 /* --- 外部プログラムへの INT・HUP・TERM (shim_notify.c) --- */
 int wzsh_signal_is_notifiable(int sig);
 DWORD wzsh_notify_process(DWORD pid, int sig);
-DWORD wzsh_notify_job(HANDLE job, int sig);
+DWORD wzsh_notify_job(HANDLE job, int sig, int msys_only);
 int wzsh_read_remote(HANDLE process, uint64_t address, void *out, SIZE_T size);
 int wzsh_is_initializing(HANDLE process, uint64_t peb);
 uint64_t wzsh_peb_address(HANDLE process);
@@ -512,6 +520,7 @@ int wzsh_relay_start(const wchar_t *shm_name);
 int wzsh_relay_kill(DWORD pid, int sig);
 int wzsh_relay_killpg(DWORD pgid, int sig);
 int wzsh_signal_session_process(DWORD pid, int sig);
+void wzsh_relay_interrupt_to_program(DWORD pid);
 int wzsh_signal_session_group(DWORD pgid, int sig);
 void wzsh_hangup_stopped_children(void);
 
@@ -564,12 +573,14 @@ void wzsh_close_fds_while_waiting(int runs_shell);
 #define WZSH_SESSION_TITLE L"winzsh-hidden-session "     /* 見えないコンソールの作成時のタイトルの先頭 */
 enum { WZSH_SESSION_TITLE_CHARS = 64 };
 int wzsh_session_has_hidden_console(void);
+void wzsh_contain_programs(void);
 void wzsh_session_broker_init(void);
 
 /* --- 引数の /dev/fd/N (shim_fd_arg.c) --- */
 int wzsh_translate_fd_arg(const char *arg, wzsh_exe_kind_t kind, int use_backslash, wchar_t **out);
-void wzsh_note_script_arg(const wchar_t *wapp, char *const argv[]);
+void wzsh_note_fd_args(const wchar_t *wapp, char *const argv[]);
 void wzsh_finish_fd_args(void);
+void wzsh_remove_arg_copies(void);
 
 /* --- 引数の /c/... (shim_drive_arg.c) --- */
 int wzsh_is_drive_arg(const char *arg);
@@ -583,7 +594,7 @@ void wzsh_fd_init_stdio(void);
 int wzsh_fd_has_console(void);
 void wzsh_fd_release_console(void);
 void wzsh_fd_rebind_console_after_fork(void);
-void wzsh_close_parent_pending_fifos(void);
+void wzsh_close_parent_pending_fifos(DWORD child);
 int wzsh_release_pending_fifo_by_path(const char *path);
 int wzsh_is_win32_pid_alive(DWORD pid);
 LONG64 wzsh_owner_id(void);
@@ -657,6 +668,7 @@ int wzsh_is_trusted_server(HANDLE pipe);
 int wzsh_make_pipe_token(char out[WZSH_PIPE_TOKEN_CHARS]);
 void wzsh_wait_poll_tick(unsigned idle);
 uint64_t wzsh_monotonic_100ns(void);
+void wzsh_wait_poll_tick_or(unsigned idle, HANDLE extra);
 
 /* --- 中断できるパイプ書き込み (shim_pipe.c) --- */
 #define WZSH_PIPE_UNIT 65536
@@ -674,6 +686,7 @@ void wzsh_exit_unflushed(int status) __attribute__((noreturn));
 int wzsh_fcntl_lock(int fd, int cmd, const struct flock *fl);
 void wzsh_lock_on_close(int fd);
 void wzsh_lock_keep_for_exec(void);
+void wzsh_lock_release_kept(void);
 
 /* --- 擬似端末 (shim_pty.c) --- */
 #define WZSH_PTY_NOT_MINE   (-2)
@@ -721,6 +734,7 @@ void wzsh_priority_init(void);
 void wzsh_priority_boost(int on);
 
 int wzsh_signal_is_overridden(int sig);
+void wzsh_signal_reset_caught(void);
 void wzsh_signal_init_process(void);
 void wzsh_signal_reset_after_fork(void);
 int wzsh_check_signals(void);

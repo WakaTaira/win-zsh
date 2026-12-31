@@ -516,6 +516,27 @@ ZINIT_HOME=$PWD; {recipe} >/dev/null; [[ $ZINIT[BIN_DIR] == /?/* && $ZINIT[BIN_D
     check(r.run(script), "/d/a/b\n\nsame\n")
 
 
+def test_tools_without_cygpath(r: Recipe) -> None:
+    """cygpath が無い PATH で、starship と zoxide の出力と同じ書き方の初期化コードが動くこと。"""
+    prompt = f"PROMPT='$(''{sys.executable}'' -c \"print(6 * 7)\")'\n"
+    r.write("starship.init", prompt)
+    r.write(
+        "zoxide.init",
+        """__zoxide_pwd() { \\command cygpath -w "$(\\builtin pwd -L)" }
+chpwd_functions+=(__zoxide_hook)
+__zoxide_hook() { print -r -- "add $(__zoxide_pwd)" }
+""",
+    )
+    tools = 'starship() { print -r -- $(<starship.init) }; zoxide() { print -r -- "$(<zoxide.init)" }'
+    script = (
+        f"{tools}; . ./{r.name}.zsh; setopt promptsubst; print -rP -- $PROMPT; cd sub"
+    )
+    r.path("sub").mkdir()
+    system = str(Path(os.environ["SystemRoot"], "System32"))
+    out = r.start("-c", script, PATH=system).communicate(timeout=40)[0]
+    check(out.splitlines(), ["42", f"add {r.path('sub').as_posix()}"])
+
+
 def test_trace(r: Recipe) -> None:
     r.write("job.zsh", "cmd.exe /d /c 'exit 3'; exit 5")
     out = r.run("")

@@ -31,6 +31,8 @@ static file_lock_t s_locks[MAX_LOCKS];
 static int s_lock_count;
 static file_lock_t s_inherited[MAX_LOCKS]; /* fork 元が flock() で保持しているロック。handle は使わない */
 static int s_inherited_count;
+static HANDLE s_kept[MAX_LOCKS];          /* プロセスの終了まで保つロックのハンドル */
+static int s_kept_count;
 static DWORD s_owner_pid;
 
 __declspec(dllimport) NTSTATUS NTAPI NtCompareObjects(HANDLE first, HANDLE second);
@@ -170,6 +172,26 @@ int wzsh_flock(int fd, int operation) {
     return type == F_UNLCK ? 0 : acquire(fd, &st, type, fd, wait);
 }
 
+/* ロックを、FD を閉じても解除されないようにする。記録を消し、ハンドルだけを残す */
+static void keep_until_exit(file_lock_t *lock) {
+    if (s_kept_count < MAX_LOCKS) s_kept[s_kept_count++] = lock->handle;
+    lock->handle = NULL;
+    s_lock_count--;
+}
+
+void wzsh_flock_keep(int fd) {
+    struct wzsh_stat st;
+    if (wzsh_fstat_fn(fd, &st) != 0) return;
+    file_lock_t *held = find_lock(st.st_dev, st.st_ino);
+    if (!held) return;
+    keep_until_exit(held);
+}
+
+void wzsh_lock_release_kept(void) {
+    if (s_owner_pid != g_real_pid) return; /* fork 元のハンドルである */
+    while (s_kept_count > 0) CloseHandle(s_kept[--s_kept_count]);
+}
+
 /* fd と同じ「開いたファイル」を指す、fd 以外の FD を返す。無ければ -1 */
 static int another_fd_of(int fd) {
     for (int i = 0; i < WZSH_MAX_FDS; i++) {
@@ -210,13 +232,15 @@ void wzsh_lock_on_close(int fd) {
 
 /*
  * execve() のラッパになる直前に呼ぶ。POSIX では exec した先のプログラムがロックを持ち続けるため、
- * この後で FD を閉じても解除されないよう、記録だけを消してハンドルを残す。ハンドルはラッパの終了で閉じる。
+ * この後で FD を閉じても解除されないようにする。
  */
 void wzsh_lock_keep_for_exec(void) {
     if (s_lock_count == 0) return;
     for (int fd = 0; fd < WZSH_MAX_FDS; fd++) {
         if (g_fd_meta[fd].type == WZSH_FD_FILE && g_fd_meta[fd].cloexec) wzsh_lock_on_close(fd);
     }
-    ZeroMemory(s_locks, sizeof(s_locks));
-    s_lock_count = s_inherited_count = 0;
+    for (int i = 0; i < MAX_LOCKS; i++) {
+        if (s_locks[i].handle) keep_until_exit(&s_locks[i]);
+    }
+    s_inherited_count = 0;
 }

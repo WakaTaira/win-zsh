@@ -14,6 +14,7 @@ struct flock_request {
     double timeout;		/* 負なら期限なし */
     int conflict_status;	/* 取得できなかったときの終了コード */
     int verbose;
+    int no_fork;
 };
 
 /* 終了コード (sysexits.h と同じ番号) */
@@ -36,12 +37,24 @@ static const struct tool_long flock_longs[] = {
 
 #include "winflock.pro"
 
+/* 親の flock に代わってロックを取り、コマンドに置き換わる子である (flock_in_child) */
+static int flock_has_parent;
+
+/* 親の flock が先に終わっていれば、コマンドを実行せずに終わる */
+/**/
+static void
+flock_follow_parent(void)
+{
+    if (flock_has_parent && !wzsh_parent_is_alive())
+	_exit(FLOCK_UNAVAILABLE);
+}
+
 /* ロックを 1 回試みるか、期限が無ければ取得できるまで待つ。戻り値は wzsh_flock() と同じ */
 /**/
 static int
 flock_attempt(const struct flock_request *r, int fd)
 {
-    int once = r->nonblock || r->timeout >= 0, rc;
+    int once = r->nonblock || r->timeout >= 0 || flock_has_parent, rc;
 
     do {
 	rc = wzsh_flock(fd, r->operation | (once ? LOCK_NB : 0));
@@ -79,7 +92,8 @@ flock_acquire(const struct flock_request *r, int fd, const char *target)
 	    zwarnnam(r->nam, "%s: %e", target, errno);
 	    return FLOCK_DATAERR;
 	}
-	if (r->nonblock || tool_now() - start >= r->timeout)
+	flock_follow_parent();
+	if (r->nonblock || (r->timeout >= 0 && tool_now() - start >= r->timeout))
 	    return flock_conflict(r);
 	zsleep(FLOCK_POLL_US);
     }
@@ -130,7 +144,10 @@ flock_shell_words(char *command)
     return words;
 }
 
-/* ファイルの形: ロックを持ったままコマンドを実行し、その終了コードを返す。専用のプロセスの中で動く */
+/*
+ * ファイルの形: ロックを持ったまま、コマンドに置き換わる。専用のプロセスの中で動く。
+ * 戻るのは、コマンドを実行できなかったときと、組み込みコマンドを実行したときである。
+ */
 /**/
 static int
 flock_command(const struct flock_request *r, char *file, char **words)
@@ -147,11 +164,27 @@ flock_command(const struct flock_request *r, char *file, char **words)
 	} else {
 	    if (r->verbose)
 		fprintf(stderr, "%s: executing %s\n", r->nam, unmeta(*words));
-	    rc = tool_run_text(text, 0, r->nam);
+	    flock_follow_parent();
+	    flock_has_parent = 0;
+	    wzsh_flock_keep(fd);
+	    rc = tool_become(words, text, r->nam);
 	}
     }
     zclose(fd);
     return rc;
+}
+
+/*
+ * 同じ引数の flock を、fork しない形で子に実行させ、終了コードを返す。ロックはそれを取ったプロセスのものであるため、
+ * コマンドになる子が取る。自分が取ると、自分だけがシグナルや時間切れで終わったときに、コマンドが動いているのにロックが
+ * 外れてしまう。
+ */
+/**/
+static int
+flock_in_child(char *nam, char **argv)
+{
+    flock_has_parent = 1;
+    return tool_run_text(dyncat("\\builtin flock -F ", tool_quote_words(argv)), 0, nam);
 }
 
 /* 終了コードの指定を読む。誤りなら -1 */
@@ -206,8 +239,10 @@ flock_parse(struct tool_args *a, struct flock_request *r)
 	case TOOL_LONG:
 	    r->verbose = 1;
 	    break;
-	case 'o':		/* ロックは元から子へ渡らない */
-	case 'F':		/* 起動の方法の違いだけで、結果は変わらない */
+	case 'o':		/* ロックは元からコマンドの子へ渡らない */
+	    break;
+	case 'F':
+	    r->no_fork = 1;
 	    break;
 	case TOOL_HELP:
 	    puts("usage: flock [-snxo] [-w seconds] [-E status] file command [arg ...]\n"
@@ -242,9 +277,9 @@ flock_runs_command(char **argv)
 int
 bin_flock(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
 {
-    struct flock_request r = { nam, LOCK_EX, 0, -1, 1, 0 };
+    struct flock_request r = { nam, LOCK_EX, 0, -1, 1, 0, 0 };
     struct tool_args a;
-    int rc;
+    int rc, is_text;
 
     tool_args_init(&a, nam, argv, flock_shorts, flock_longs, 0);
     if ((rc = flock_parse(&a, &r)) != FLOCK_GOT)
@@ -256,12 +291,12 @@ bin_flock(char *nam, char **argv, UNUSED(Options ops), UNUSED(int func))
     if (a.nrest == 1)
 	return flock_descriptor(&r, a.rest[0]);
     tool_begin_process();
-    if (!strcmp(a.rest[1], "-c") || !strcmp(a.rest[1], "--command")) {
-	if (a.nrest != 3) {
-	    zwarnnam(nam, "%s requires exactly one command argument", a.rest[1]);
-	    return FLOCK_USAGE;
-	}
-	return flock_command(&r, a.rest[0], flock_shell_words(a.rest[2]));
+    is_text = !strcmp(a.rest[1], "-c") || !strcmp(a.rest[1], "--command");
+    if (is_text && a.nrest != 3) {
+	zwarnnam(nam, "%s requires exactly one command argument", a.rest[1]);
+	return FLOCK_USAGE;
     }
-    return flock_command(&r, a.rest[0], a.rest + 1);
+    if (!r.no_fork)
+	return flock_in_child(nam, argv);
+    return flock_command(&r, a.rest[0], is_text ? flock_shell_words(a.rest[2]) : a.rest + 1);
 }

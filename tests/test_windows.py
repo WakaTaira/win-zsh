@@ -42,6 +42,7 @@ import windows_mkfifo
 import windows_notify
 import windows_pipes
 import windows_poll
+import windows_procsub
 import windows_trace
 import windows_watch
 from offscreen import ensure_offscreen
@@ -1345,6 +1346,11 @@ def test_history_file(exe: Path) -> None:
     run_script(windows_history, exe)
 
 
+def test_process_substitution(exe: Path) -> None:
+    """プロセス置換の名前の渡し方と、開かれ方 (tests/windows_procsub.py)。"""
+    run_script(windows_procsub, exe)
+
+
 def test_trace_log(exe: Path) -> None:
     """WINZSH_TRACE (tests/windows_trace.py)。"""
     run_script(windows_trace, exe)
@@ -1768,7 +1774,7 @@ for _ in range(200):
 
 
 def test_timeout_stops_programs_of_nested_zsh(exe: Path) -> None:
-    """時間切れで、入れ子の zsh が起動した外部プログラムも止まり、呼び出し元と、同じパイプラインの相手は残ること。"""
+    """時間切れで、入れ子の zsh や bash が起動した外部プログラムも止まり、呼び出し元と、同じパイプラインの相手は残ること。"""
     timed = "timeout 1 $ZSH_EXE -f"
     cases = {
         "script": ("", f"{timed} job.zsh"),
@@ -1782,6 +1788,10 @@ def test_timeout_stops_programs_of_nested_zsh(exe: Path) -> None:
         "background job": ("&; wait", f"{timed} job.zsh"),
         "deeper": ("", f"{timed} -c '$ZSH_EXE -f job.zsh; :'"),
         "killed": ("", "timeout -s KILL 1 $ZSH_EXE -f job.zsh"),
+        # MSYS は、許されていれば子を Job の外で起動する。zsh の表にも載らないため、シグナルが届かない
+        "bash": ("", 'timeout 1 $SH -c "$SH_JOB"'),
+        "bash in zsh": ("", f'{timed} -c "$ZSH_JOB"'),
+        "bash in another session": ("", 'timeout 1 $SH -c "$OUTER_JOB"'),
     }
     for name, (suffix, line) in cases.items():
         with work_dir() as work:
@@ -1789,12 +1799,20 @@ def test_timeout_stops_programs_of_nested_zsh(exe: Path) -> None:
             # 出力先を手放させ、止め損ねたプログラムの終了を待たずに調べる
             job = f'$PY -c "$HEARTBEAT" beat >/dev/null 2>&1 {suffix}\nprint never >> beat'
             Path(work, "job.zsh").write_text(job, "utf-8", newline="\n")
-            env = {"HEARTBEAT": HEARTBEAT, "ZSH_EXE": exe.as_posix()}
+            env = {
+                "HEARTBEAT": HEARTBEAT,
+                "ZSH_EXE": exe.as_posix(),
+                "SH": (test_compat.find_msys_bin() / "sh.exe").as_posix(),
+                "SH_JOB": '"$PY" -c "$HEARTBEAT" beat >/dev/null 2>&1; echo never >> beat',
+                "ZSH_JOB": '$SH -c "$SH_JOB"; print never >> beat',
+                "OUTER_JOB": '"$ZSH_EXE" -fc "$ZSH_JOB"; echo never >> beat',
+            }
             place = shlex.quote(Path(work).as_posix())
             done = zsh(exe, "-fc", f"cd {place}\n{line}\nprint alive", **env)
-            size = beat.stat().st_size
+            seen = beat.read_text("utf-8")
             time.sleep(0.4)
-            check((name, size > 0, beat.stat().st_size), (name, True, size))
+            check((name, seen.strip("."), len(seen) > 0), (name, "", True))
+            check((name, beat.stat().st_size), (name, len(seen)))
         want = ["peer", "alive"] if name == "pipeline" else ["alive"]
         check((name, done.stdout.split()), (name, want))
 

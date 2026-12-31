@@ -367,7 +367,7 @@ pid_t wzsh_fork(void) {
 
     DWORD child_pid = (DWORD)(uintptr_t)info.ClientId.UniqueProcess;
     SetHandleInformation(info.ProcessHandle, HANDLE_FLAG_INHERIT, 0);
-    wzsh_close_parent_pending_fifos();
+    wzsh_close_parent_pending_fifos(child_pid);
     wzsh_pty_release_slaves_after_fork();
 
     wzsh_shm_lock();
@@ -441,9 +441,12 @@ static void __attribute__((noreturn)) exit_with_code(DWORD exit_code) {
     exit_code = finish_clipboard(exit_code);
     if (!g_is_forked_child) wzsh_term_restore();
     wzsh_release_created_fifos();
+    wzsh_remove_arg_copies();
     wzsh_socket_close_all();
     WZSH_TRACE("exit", "code=%d", posix_exit_byte(exit_code));
     release_cwd_handle();
+    /* 終わったことを知った相手が、すぐにロックを取れるようにする */
+    wzsh_lock_release_kept();
     publish_exit(exit_code);
     wzsh_console_release_descendants();
     g_NtTerminateProcess(GetCurrentProcess(), (NTSTATUS)posix_exit_byte(exit_code));
@@ -1501,6 +1504,13 @@ static DWORD settle_program_exit(wzsh_proc_slot_t *slot, DWORD exit_code, int li
     return sig ? 128 + (DWORD)sig : exit_code;
 }
 
+/* 以後に起動する外部プログラムの子が、Job から抜け出すことを禁じるか。fork した子と、exec 先の win-zsh にも引き継ぐ */
+static uint32_t s_contain_programs;
+
+void wzsh_contain_programs(void) {
+    s_contain_programs = 1;
+}
+
 /*
  * 外部プロセスを走らせ、その終了をもって自身も終了する (Win32 には exec が無いため、
  * クローンされた zsh 自身がラッパとして残り、PID と終了状態を代表する)。
@@ -1524,6 +1534,7 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawn
         /* 入力待ちの間に動いたトラップからの exec では、待ち終えた記録が付かない */
         slot->terminal_reads = 0;
         slot->suspended_pid = 0;
+        if (s_contain_programs) InterlockedOr(&slot->flags, WZSH_FLAG_CONTAINS);
         wzsh_limits_export(slot);
     }
     uint64_t pending = slot ? slot->pending_sigs & ~slot->ignored_sigs : 0;
@@ -1750,7 +1761,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     wzsh_exe_kind_t kind = WZSH_EXE_NATIVE;
     int built;
     int too_long_cwd = wzsh_cwd_is_too_long();
-    uint32_t contained = 0;
+    uint32_t contained = s_contain_programs;
     int is_shell = 0;
     wzsh_env_extra_t extra = {0};
     if (is_batch) {
@@ -1764,7 +1775,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
         const wchar_t *leaf = wcsrchr(wapp, L'\\');
         is_shell = _wcsicmp(wapp, g_self_exe_w) == 0 || (leaf && _wcsicmp(leaf + 1, L"zsh.exe") == 0);
         if (!is_shell && !reads_raw_cmdline(wapp)) kind = wzsh_classify_executable(wapp);
-        wzsh_note_script_arg(wapp, argv);
+        wzsh_note_fd_args(wapp, argv);
         char **wrapped = NULL;
         if (too_long_cwd && wzsh_is_own_program(wapp)) {
             wcscpy(wexec_app, g_self_exe_w);

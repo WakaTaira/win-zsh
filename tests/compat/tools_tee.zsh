@@ -34,3 +34,8 @@ print q | tee f; unfunction tee
 (print sub | tee f); print bg | tee g & wait; cat f g
 print $(print cs | tee f) "$(<f)"
 exec 5>five; print five | tee /dev/fd/5; cat five
+
+# --output-error=exit では、開けない出力先があれば、どこにも書かずに終わる
+for mode in exit exit-nopipe; do
+  print abc | tee --output-error=$mode nodir/x unmade 2>/dev/null; print "$mode $pipestatus[2]" unmade*(N)
+done

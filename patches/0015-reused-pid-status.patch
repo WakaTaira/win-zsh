@@ -6,10 +6,10 @@ Windows は PID を短い間隔で使い回すため、残っていると wait �
   Src/jobs.c  +4 -0
 
 diff --git a/Src/jobs.c b/Src/jobs.c
-index 6950d6ac9..61ef8cd68 100644
+index 6950d6ac9..0fe26616f 100644
 --- a/Src/jobs.c
 +++ b/Src/jobs.c
-@@ -2224,6 +2228,8 @@ static void rembgstatus(LinkNode node)
+@@ -2224,6 +2234,8 @@ static void rembgstatus(LinkNode node)
      bgstatus_count--;
  }
  
@@ -18,7 +18,7 @@ index 6950d6ac9..61ef8cd68 100644
  /*
   * Record the status of a background process that exited so we
   * can execute the builtin wait for it.
-@@ -2278,6 +2284,8 @@ addbgstatus(pid_t pid, int status)
+@@ -2278,6 +2290,8 @@ addbgstatus(pid_t pid, int status)
  	}
      }
  #endif

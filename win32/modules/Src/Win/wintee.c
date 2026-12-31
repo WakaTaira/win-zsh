@@ -59,9 +59,19 @@ tee_complain(struct tee_state *t, struct tee_output *out, int err)
     t->failed = 1;
 }
 
-/* 出力先を開く。開けないものは報告し、残りだけで続ける */
+/* 書き込みや開くことの失敗で、すぐに終わる指定か */
 /**/
-static void
+static int
+tee_exits_on_error(const struct tee_state *t)
+{
+    return t->mode == TEE_EXIT || t->mode == TEE_EXIT_NOPIPE;
+}
+
+/*
+ * 出力先を順に開く。開けないものは報告し、残りだけで続ける。すぐに終わる指定なら、そこでやめて 0 を返す。
+ */
+/**/
+static int
 tee_open_outputs(struct tee_state *t, char **files, int append)
 {
     int i, flags = O_WRONLY | O_CREAT | O_NOCTTY | (append ? O_APPEND : O_TRUNC);
@@ -69,13 +79,20 @@ tee_open_outputs(struct tee_state *t, char **files, int append)
     t->outs[0].name = "standard output";
     t->outs[0].fd = 1;
     for (i = 1; i < t->count; i++) {
+	t->outs[i].name = files[i - 1];
+	t->outs[i].fd = -1;
+    }
+    for (i = 1; i < t->count; i++) {
 	struct tee_output *out = &t->outs[i];
-	out->name = files[i - 1];
 	/* 利用者が使う 0 ～ 9 番の FD を塞がない */
 	out->fd = movefd(open(unmeta(out->name), flags, 0666));
-	if (out->fd < 0)
+	if (out->fd < 0) {
 	    tee_complain(t, out, errno);
+	    if (tee_exits_on_error(t))
+		return 0;
+	}
     }
+    return 1;
 }
 
 /**/
@@ -110,7 +127,7 @@ tee_write_failed(struct tee_state *t, struct tee_output *out, int err)
 	return TEE_SIGPIPE;
     if (err != EPIPE || !nopipe) {
 	tee_complain(t, out, err);
-	if (t->mode == TEE_EXIT || t->mode == TEE_EXIT_NOPIPE)
+	if (tee_exits_on_error(t))
 	    return 1;
     }
     tee_close(t, out);
@@ -215,12 +232,12 @@ static int
 tee_run(char *nam, char **files, int append, int ignore_interrupts, int mode)
 {
     struct tee_state t = { nam, NULL, arrlen(files) + 1, mode, 0 };
-    int i, rc;
+    int i, rc = 1;
 
     t.outs = (struct tee_output *)hcalloc(t.count * sizeof(*t.outs));
     fflush(stdout);
-    tee_open_outputs(&t, files, append);
-    rc = tee_copy_guarded(&t, ignore_interrupts);
+    if (tee_open_outputs(&t, files, append))
+	rc = tee_copy_guarded(&t, ignore_interrupts);
     for (i = 1; i < t.count; i++)
 	tee_close(&t, &t.outs[i]);
     return rc ? rc : t.failed;

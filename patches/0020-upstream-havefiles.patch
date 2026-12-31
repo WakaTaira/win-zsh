@@ -5,10 +5,10 @@
   Src/jobs.c  +1 -1
 
 diff --git a/Src/jobs.c b/Src/jobs.c
-index 6950d6ac9..61ef8cd68 100644
+index 6950d6ac9..0fe26616f 100644
 --- a/Src/jobs.c
 +++ b/Src/jobs.c
-@@ -1552,7 +1556,7 @@ havefiles(void)
+@@ -1552,7 +1562,7 @@ havefiles(void)
  
      for (i = 1; i <= maxjob; i++)
  	if (jobtab[i].stat && jobtab[i].filelist &&

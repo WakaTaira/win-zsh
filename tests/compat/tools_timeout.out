@@ -30,3 +30,20 @@ killed 0
 nested 124
 locked
 fast 0
+child 124 []
+child kill 137 []
+deeper 124 0
+fast 0
+rc 6
+kept
+rc=124
+rc=124
+rc=137
+forever
+rc=0
+forever
+rc=0
+forever
+rc=0
+rc=125
+rc=125
