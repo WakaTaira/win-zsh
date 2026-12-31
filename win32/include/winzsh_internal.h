@@ -168,6 +168,7 @@ typedef struct {
     DWORD pid;
     DWORD ppid;
     DWORD pgid;
+    DWORD left_pgid;                /* 起動した後に自分でグループを作った zsh が、それまでいたグループ (無ければ 0) */
     DWORD win32_exec_pid;           /* execve() で置き換わった実プロセスの PID (未 exec なら 0) */
     volatile int exec_is_shell;     /* exec 先が win-zsh 自身で、このスロットの身元を引き継いでいる */
     volatile int exec_ignores_interrupt; /* 端末の Ctrl-C を受け取っても無視する (標準入力が端末でない MSYS 製) */
@@ -183,6 +184,7 @@ typedef struct {
     volatile uint64_t ignored_sigs;
     volatile uint64_t caught_sigs;
     uint64_t interrupted_at;        /* 外部プログラムの実行中に、最後に Ctrl-C が押された時刻 (FILETIME)。無ければ 0 */
+    volatile int feeds_procsubst;   /* 別のプログラムが読む <(...) の中身を書いている */
     LONG birth_seq;                 /* 生成順。fifo_seq と同じ列から採番する */
     volatile int fifo_waiting;      /* 自分が中身を担うプロセス置換を、相手が開くのを待っている */
     wzsh_usage_t usage;             /* 自身と待ち終えた子孫の使用量。終了したときに書く */
@@ -237,7 +239,7 @@ typedef struct {
     DWORD root_pid;
     DWORD console_owner_pid;
     volatile DWORD fg_pgid;
-    volatile DWORD shell_pgid;      /* 最後に自分のグループを前面にしたシェルのグループ */
+    volatile DWORD shell_pgid;      /* 最後に自分のグループを前面にしたシェルのグループ。まだ無ければ 0 */
     volatile LONG interrupts;       /* Ctrl-C を配った回数 */
     volatile DWORD interrupted_pgid; /* 最後の Ctrl-C を受け取ったグループ */
     volatile DWORD zle_pid;         /* 最後に ZLE で入力を待った zsh */
@@ -386,6 +388,8 @@ void wzsh_shm_disown_children(DWORD ppid);
 int wzsh_shm_drop_stale_slot(wzsh_proc_slot_t *slot);
 HANDLE wzsh_open_signal_event(DWORD pid, int create);
 void wzsh_notify_pid_event(DWORD target_pid);
+void wzsh_mark_job_shell(int on);
+int wzsh_is_job_shell(DWORD real_pid);
 int wzsh_slot_is_alive(const wzsh_proc_slot_t *s);
 int wzsh_slot_is_shell(const wzsh_proc_slot_t *s);
 void wzsh_forward_console_interrupt(uint64_t pressed_at);
@@ -398,6 +402,8 @@ void wzsh_interrupt_init_forked_child(void);
 void wzsh_interrupt_note_action(wzsh_sighandler_t handler);
 void wzsh_interrupt_after_join(void);
 void wzsh_interrupt_after_foreground(void);
+DWORD wzsh_shell_group(void);
+int wzsh_foreground_runs_job_shell(void);
 int wzsh_interrupt_reports_signal(void);
 
 int wzsh_utf8_to_wide(const char *utf8, wchar_t *wbuf, int wbuf_cap);
@@ -708,10 +714,12 @@ int wzsh_signal_is_overridden(int sig);
 void wzsh_signal_init_process(void);
 void wzsh_signal_reset_after_fork(void);
 int wzsh_check_signals(void);
+uint64_t wzsh_take_handled_signals(void);
 void wzsh_post_signal_to_self(int sig);
 void wzsh_reap_direct_children_nonblocking(void);
 int wzsh_is_reaped_child(DWORD pid);
-int wzsh_peek_console_ctrl_z(void);
+int wzsh_stop_for_terminal(int sig);
+int wzsh_send_terminal_key_signal(void);
 
 ssize_t wzsh_console_read(int fd, void *buf, size_t count);
 ssize_t wzsh_console_write(int fd, const void *buf, size_t count);
@@ -730,8 +738,12 @@ int wzsh_console_forget_ctrl_handler(void);
 void wzsh_fd_drop_console(void);
 BOOL wzsh_read_console_nowait(HANDLE h, INPUT_RECORD *buf, DWORD len, DWORD *got);
 int wzsh_is_character_event(const INPUT_RECORD *ir);
+int wzsh_is_nul_key(const KEY_EVENT_RECORD *key);
+int wzsh_has_foreground_child(void);
+int wzsh_is_part_of_foreground_job(void);
 
 /* --- カノニカルモードの行規律 (shim_lineedit.c) --- */
+size_t wzsh_encode_utf8(uint32_t cp, char out[4]);
 int wzsh_lineedit_ready(void);
 void wzsh_lineedit_pump(HANDLE hIn, const struct termios *tio);
 void wzsh_lineedit_feed(HANDLE hIn, const struct termios *tio, uint32_t cp, int shown);

@@ -133,14 +133,20 @@ static void end_if_initializing(HANDLE job, DWORD pid, int is_main, int resend) 
     CloseHandle(h);
 }
 
+/* プログラムと、それが起動した子の全員が属する Job を開く。開けなければ NULL を返す */
+static HANDLE open_program_job(DWORD wrapper_pid, uint64_t job_in_wrapper) {
+    HANDLE job = NULL;
+    HANDLE wrapper = OpenProcess(PROCESS_DUP_HANDLE, FALSE, wrapper_pid);
+    if (!wrapper) return NULL;
+    DuplicateHandle(wrapper, (HANDLE)(uintptr_t)job_in_wrapper, GetCurrentProcess(), &job, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    CloseHandle(wrapper);
+    return job;
+}
+
 /* プログラムと、それが起動した子のうち、起動の途中のものを終わらせる */
 static void end_initializing_programs(const program_t *p, uint64_t resend) {
     enum { MAX_MEMBERS = 256 };
-    HANDLE job = NULL;
-    HANDLE wrapper = OpenProcess(PROCESS_DUP_HANDLE, FALSE, p->wrapper_pid);
-    if (!wrapper) return;
-    DuplicateHandle(wrapper, (HANDLE)(uintptr_t)p->job, GetCurrentProcess(), &job, 0, FALSE, DUPLICATE_SAME_ACCESS);
-    CloseHandle(wrapper);
+    HANDLE job = open_program_job(p->wrapper_pid, p->job);
     DWORD bytes = sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + MAX_MEMBERS * sizeof(ULONG_PTR);
     JOBOBJECT_BASIC_PROCESS_ID_LIST *list = (JOBOBJECT_BASIC_PROCESS_ID_LIST *)calloc(1, bytes);
     if (job && list && (QueryInformationJobObject(job, JobObjectBasicProcessIdList, list, bytes, NULL) ||
@@ -176,6 +182,11 @@ static int end_initializing_in_group(DWORD pgid, program_t *programs, uint64_t r
 /* 端末の前面にいるグループ */
 static DWORD foreground_group(void) {
     return g_shm->fg_pgid ? g_shm->fg_pgid : g_my_pgid;
+}
+
+/* 前面のジョブを起動したシェルのグループ。前面を移すシェルがまだいなければ、代表の zsh のグループを返す */
+DWORD wzsh_shell_group(void) {
+    return g_shm->shell_pgid ? g_shm->shell_pgid : g_shm->root_pid;
 }
 
 /*
@@ -238,7 +249,42 @@ static void end_initializing_in_foreground(program_t *programs) {
     wzsh_shm_lock();
     DWORD fg = is_interrupt_spent() ? 0 : foreground_group();
     wzsh_shm_unlock();
-    if (fg && !end_initializing_in_group(fg, programs, 0)) end_initializing_in_group(g_shm->shell_pgid, programs, 0);
+    if (fg && !end_initializing_in_group(fg, programs, 0)) end_initializing_in_group(wzsh_shell_group(), programs, 0);
+}
+
+/* 前面のグループにいる外部プログラムか、それが起動した子であるか */
+static int is_run_by_foreground(HANDLE process) {
+    BOOL member = FALSE;
+    for (int i = 0; i < g_shm->procs_used && !member; i++) {
+        wzsh_shm_lock();
+        wzsh_proc_slot_t s = g_shm->procs[i];
+        wzsh_shm_unlock();
+        if (!wzsh_slot_is_alive(&s) || s.pgid != g_shm->fg_pgid || wzsh_slot_is_shell(&s)) continue;
+        HANDLE job = open_program_job(s.wrapper_pid, s.exec_job);
+        if (!job) continue;
+        if (!IsProcessInJob(process, job, &member)) member = FALSE;
+        CloseHandle(job);
+    }
+    return member;
+}
+
+/*
+ * 前面の外部プログラムが、ジョブ制御をする別の zsh を同じ端末で動かしているか。間に別のプログラムを挟むと、内側の
+ * zsh はプロセス表を共有しない。Unix なら前面は内側のジョブへ移っており、端末のキーは内側だけに届く。
+ */
+int wzsh_foreground_runs_job_shell(void) {
+    enum { MAX_CONSOLE_PROCESSES = 1024 };
+    DWORD pids[MAX_CONSOLE_PROCESSES];
+    DWORD count = GetConsoleProcessList(pids, MAX_CONSOLE_PROCESSES);
+    if (count > MAX_CONSOLE_PROCESSES) return 0;    /* 多すぎると、一覧は返らない */
+    for (DWORD i = 0; i < count; i++) {
+        if (pids[i] == g_real_pid || !wzsh_is_job_shell(pids[i])) continue;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[i]);
+        int found = process && is_run_by_foreground(process);
+        if (process) CloseHandle(process);
+        if (found) return 1;
+    }
+    return 0;
 }
 
 /* 外部プログラムへの操作を決める（ロック保持前提） */
@@ -286,7 +332,7 @@ static DWORD plan_interrupt(interrupt_plan_t *plan) {
         InterlockedExchange((volatile LONG *)&g_shm->interrupted_pgid, (LONG)early);
         return 0;
     }
-    fg = g_shm->shell_pgid;
+    fg = wzsh_shell_group();
     plan_group(fg, plan);
     return fg;
 }
@@ -451,6 +497,7 @@ void wzsh_interrupt_after_foreground(void) {
         return;
     }
     InterlockedExchange((volatile LONG *)&g_shm->shell_pgid, (LONG)g_my_pgid);
+    if (!g_is_forked_child) wzsh_mark_job_shell(1);
 }
 
 /* fork した子が、まだ親から引き継いだハンドラのままであるか */

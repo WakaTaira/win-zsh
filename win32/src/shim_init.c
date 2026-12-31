@@ -250,16 +250,16 @@ void wzsh_shm_disown_children(DWORD ppid) {
 }
 
 /*
- * PID に対応するシグナル待機イベントを開く。create が真なら、無ければ作る。
+ * PID ごとに名前を付けたイベントを開く。create が真なら、無ければ作る。
  * Win32 の CreateEventW / OpenEventW は名前空間のディレクトリハンドルを非継承のまま記憶しており、
  * fork した子では必ず ERROR_INVALID_HANDLE になる。そのため NT API へ絶対パスを直接渡す。
  */
-static NTSTATUS open_signal_event_in(DWORD session, DWORD pid, int create, HANDLE *event) {
+static NTSTATUS open_event_in(DWORD session, const wchar_t *kind, DWORD pid, int create, HANDLE *event) {
     wchar_t path[96];
     if (session) {
-        _snwprintf(path, 96, L"\\Sessions\\%lu\\BaseNamedObjects\\winzsh-sig-%lu", session, pid);
+        _snwprintf(path, 96, L"\\Sessions\\%lu\\BaseNamedObjects\\winzsh-%ls-%lu", session, kind, pid);
     } else {
-        _snwprintf(path, 96, L"\\BaseNamedObjects\\winzsh-sig-%lu", pid);
+        _snwprintf(path, 96, L"\\BaseNamedObjects\\winzsh-%ls-%lu", kind, pid);
     }
     UNICODE_STRING name;
     RtlInitUnicodeString(&name, path);
@@ -269,11 +269,36 @@ static NTSTATUS open_signal_event_in(DWORD session, DWORD pid, int create, HANDL
                   : NtOpenEvent(event, EVENT_MODIFY_STATE, &attr);
 }
 
-HANDLE wzsh_open_signal_event(DWORD pid, int create) {
+static HANDLE open_event(const wchar_t *kind, DWORD pid, int create) {
     DWORD session = 0;
     HANDLE event = NULL;
     ProcessIdToSessionId(GetCurrentProcessId(), &session);
-    return open_signal_event_in(session, pid, create, &event) >= 0 ? event : NULL;
+    return open_event_in(session, kind, pid, create, &event) >= 0 ? event : NULL;
+}
+
+/* PID に対応するシグナル待機イベントを開く */
+HANDLE wzsh_open_signal_event(DWORD pid, int create) {
+    return open_event(L"sig", pid, create);
+}
+
+/*
+ * ジョブ制御をするシェルであることを、別のセッションの zsh へ知らせる印。プロセス表は、版によって配置が異なりうるため
+ * 使わない。名前付きのイベントが在るかどうかだけで表し、プロセスが終わると自動で消える。
+ */
+#define JOB_SHELL_MARK L"jobs"
+
+void wzsh_mark_job_shell(int on) {
+    static HANDLE mark;
+    if (on && !mark) mark = open_event(JOB_SHELL_MARK, g_real_pid, 1);
+    if (on || !mark) return;
+    CloseHandle(mark);
+    mark = NULL;
+}
+
+int wzsh_is_job_shell(DWORD real_pid) {
+    HANDLE mark = open_event(JOB_SHELL_MARK, real_pid, 0);
+    if (mark) CloseHandle(mark);
+    return mark != NULL;
 }
 
 /*
@@ -284,7 +309,7 @@ wzsh_zsh_probe_t wzsh_probe_zsh_process(DWORD pid) {
     DWORD session = 0;
     HANDLE event = NULL;
     if (!ProcessIdToSessionId(pid, &session)) return WZSH_PROBE_NOT_ZSH;
-    NTSTATUS st = open_signal_event_in(session, pid, 0, &event);
+    NTSTATUS st = open_event_in(session, L"sig", pid, 0, &event);
     if (st == NT_ACCESS_DENIED) return WZSH_PROBE_DENIED;
     if (st < 0) return WZSH_PROBE_NOT_ZSH;
     CloseHandle(event);
@@ -470,7 +495,6 @@ static int create_session(const wzsh_session_start_t *start) {
     mapped->root_pid = g_my_pid;
     mapped->console_owner_pid = detect_console_owner_pid();
     mapped->fg_pgid = g_my_pid;
-    mapped->shell_pgid = g_my_pid;
     wcsncpy(mapped->shm_name, shm_name, 127);
     mapped->no_ctty = start || wzsh_session_has_hidden_console();
     if (start) mapped->owner_handle = start->owner;

@@ -210,7 +210,64 @@ void wzsh_stdio_flush_at_exit(void) {
     fflush(NULL);
 }
 
+/* --- 端末やパイプからの入力 --- */
+
+/*
+ * CRT の入力関数は wzsh_read() を通らない。端末では、改行の CR が残り、Ctrl-D も Ctrl-C も正しく扱えない。
+ * パイプとソケットでは、待っている間に届いたシグナルを処理できない。これらを読む場合は、自前で 1 バイトずつ読む。
+ * 先読みをしないため、続けて同じ入力を読むコマンドが残りを受け取れる。
+ */
+static int reads_through_shim(FILE *fp) {
+    int fd = _fileno(fp);
+    if (fd < 0 || fd >= WZSH_MAX_FDS || fp->_cnt > 0) return 0;
+    switch (g_fd_meta[fd].type) {
+    case WZSH_FD_CONSOLE_IN:
+    case WZSH_FD_PTY_SLAVE:
+    case WZSH_FD_PIPE:
+    case WZSH_FD_FIFO_SERVER:
+    case WZSH_FD_SOCKET:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* 入力待ちの中断とみなさないシグナル。背景のジョブの終了や大きさの変更で、select を終わらせないためである */
+#define QUIET_SIGNALS ((1ULL << SIGCHLD) | (1ULL << SIGWINCH))
+
+/* 1 バイトを読む。戻り値は read() と同じ */
+static ssize_t read_stream_byte(FILE *fp, unsigned char *byte) {
+    for (;;) {
+        wzsh_take_handled_signals();
+        ssize_t n = wzsh_read(_fileno(fp), byte, 1);
+        if (n > 0) return n;
+        if (n < 0 && errno == EINTR && !(wzsh_take_handled_signals() & ~QUIET_SIGNALS)) continue;
+        fp->_flag |= n < 0 ? _IOERR : _IOEOF;
+        return n;
+    }
+}
+
 /* --- zsh 本体から呼ばれる stdio 関数 --- */
+
+/* 中断と失敗では、glibc と同じく、読みかけの分があっても NULL を返す */
+char *wzsh_fgets(char *buf, int size, FILE *fp) {
+    if (size <= 1 || !reads_through_shim(fp)) return fgets(buf, size, fp);
+    int len = 0;
+    while (len < size - 1 && (len == 0 || buf[len - 1] != '\n')) {
+        ssize_t n = read_stream_byte(fp, (unsigned char *)&buf[len]);
+        if (n < 0 || (n == 0 && len == 0)) return NULL;
+        if (n == 0) break;
+        len++;
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
+int wzsh_getchar(void) {
+    unsigned char byte;
+    if (!reads_through_shim(stdin)) return getchar();
+    return read_stream_byte(stdin, &byte) > 0 ? byte : EOF;
+}
 
 int wzsh_fflush(FILE *fp) {
     if (fp && is_pipe_stream(fp)) {

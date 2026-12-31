@@ -96,6 +96,8 @@ int wzsh_fputs(const char *s, FILE *fp);
 int wzsh_fputc(int c, FILE *fp);
 int wzsh_puts(const char *s);
 size_t wzsh_fwrite(const void *buf, size_t size, size_t n, FILE *fp);
+char *wzsh_fgets(char *buf, int size, FILE *fp);
+int wzsh_getchar(void);
 int wzsh_fprintf(FILE *fp, const char *fmt, ...) __attribute__((format(gnu_printf, 2, 3)));
 int wzsh_printf(const char *fmt, ...) __attribute__((format(gnu_printf, 1, 2)));
 
@@ -156,6 +158,8 @@ void wzsh_qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, cons
 
 /* エントリポイントフックおよびランタイム状態チェック */
 int wzsh_runtime_init(int *argc, char ***argv);
+/* 端末に打鍵できる人がいないか (shim_console.c)。zsh -i がコマンドを標準入力から読むかを決める */
+int wzsh_console_is_unattended(void);
 /* 組み込みコマンドだけのループ中でもシグナルを受け取るための安全点。execlist() から呼ばれる */
 void wzsh_poll_signals_hook(void);
 void wzsh_interrupt_note_handler_run(void);
@@ -221,6 +225,9 @@ int wzsh_inet_aton(const char *cp, void *inp);
 /* 属性指定 format(printf, ...) や関数ポインタとしての参照を壊さないよう、関数形式のマクロにする */
 #undef putc
 #undef putchar
+#undef getchar
+#define fgets(s, n, fp)       wzsh_fgets(s, n, fp)
+#define getchar()             wzsh_getchar()
 #define fflush(fp)            wzsh_fflush(fp)
 #define fputs(s, fp)          wzsh_fputs(s, fp)
 #define fputc(c, fp)          wzsh_fputc(c, fp)

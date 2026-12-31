@@ -17,9 +17,9 @@ struct winsize {
 #define TIOCSPGRP   0x5410
 #define TIOCNOTTY   0x5422
 #define TIOCSCTTY   0x540E
-#ifndef FIONREAD
+/* winsock2.h の値が残ると、zsh 本体が渡す値と互換層が受け取る値が食い違う */
+#undef FIONREAD
 #define FIONREAD    0x541B
-#endif
 
 int wzsh_ioctl(int fd, unsigned long request, ...);
 

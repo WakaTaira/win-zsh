@@ -485,6 +485,201 @@ def test_completion_of_npm(s: Session) -> None:
     run(s, "print rc=$+MSYSTEM", r"\nrc=0")
 
 
+def test_ctrl_space_and_ctrl_j(s: Session) -> None:
+    """Ctrl-Space (NUL) と Ctrl-J が、Enter と区別された独立のキーとして届くこと。"""
+    run(s, "w() { BUFFER='' ; zle -M KEY=${(qqqq)KEYS}. }; zle -N w", "")
+    run(s, "bindkey '^@' w; bindkey '^[^@' w; print set=$((1+1))", r"\nset=2")
+    s.send("abc")
+    for keys, name in (("\0", r"\0"), ("\x1b\0", r"\033\0")):
+        s.mark()
+        s.send(keys)
+        expect(s, re.escape(f"KEY=$'{name}'."))
+    # Ctrl だけの押下を知らせる形を受け取るのは、新しい conhost に限る
+    if sys.getwindowsversion().build >= 20348:
+        s.mark()
+        s.send("\x1b[17;29;0;1;8;1_")
+        assert not s.wait("KEY=", 0.5), s.text()
+        s.send("\x1b[32;57;32;1;8;1_")
+        expect(s, "KEY=")
+    # 割り当てを変えなければ、Ctrl-J も行を確定する
+    s.mark()
+    s.send("print plain=$((40+2))\n")
+    expect(s, r"\nplain=42.*" + PROMPT)
+    run(s, "bindkey '^J' w; print set=$((1+2))", r"\nset=3")
+    s.mark()
+    s.send("print NOT_RUN\n")
+    expect(s, re.escape(r"KEY=$'\n'."))
+    s.mark()
+    s.send("read -k1 x; print got=${(V)x}.\r")
+    time.sleep(0.5)
+    s.send("\0")
+    expect(s, r"got=\^@\..*" + PROMPT)
+    s.mark()
+    s.send("read x; print got=${(V)x}.\r")
+    time.sleep(0.5)
+    s.send("a\0b\r")
+    expect(s, r"got=a\^@b\..*" + PROMPT)
+
+
+def write_script(name: str, body: str) -> None:
+    (AREA / "work" / name).write_text(body, encoding="utf-8", newline="\n")
+
+
+SELECT = """\
+print READY
+select x in aa bb quit; do
+  case $REPLY in (3|q) print BYE; break;; (*) print -r -- "GOT${(qqqq)REPLY}=$x.";; esac
+done
+print END=$?
+"""
+
+
+def test_select_in_script(s: Session) -> None:
+    """スクリプトの select で、答えに余分な文字が付かず、Ctrl-D と Ctrl-C が Linux と同じく効くこと。"""
+    write_script("select.zsh", SELECT)
+    write_script(
+        "job.zsh", f"({PING} -n 2 127.0.0.1 >/dev/null; print JOB) &\n{SELECT}"
+    )
+    trap = "TRAPINT() { print TRAPPED; return $((128+$1)) }\n"
+    write_script("trap.zsh", trap + SELECT)
+    enter(s, "zsh -f select.zsh; print outer=$?", r"\?# ")
+    s.send("2\r")
+    expect(s, re.escape("GOT$'2'=bb."))
+    s.send("あ\r")
+    expect(s, re.escape("GOT$'あ'=."))
+    s.send("q\r")
+    expect(s, r"BYE\s+END=0\s+outer=0.*" + PROMPT)
+    enter(s, "zsh -f select.zsh; print outer=$?", r"\?# ")
+    s.send("\x04")
+    expect(s, r"END=0\s+outer=0.*" + PROMPT)
+    # 背景のジョブが終わっても、入力待ちは続く
+    enter(s, "zsh -f job.zsh; print outer=$?", r"\?# .*JOB")
+    s.send("1\r3\r")
+    expect(s, re.escape("GOT$'1'=aa.") + r".*BYE\s+END=0\s+outer=0.*" + PROMPT)
+    for name in ("select.zsh", "trap.zsh"):
+        enter(s, f"zsh -f {name}", r"\?# ")
+        s.send("\x03")
+        expect(s, PROMPT)
+        assert "END" not in s.text(), s.text()
+        assert s.text().count("TRAPPED") == (name == "trap.zsh"), s.text()
+        run(s, "print st=$?", r"\nst=130")
+
+
+def test_select_without_zle(s: Session) -> None:
+    """行編集を切った対話シェルと zpty の中でも、select の答えと Ctrl-D が正しく届くこと。"""
+    write_script("select.zsh", SELECT)
+    s.send("unsetopt zle\r")
+    time.sleep(0.5)
+    enter(s, "source ./select.zsh", r"READY.*\?# ")
+    s.send("2\r")
+    expect(s, re.escape("GOT$'2'=bb."))
+    s.send("\x04")
+    expect(s, r"END=0.*" + PROMPT)
+    run(s, "setopt zle; print zle=$((40+2))", r"\nzle=42")
+    run(s, "zmodload zsh/zpty; zpty p zsh -f select.zsh; print up=$?", r"\nup=0")
+    run(s, "zpty -r p o '*[?]# '; zpty -w p 2; print w=$?", r"\nw=0")
+    run(s, "zpty -r p o '*[?]# '; zpty -wn p $'\\x04'; print w=$?", r"\nw=0")
+    run(s, "zpty -r p o '*END*'; print pty=$?; zpty -d p", r"\npty=0")
+
+
+def test_zftp_reads_from_terminal(s: Session) -> None:
+    """zftp が端末でたずねた答えに余分な文字が付かず、Ctrl-C の後の文字も失われないこと。"""
+    run(s, "zmodload zsh/zftp; print loaded=$?", r"\nloaded=0")
+    enter(s, "zftp params h '?' p", "User:")
+    s.send("Bob\r")
+    expect(s, PROMPT)
+    run(s, 'print -r -- ${(qqqq)${(@f)"$(zftp params)"}[2]}.', re.escape("$'Bob'."))
+    enter(s, "zftp params h '?' p", "User:")
+    s.send("\x03")
+    expect(s, PROMPT)
+    run(s, "print after=$((40+2))", r"\nafter=42")
+    # スクリプトでも、入力を隠して 1 行を読み、設定を元へ戻す
+    write_script(
+        "ftp.zsh",
+        "zmodload zsh/zftp; zftp params h u '?'; x=$(zftp params); print GOT=${#${(f)x}[3]}.\n"
+        "read y; print Y=$y.\n",
+    )
+    enter(s, "zsh -f ftp.zsh", "Password:")
+    time.sleep(0.3)
+    s.send("SECRET\r")
+    expect(s, r"GOT=6\.")
+    s.send("shown\r")
+    expect(s, r"shown\s+Y=shown\..*" + PROMPT)
+    assert "SECRET" not in s.text(), s.text()
+
+
+def test_rm_asks_on_terminal(s: Session) -> None:
+    """zsh/files の rm -i が 1 件ずつたずね、Ctrl-C で終わること。"""
+    write_script(
+        "rm.zsh",
+        "zmodload zsh/files; : > ask1 > ask2 > ask3; rm -i ask1 ask2 ask3; print END=$?\n",
+    )
+    enter(s, "zsh -f rm.zsh; print -r -- LEFT ask*(N)", "ask1")
+    s.send("y\r")
+    expect(s, "ask2")
+    s.send("n\r")
+    expect(s, "ask3")
+    s.send("y\r")
+    expect(s, r"END=0\s+LEFT ask2\s.*" + PROMPT)
+    enter(s, "zsh -f rm.zsh", "ask1")
+    s.send("\x03")
+    expect(s, PROMPT)
+    assert "END" not in s.text(), s.text()
+
+
+def test_long_list_asks_first(s: Session) -> None:
+    """画面に収まらない候補では、一覧を出す前にたずね、答えの文字が行に入らないこと。"""
+    run(s, "_many() { compadd {1..300}cand }; compdef _many many", "")
+    s.send("many \t")
+    expect(s, "do you wish to see all 300 possibilities")
+    s.send("n")
+    time.sleep(0.3)
+    s.send("\x01print -r -- 'at=<\x05>'\r")
+    expect(s, r"\nat=<many >.*" + PROMPT)
+    s.mark()
+    s.send("many \t")
+    expect(s, "do you wish to see all 300 possibilities")
+    s.send("y")
+    expect(s, "299cand")
+    s.send("\x15")
+    run(s, "print ok=$((40+2))", r"\nok=42")
+
+
+def test_rm_star_ignores_typeahead(s: Session) -> None:
+    """前のコマンドの間に打った y が、rm * の確認に答えてしまわないこと。"""
+    work = AREA / "work" / "precious"
+    work.mkdir()
+    for name in ("one", "two", "three"):
+        (work / name).write_bytes(b"")
+    run(s, "cd precious; print in=${PWD:t}", r"\nin=precious")
+    for typed in ("y", "yyyあ\x1b[Ay"):
+        s.mark()
+        s.send(f"{PING} -n 3 127.0.0.1; rm *\r")
+        expect(s, "127.0.0.1.*127.0.0.1")
+        s.send(typed)
+        expect(s, r"sure you want to delete all 3 files.*\[yn\]\? ")
+        time.sleep(0.5)
+        assert len(list(work.iterdir())) == 3, "先に打った文字で消えた"
+        s.mark()
+        s.send("n")
+        expect(s, PROMPT)
+        run(s, "print left=$#", r"\nleft=0")
+    assert len(list(work.iterdir())) == 3
+
+
+def test_pending_counts_typeahead(s: Session) -> None:
+    """ウィジェットの間に打った分が $PENDING に現れ、数えるだけでは失われないこと。"""
+    run(s, "zmodload zsh/zselect; print loaded=$?", r"\nloaded=0")
+    body = "zle -M STARTED; zle -R; zselect -t 150; pending=$PENDING; zle -M DONE"
+    start_widget(s, body)
+    expect(s, "STARTED")
+    s.send("abcあ")
+    expect(s, "DONE")
+    expect(s, "abcあ")
+    s.send("\x15")
+    run(s, "print pending=$pending", r"\npending=6")
+
+
 def test_menu_selection(s: Session) -> None:
     s.mark()
     s.send("cd alpha_\t\t")
@@ -623,6 +818,116 @@ def test_job_control(s: Session) -> None:
     run(s, "ping -n 2 127.0.0.1 >/dev/null &", r"\[\d\]")
     s.mark()
     expect(s, r"\[\d\].*done", 10)
+
+
+PING = "C:/Windows/System32/PING.EXE"
+
+
+def press_during_ping(s: Session, before: str, key: str, pattern: str) -> None:
+    """入力を読まないプログラムの実行中に before を打ってから key を押し、pattern が現れるのを待つ。"""
+    s.mark()
+    s.send(f"{PING} -n 60 127.0.0.1\r")
+    expect(s, "127.0.0.1.*127.0.0.1")
+    s.send(before)
+    time.sleep(0.2)
+    s.mark()
+    s.send(key)
+    expect(s, pattern + ".*" + PROMPT)
+
+
+def test_ctrl_z_after_other_keys(s: Session) -> None:
+    """実行中に別のキーを打った後や、ウィンドウを切り替えた後でも、Ctrl-Z で止まること。"""
+    for before in ("", "\r", "x", "\x1b[O\x1b[I", "\x1b[A", "long line " * 60):
+        press_during_ping(s, before, "\x1a", "suspended")
+        run(s, "kill -9 %1; wait; print again=$((40+2))", r"\nagain=42")
+    # 押さなければ、打った文字は次のプロンプトに残る
+    s.mark()
+    s.send(f"{PING} -n 3 127.0.0.1\r")
+    expect(s, "127.0.0.1.*127.0.0.1")
+    s.send("print kept=$((40+2))\r")
+    expect(s, r"\nkept=42.*" + PROMPT)
+
+
+def test_ctrl_z_in_nested_shell(s: Session) -> None:
+    """外側と内側の zsh が同じキーを見ていても、内側のジョブが毎回止まり、後ろに打った行も失われないこと。"""
+    s.mark()
+    s.send("PROMPT='PROMPT> ' zsh -f\r")
+    expect(s, r"\n.*" + PROMPT)
+    for _ in range(10):
+        press_during_ping(s, "", "\x1aprint next=$((40+2))\r", r"suspended.*\nnext=42")
+        run(s, "kill -9 %1; wait; print again=$((40+3))", r"\nagain=43")
+
+
+def run_under_python(*command: str) -> str:
+    """コマンドを、別のプログラム (python) を間に挟んで動かす行を返す。"""
+    words = ", ".join(f'"{word}"' for word in command)
+    return (
+        f"PROMPT='PROMPT> ' {PYTHON} -c 'import subprocess; subprocess.run([{words}])'"
+    )
+
+
+def test_terminal_keys_in_shell_under_program(s: Session) -> None:
+    """別のプログラムを挟んで起動した対話 zsh の中で、Ctrl-\\ と Ctrl-Z が、毎回その中のジョブだけに届くこと。"""
+    s.mark()
+    s.send(run_under_python("zsh", "-f") + "\r")
+    expect(s, r"\n.*" + PROMPT)
+    run(s, "level=in''ner", "")
+    for _ in range(8):
+        press_during_ping(s, "", "\x1c", "quit")
+        run(s, "print st=$? $level", r"\nst=131 inner")
+        press_during_ping(s, "", "\x1a", "suspended")
+        run(s, "print st=$? $level", r"\nst=148 inner")
+        run(s, "kill -9 %1; wait; print again=$((40+2))", r"\nagain=42")
+
+
+def test_terminal_keys_reach_program_running_shell(s: Session) -> None:
+    """プログラムがジョブ制御をしない zsh を動かしている間は、Ctrl-Z と Ctrl-\\ が全体に届くこと。"""
+    for option in ("-fc", "-fic"):
+        for key, message in (("\x1a", "suspended"), ("\x1c", "quit")):
+            enter(
+                s,
+                run_under_python("zsh", option, f"{PING} -n 60 127.0.0.1"),
+                "127.0.0.1.*127.0.0.1.*127.0.0.1",
+            )
+            s.mark()
+            s.send(key)
+            expect(s, message + ".*" + PROMPT)
+            run(s, "kill -9 %1 2>/dev/null; wait; print again=$((40+2))", "again=42")
+
+
+def test_ctrl_backslash_quits(s: Session) -> None:
+    """Ctrl-C で終わらない相手も、Ctrl-\\ で終わらせられること。プロンプトと read では、対話シェルは終わらない。"""
+    press_during_ping(s, "x", "\x1c", "quit")
+    run(s, "print st=$?", r"\nst=131")
+    s.mark()
+    s.send("( trap '' INT; print go$((1+1)); while :; do :; done )\r")
+    expect(s, "go2")
+    s.send("\x03")
+    time.sleep(0.3)
+    s.mark()
+    s.send("\x1c")
+    expect(s, "quit.*" + PROMPT)
+    run(s, "print st=$?", r"\nst=131")
+    s.mark()
+    s.send("( print go$((1+1)); read x; print NOT_REACHED )\r")
+    expect(s, "go2")
+    time.sleep(0.3)
+    s.mark()
+    s.send("abc\x1c")
+    expect(s, "quit.*" + PROMPT)
+    s.mark()
+    s.send("\x1c")
+    run(s, "print alive=$((40+2))", r"\nalive=42")
+
+
+def test_suspend_in_noninteractive_shell(s: Session) -> None:
+    """ジョブ制御をしない zsh の suspend が、自分を止め、fg で続きから動くこと。"""
+    s.mark()
+    s.send("zsh -fc 'suspend; print resumed=$((40+2)); exit 3'\r")
+    expect(s, "suspended.*" + PROMPT)
+    assert "resumed=42" not in s.text()
+    enter(s, "fg", "resumed=42.*" + PROMPT)
+    run(s, "print st=$?", r"\nst=3")
 
 
 def test_closed_stdin_command_substitution(s: Session) -> None:
@@ -1324,6 +1629,40 @@ def test_ctrl_z_in_read_of_subshell(s: Session) -> None:
     assert time.monotonic() - begin < 10, "停止中の子が残り、端末が閉じない"
 
 
+def test_ctrl_z_in_read_of_shell(s: Session) -> None:
+    """止められない最上位の read で、Ctrl-Z が打ちかけの行だけを捨て、続きが失われないこと。"""
+    line = 'print A${:-1}; read x; print -r -- "got=${(qqqq)x} st=$?"'
+    for keys, value in (
+        ("\x1aaaa\r", "aaa"),
+        ("ab\x1acd\r", "cd"),
+        ("\x16\x1acd\r", r"\032cd"),
+    ):
+        enter(s, line, "A1")
+        s.send(keys)
+        expect(s, re.escape(f"got=$'{value}' st=0") + ".*" + PROMPT)
+    s.send("unsetopt zle\r")
+    time.sleep(0.5)
+    s.send("\x1a")
+    time.sleep(0.3)
+    run(s, "print alive=$((40+2))", r"\nalive=42")
+
+
+def test_closed_stdio_stays_closed_in_child_zsh(s: Session) -> None:
+    """<&- や >&- で閉じた標準入出力が、子の zsh で端末につながり直さないこと。"""
+    write_script("closed.zsh", "#!/bin/zsh -f\nprint HID''DEN; print -u2 AFTER=$?\n")
+    for command in (
+        'zsh -fc \'print HID""DEN; print -u2 AF""TER\' >&-',
+        'zsh -fc \'print -u2 HID""DEN; print AF""TER\' 2>&-',
+        "./closed.zsh >&-",
+        "(exec >&-; exec zsh ./closed.zsh)",
+    ):
+        s.mark()
+        s.send(command + "\r")
+        expect(s, "AFTER.*" + PROMPT)
+        assert "HIDDEN" not in s.text(), s.text()
+    run(s, "zsh -fc 'read x; print rc=$?' <&-", r"\nrc=1")
+
+
 def test_background_stty_is_refused(s: Session) -> None:
     """背景のジョブが、編集中の端末の設定を変えられないこと。"""
     s.send("{ sleep 1; stty sane 2>/dev/null; } &!\r")
@@ -1333,6 +1672,106 @@ def test_background_stty_is_refused(s: Session) -> None:
     time.sleep(1.5)
     s.send("llX\x7fo\r")
     expect(s, r"\nhello.*" + PROMPT)
+
+
+def test_background_read_stops(s: Session) -> None:
+    """背景のジョブが端末から読もうとすると止まり、プロンプトに打った行を取らないこと。fg で戻せば読めること。"""
+    for body, keys in (
+        ("read x", "word\r"),
+        ("read -s x", "word\r"),
+        ("read x </dev/tty", "word\r"),
+        ("repeat 4 { read -k1 k; x+=$k }", "word"),
+    ):
+        for job in (f"( {body}; print got=$x. )", f"zsh -fc '{body}; print got=$x.'"):
+            s.mark()
+            s.send(job + " &\r")
+            expect(s, r"suspended \(tty (in|out)put\)")
+            for i in range(3):
+                run(s, f"print line{i}=$((40+{i}))", rf"\nline{i}=4{i}")
+            enter(s, "fg", "continued")
+            time.sleep(0.3)
+            s.send(keys)
+            expect(s, r"got=word\..*" + PROMPT)
+    # 止まれないジョブは、Linux と同じく読み取りに失敗する
+    s.mark()
+    s.send("( trap '' TTIN; read x </dev/tty; print rc=$? ) &\r")
+    expect(s, "rc=1")
+
+
+def test_stopped_reader_does_not_delay_close(s: Session) -> None:
+    """端末から読もうとして止まった背景の zsh がいても、端末がすぐに閉じること。"""
+    s.send("zsh -fc 'setopt monitor; (read x)' &\r")
+    time.sleep(0.5)
+    s.send("zsh -fc 'read x' &\r")
+    expect(s, "suspended")
+    begin = time.monotonic()
+    s.close()
+    assert time.monotonic() - begin < 3, "端末が閉じるまで待たされる"
+
+
+def test_foreground_read_is_not_stopped(s: Session) -> None:
+    """ジョブ制御で前面を移している途中や、代わりに読むだけの子の read が、止まらないこと。"""
+    show = PYTHON + " -c 'import sys; print(open(sys.argv[1]).read())'"
+    for line in (
+        "y=$(read x </dev/tty; print got=$x); print $y",
+        "print a | while read f; do read x </dev/tty; print got=$x; done",
+        "print a | ( read x </dev/tty; print got=$x )",
+        "( read x </dev/tty; print got=$x ) | while read y; do print $y; done",
+        "zsh -fc 'y=$(read x; print got=$x); print $y'",
+        f"{show} <(read x </dev/tty; print got=$x)",
+        "zsh -f <(print 'read x </dev/tty; print got=$x')",
+    ):
+        s.mark()
+        s.send(line + "\r")
+        time.sleep(1)
+        s.send("word\r")
+        expect(s, r"got=word.*" + PROMPT)
+    run(s, "w() { read -k1 x; zle -M GOT=$x. }; zle -N w; bindkey '^T' w", "")
+    s.mark()
+    s.send("\x14")
+    time.sleep(0.5)
+    s.send("a")
+    expect(s, r"GOT=a\.")
+
+
+def test_read_in_script_with_monitor(s: Session) -> None:
+    """setopt monitor を使うスクリプトの子が、別のグループにいても、端末から読めること。"""
+    read = "read x </dev/tty; print got=$x."
+    scripts = (
+        "setopt monitor; ( read x; print got=$x. ); print end=$?",
+        f"setopt monitor; f() {{ {read} }}; f | cat; print end=$?",
+        f"setopt monitor; print a | ( {read} ); print end=$?",
+        "setopt monitor; zsh -f ./read_key.zsh; print end=$?",
+    )
+    write_script("read_key.zsh", "read -k1 x; read -s y; print got=$x$y.\n")
+    # パイプラインの途中のスクリプトは、monitor を有効にした時点で自分だけのグループへ移る
+    for line in (f"zsh -fc '{scripts[0]}'", f"print a | zsh -fc '{scripts[2]}'"):
+        s.mark()
+        s.send(line + "\r")
+        time.sleep(1)
+        s.send("word\r")
+        expect(s, r"got=word\..*end=0.*" + PROMPT)
+    # 止めた後と背景では、プロンプトに打った行を取らず、fg で戻せば読める
+    for tail, key in (("", "\x1a"), (" &", "")):
+        s.send(f"zsh -fc '{scripts[0]}'{tail}\r")
+        time.sleep(1)
+        s.mark()
+        s.send(key)
+        if key:
+            expect(s, "suspended.*" + PROMPT)
+        for i in range(3):
+            run(s, f"print line{i}=$((40+{i}))", rf"\nline{i}=4{i}")
+        enter(s, "fg", "continued|running")
+        time.sleep(0.3)
+        s.send("word\r")
+        expect(s, r"got=word\..*end=0.*" + PROMPT)
+    env = dict(os.environ, HOME=AREA.as_posix(), ZDOTDIR=AREA.as_posix())
+    zsh = shutil.which("zsh")
+    for script in scripts:
+        with Session(zsh, ["-fc", script], env=env, cwd=str(AREA / "work")) as top:
+            time.sleep(1)
+            top.send("word\r")
+            expect(top, r"got=word\..*end=0")
 
 
 def test_programs_keep_their_console_mode(s: Session) -> None:

@@ -340,24 +340,6 @@ static void keybuf_push_byte(unsigned char b) {
     }
 }
 
-static void keybuf_push_codepoint_utf8(uint32_t cp) {
-    if (cp <= 0x7F) {
-        keybuf_push_byte((unsigned char)cp);
-    } else if (cp <= 0x7FF) {
-        keybuf_push_byte((unsigned char)(0xC0 | (cp >> 6)));
-        keybuf_push_byte((unsigned char)(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        keybuf_push_byte((unsigned char)(0xE0 | (cp >> 12)));
-        keybuf_push_byte((unsigned char)(0x80 | ((cp >> 6) & 0x3F)));
-        keybuf_push_byte((unsigned char)(0x80 | (cp & 0x3F)));
-    } else {
-        keybuf_push_byte((unsigned char)(0xF0 | (cp >> 18)));
-        keybuf_push_byte((unsigned char)(0x80 | ((cp >> 12) & 0x3F)));
-        keybuf_push_byte((unsigned char)(0x80 | ((cp >> 6) & 0x3F)));
-        keybuf_push_byte((unsigned char)(0x80 | (cp & 0x3F)));
-    }
-}
-
 /*
  * 文字を運ぶキーイベントであるか判定する。キーボード配列に無い文字 (絵文字等) と Alt + テンキー入力は、
  * 押下ではなく Alt キーの離上イベントに載って届く。
@@ -366,6 +348,19 @@ int wzsh_is_character_event(const INPUT_RECORD *ir) {
     if (ir->EventType != KEY_EVENT) return 0;
     const KEY_EVENT_RECORD *key = &ir->Event.KeyEvent;
     return key->bKeyDown || (key->wVirtualKeyCode == VK_MENU && key->uChar.UnicodeChar != 0);
+}
+
+/*
+ * NUL を表す打鍵 (Ctrl-Space と Ctrl-@) か。文字が 0 であるため、修飾キーだけの押下と区別する必要がある。
+ * conhost は、NUL を今のキー配列で打てるキー ('2' など) か、キーの番号の無い記録として渡す。
+ */
+int wzsh_is_nul_key(const KEY_EVENT_RECORD *key) {
+    if (!key->bKeyDown || key->uChar.UnicodeChar != 0) return 0;
+    WORD vk = key->wVirtualKeyCode;
+    /* AltGr は Ctrl と Alt の同時押しとして届く。AltGr と '2' のデッドキーも、文字が 0 になる */
+    int ctrl_only = (key->dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0 &&
+                    !(key->dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED));
+    return vk == 0 || (ctrl_only && (vk == '2' || vk == VK_SPACE || vk == VK_OEM_3));
 }
 
 /*
@@ -393,68 +388,80 @@ static void echo_raw_input(size_t start) {
     CloseHandle(hOut);
 }
 
+/* 文字を伴わない特殊キーの列。ENABLE_VIRTUAL_TERMINAL_INPUT に対応しない端末のために持つ。無ければ NULL */
+static const char *special_key_sequence(WORD vk) {
+    switch (vk) {
+    case VK_UP:     return "\x1b[A";
+    case VK_DOWN:   return "\x1b[B";
+    case VK_RIGHT:  return "\x1b[C";
+    case VK_LEFT:   return "\x1b[D";
+    case VK_HOME:   return "\x1b[H";
+    case VK_END:    return "\x1b[F";
+    case VK_DELETE: return "\x1b[3~";
+    case VK_INSERT: return "\x1b[2~";
+    case VK_PRIOR:  return "\x1b[5~";
+    case VK_NEXT:   return "\x1b[6~";
+    default:        return NULL;
+    }
+}
+
+#define KEY_BYTES 8
+
+/*
+ * 打鍵 1 回分が表すバイト列を out に入れ、長さを返す。文字を生まない記録では 0 を返す。
+ * high は、2 つの記録に分かれて届く文字の前半を、次の呼び出しまで覚えておく場所である。
+ */
+static size_t encode_key(const INPUT_RECORD *ir, WCHAR *high, char out[KEY_BYTES]) {
+    if (!wzsh_is_character_event(ir)) return 0;
+    const KEY_EVENT_RECORD *key = &ir->Event.KeyEvent;
+    WCHAR wc = key->uChar.UnicodeChar;
+    if (wc == 0 && !wzsh_is_nul_key(key)) {
+        const char *seq = special_key_sequence(key->wVirtualKeyCode);
+        size_t n = seq ? strlen(seq) : 0;
+        if (n) memcpy(out, seq, n);
+        return n;
+    }
+    WCHAR first = *high;
+    *high = wc >= 0xD800 && wc <= 0xDBFF ? wc : 0;
+    if (*high) return 0;
+    uint32_t cp = wc;
+    if (wc >= 0xDC00 && wc <= 0xDFFF && first) {
+        cp = 0x10000 + (((uint32_t)(first - 0xD800) << 10) | (uint32_t)(wc - 0xDC00));
+    } else if ((s_cur_tio.c_iflag & ICRNL) && cp == '\r') {
+        cp = '\n';
+    } else if ((s_cur_tio.c_iflag & INLCR) && cp == '\n') {
+        /* ZLE は読んだ後に CR と LF を入れ替える。変えないと、Ctrl-J が Enter になる */
+        cp = '\r';
+    }
+    return wzsh_encode_utf8(cp, out);
+}
+
+/* 記録が表す、打鍵の繰り返しの数 */
+static int repeat_count(const INPUT_RECORD *ir) {
+    return ir->Event.KeyEvent.wRepeatCount ? ir->Event.KeyEvent.wRepeatCount : 1;
+}
+
+/* 今の設定で、届いた Ctrl-C を割り込みとして扱うか */
+static int takes_interrupt_key(void) {
+    return (s_cur_tio.c_lflag & ISIG) && s_cur_tio.c_cc[VINTR] == 0x03;
+}
+
 /* コンソール入力イベントを処理してリングバッファへ UTF-8 VT バイト列を積む */
 static void pump_console_input_record(const INPUT_RECORD *ir) {
     if (ir->EventType == WINDOW_BUFFER_SIZE_EVENT) {
         wzsh_post_signal_to_self(SIGWINCH);
         return;
     }
-    if (!wzsh_is_character_event(ir)) return;
-
-    WORD repeat = ir->Event.KeyEvent.wRepeatCount;
-    if (repeat == 0) repeat = 1;
-    WCHAR wc = ir->Event.KeyEvent.uChar.UnicodeChar;
-
-    if (wc == 0) {
-        /* ENABLE_VIRTUAL_TERMINAL_INPUT 非対応端末向けの最低限の VK フォールバック */
-        const char *seq = NULL;
-        switch (ir->Event.KeyEvent.wVirtualKeyCode) {
-        case VK_UP:     seq = "\x1b[A"; break;
-        case VK_DOWN:   seq = "\x1b[B"; break;
-        case VK_RIGHT:  seq = "\x1b[C"; break;
-        case VK_LEFT:   seq = "\x1b[D"; break;
-        case VK_HOME:   seq = "\x1b[H"; break;
-        case VK_END:    seq = "\x1b[F"; break;
-        case VK_DELETE: seq = "\x1b[3~"; break;
-        case VK_INSERT: seq = "\x1b[2~"; break;
-        case VK_PRIOR:  seq = "\x1b[5~"; break;
-        case VK_NEXT:   seq = "\x1b[6~"; break;
-        default: break;
-        }
-        if (seq) {
-            for (WORD r = 0; r < repeat; r++) {
-                for (const char *p = seq; *p; p++) keybuf_push_byte((unsigned char)*p);
-            }
-        }
-        return;
-    }
-
-    /* UTF-16 サロゲートペア合成 */
-    if (wc >= 0xD800 && wc <= 0xDBFF) {
-        s_high_surrogate = wc;
-        return;
-    }
-    uint32_t cp = wc;
-    if (wc >= 0xDC00 && wc <= 0xDFFF && s_high_surrogate != 0) {
-        cp = 0x10000 + (((uint32_t)(s_high_surrogate - 0xD800) << 10) | (uint32_t)(wc - 0xDC00));
-        s_high_surrogate = 0;
-    } else {
-        s_high_surrogate = 0;
-    }
-
-    if ((s_cur_tio.c_iflag & ICRNL) && cp == '\r') {
-        cp = '\n';
-    }
-    if ((s_cur_tio.c_lflag & ISIG) && cp == 0x03 && s_cur_tio.c_cc[VINTR] == 0x03) {
+    if (takes_interrupt_key() && find_interrupt_key(ir, 1) == 0) {
         /* 残すと、打ちかけの行の続きだけが、次の行のコマンドとして実行される */
         discard_local_input();
         wzsh_post_signal_to_self(SIGINT);
         return;
     }
-
-    size_t start = s_key_tail;
-    for (WORD r = 0; r < repeat; r++) {
-        keybuf_push_codepoint_utf8(cp);
+    char bytes[KEY_BYTES];
+    size_t n = encode_key(ir, &s_high_surrogate, bytes), start = s_key_tail;
+    for (int r = n ? repeat_count(ir) : 0; r > 0; r--) {
+        for (size_t i = 0; i < n; i++) keybuf_push_byte((unsigned char)bytes[i]);
     }
     echo_raw_input(start);
 }
@@ -492,10 +499,62 @@ static int is_console_lost(HANDLE hIn) {
     return g_shm && g_shm->console_closing && !GetConsoleMode(hIn, &mode);
 }
 
+/*
+ * 前面のジョブの中で、対話でない zsh が作ったグループにいるか。setopt monitor を使うスクリプトは、子を別のグループに
+ * するが、前面には移さない。背景とみなして止めると、再開させる者がおらず、スクリプトは Ctrl-C でも終わらない。
+ * 前面を移すシェルに着く前に、前面のグループにいる親が見つかれば、その一部とみなす。
+ */
+int wzsh_is_part_of_foreground_job(void) {
+    int found = 0;
+    wzsh_shm_lock();
+    const wzsh_proc_slot_t *s = wzsh_shm_find_proc(g_my_pid);
+    while (s && !found && s->pgid != g_shm->shell_pgid) {
+        found = s->pgid == g_shm->fg_pgid || s->left_pgid == g_shm->fg_pgid;
+        s = wzsh_shm_find_proc(s->ppid);
+    }
+    wzsh_shm_unlock();
+    return found;
+}
+
+/* 前面でないジョブにいるか。別のセッションへ移ったプロセス (setsid) は、Unix と同じく制限を受けない */
+static int is_background_group(void) {
+    if (g_ctty != WZSH_CTTY_CONSOLE || !g_shm || g_shm->fg_pgid == 0) return 0;
+    return g_shm->fg_pgid != (DWORD)wzsh_getpgrp() && !wzsh_is_part_of_foreground_job();
+}
+
+/*
+ * 前面でなくても、端末を使おうとしたときに止めてはならないグループか。次の 2 つが当たる。
+ * シェル自身のグループは、止めても再開させる者がいない。パイプラインの右側の read のように、ジョブを前面にしたまま
+ * 読むことがある。<(...) の中を止めると、受け取るプログラムはパイプを読む前で待ち続け、Ctrl-C でも終わらない。
+ */
+static int must_not_stop(void) {
+    if (wzsh_shell_group() == (DWORD)wzsh_getpgrp()) return 1;
+    wzsh_shm_lock();
+    const wzsh_proc_slot_t *leader = wzsh_shm_find_proc(g_my_pgid);
+    int feeding = leader && leader->feeds_procsubst;
+    wzsh_shm_unlock();
+    return feeding;
+}
+
+/* 背景のジョブとして端末を読もうとしているか */
+static int is_background_reader(void) {
+    return is_background_group() && !must_not_stop();
+}
+
+/* 背景にいる間は、前面へ戻されるまで止まって待つ。読めるようになれば 0 を、読めなければ errno を設定して -1 を返す */
+static int wait_until_foreground(void) {
+    while (is_background_reader()) {
+        if (wzsh_stop_for_terminal(SIGTTIN) < 0) return -1;
+    }
+    return 0;
+}
+
 /* コンソールに読み取り可能なキー入力が存在するかノンブロッキング確認する。入力の終わりも、読み取り可能とする */
 int wzsh_console_input_ready(HANDLE hConIn) {
     apply_discard_request();
     if (is_console_lost(hConIn)) return 1;
+    /* 調べるだけでも行の組み立てのために入力を取り出すため、前面のシェルへ打たれた文字に触れない */
+    if (is_background_reader()) return 0;
     if (s_cur_tio.c_lflag & ICANON) {
         /* Linux の端末と同じく、行が確定するまでは読み取り可能としない */
         prepare_canonical_line(hConIn);
@@ -506,7 +565,7 @@ int wzsh_console_input_ready(HANDLE hConIn) {
     DWORD peeked = 0;
     while (PeekConsoleInputW(hConIn, &ir, 1, &peeked) && peeked > 0) {
         if (wzsh_is_character_event(&ir)) {
-            if (ir.Event.KeyEvent.uChar.UnicodeChar != 0 ||
+            if (ir.Event.KeyEvent.uChar.UnicodeChar != 0 || wzsh_is_nul_key(&ir.Event.KeyEvent) ||
                 (ir.Event.KeyEvent.wVirtualKeyCode >= VK_PRIOR && ir.Event.KeyEvent.wVirtualKeyCode <= VK_DELETE)) {
                 return 1;
             }
@@ -522,6 +581,74 @@ int wzsh_console_input_ready(HANDLE hConIn) {
     return 0;
 }
 
+/* 並んでいる入力の写しを返す。取り出さない。無ければ NULL を返す */
+static INPUT_RECORD *peek_queued_input(HANDLE hIn, DWORD *count) {
+    DWORD queued = 0;
+    *count = 0;
+    if (!GetNumberOfConsoleInputEvents(hIn, &queued) || queued == 0) return NULL;
+    INPUT_RECORD *irs = (INPUT_RECORD *)malloc(queued * sizeof(*irs));
+    if (irs && !PeekConsoleInputW(hIn, irs, queued, count)) *count = 0;
+    return irs;
+}
+
+/*
+ * ZLE の設定では、Ctrl-C も普通のキーとして入力に並び、zsh が読んだ時点でシグナルになる。読まずに終わる場合に備え、
+ * 並んでいる分を取り出してシグナルにする。それより前の先行入力は捨てる。取り出せば 1 を返す。
+ */
+static int take_unread_interrupt(HANDLE hIn) {
+    DWORD queued;
+    INPUT_RECORD *irs = takes_interrupt_key() ? peek_queued_input(hIn, &queued) : NULL;
+    if (!irs) return 0;
+    DWORD i = find_interrupt_key(irs, queued);
+    int found = i < queued;
+    if (found) {
+        wzsh_read_console_nowait(hIn, irs, i + 1, &queued);
+        discard_local_input();
+        wzsh_post_signal_to_self(SIGINT);
+    }
+    free(irs);
+    return found;
+}
+
+/* 数えている途中の入力。行単位の設定では、改行までそろった分だけが読める */
+typedef struct {
+    size_t total, readable;
+} input_size_t;
+
+static void add_input_byte(input_size_t *size, char byte) {
+    size->total++;
+    if (!(s_cur_tio.c_lflag & ICANON) || byte == '\n') size->readable = size->total;
+}
+
+/*
+ * 待たずに読めるバイト数 (FIONREAD)。続けて起動するプログラムが先行入力を受け取れるよう、入力は取り出さずに数える。
+ * zsh は返した数だけ 1 バイトずつ読むため、多く答えると、次のキーが打たれるまで待たせてしまう。
+ */
+static int count_unread_input(HANDLE hIn) {
+    input_size_t size = { 0, 0 };
+    apply_discard_request();
+    if (is_background_reader()) return 0;
+    if (!(s_cur_tio.c_lflag & ICANON)) {
+        while (take_unread_interrupt(hIn)) { }
+    }
+    for (size_t i = s_key_head; i != s_key_tail; i = (i + 1) % WZSH_KEYBUF_SIZE) add_input_byte(&size, (char)s_keybuf[i]);
+
+    DWORD count;
+    WCHAR high = s_high_surrogate;
+    INPUT_RECORD *irs = peek_queued_input(hIn, &count);
+    for (DWORD i = 0; i < count && size.total < WZSH_KEYBUF_SIZE; i++) {
+        char bytes[KEY_BYTES];
+        size_t n = encode_key(&irs[i], &high, bytes);
+        for (int r = n ? repeat_count(&irs[i]) : 0; r > 0; r--) {
+            for (size_t k = 0; k < n; k++) add_input_byte(&size, bytes[k]);
+        }
+    }
+    free(irs);
+    /* 手元の置き場に収まらない分は、読まれずに捨てられる */
+    size_t readable = size.readable < WZSH_KEYBUF_SIZE ? size.readable : WZSH_KEYBUF_SIZE - 1;
+    return (int)(readable + wzsh_lineedit_readable());
+}
+
 /* 端末から最後に入力を読み取った時刻 ($TTYIDLE と TMOUT の判定用) */
 static time_t s_last_input_time;
 #define LONG_WAIT_MS 500
@@ -531,6 +658,7 @@ static time_t s_last_input_time;
  */
 static ssize_t read_canonical_line(HANDLE hIn, void *buf, size_t count) {
     for (;;) {
+        if (wait_until_foreground() < 0) return -1;
         apply_discard_request();
         prepare_canonical_line(hIn);
         if (wzsh_lineedit_ready()) break;
@@ -594,6 +722,7 @@ static ssize_t read_console(HANDLE hIn, void *buf, size_t count) {
              * Ctrl-C のように conhost が先に取り除いた入力でもハンドルは一度シグナル状態になる。
              * 空のまま待つ読み取りを行うと次のキーまで戻らず、シグナルの処理も止まる。
              */
+            if (wait_until_foreground() < 0) return -1;
             DWORD queued = 0;
             if (GetNumberOfConsoleInputEvents(hIn, &queued) && queued == 0) continue;
             INPUT_RECORD irs[32];
@@ -631,6 +760,7 @@ ssize_t wzsh_console_read(int fd, void *buf, size_t count) {
         errno = EBADF;
         return -1;
     }
+    if (wait_until_foreground() < 0) return -1;
     wzsh_console_begin_read();
     ssize_t n = read_console(hIn, buf, count);
     wzsh_console_end_read();
@@ -726,11 +856,25 @@ int wzsh_tcgetattr(int fd, struct termios *termios_p) {
 
 /*
  * 前面でないグループからの設定の変更か。設定は共有しているため、許すと、前面の zsh が編集中でも切り替わる。
- * Unix では SIGTTOU で停止する。SIGTTOU を無視している場合は、Unix と同じく変更できる。
+ * SIGTTOU を無視している場合は、Unix と同じく変更できる。
  */
 static int is_background_of_terminal(void) {
-    if (!g_shm || g_shm->fg_pgid == 0 || g_shm->fg_pgid == g_my_pgid) return 0;
-    return !g_my_slot || !((g_my_slot->ignored_sigs >> SIGTTOU) & 1ULL);
+    return is_background_group() && !(g_my_slot && ((g_my_slot->ignored_sigs >> SIGTTOU) & 1ULL));
+}
+
+/*
+ * 設定を変えられるようになるまで待つ。拒むだけでは、続く read -k や read -s が、前面へ戻された後も元の設定のまま
+ * 読み取り、Enter を待ったり、入力を表示したりする。変えられなければ errno を設定して -1 を返す。
+ */
+static int wait_to_change_terminal(void) {
+    while (is_background_of_terminal()) {
+        if (must_not_stop()) {
+            errno = EIO;
+            return -1;
+        }
+        if (wzsh_stop_for_terminal(SIGTTOU) < 0) return -1;
+    }
+    return 0;
 }
 
 /*
@@ -751,7 +895,7 @@ static void disable_win32_input_mode(void) {
 }
 
 /* 自分の子が、前面のグループでまだ動いているか */
-static int has_foreground_child(void) {
+int wzsh_has_foreground_child(void) {
     int found = 0;
     wzsh_shm_lock();
     for (int i = 0; i < g_shm->procs_used && !found; i++) {
@@ -769,27 +913,15 @@ static int has_foreground_child(void) {
 void wzsh_console_reset_after_child(void) {
     if (g_ctty != WZSH_CTTY_CONSOLE || !g_shm || !g_shm->console_tio_ready || g_is_forked_child) return;
     if (!is_zle_mode(&s_cur_tio)) return;
-    if (has_foreground_child()) s_win32_input_leftover = 1;
+    if (wzsh_has_foreground_child()) s_win32_input_leftover = 1;
     else disable_win32_input_mode();
 }
 
-/*
- * ZLE の設定では、Ctrl-C も普通のキーとして入力に並び、zsh が読んだ時点でシグナルになる。行を読み終えてから
- * 設定を戻すまでに押された分は誰も読まないため、ここで取り出してシグナルにする。それより前の先行入力は捨てる。
- */
-static void take_unread_interrupt(void) {
-    if (!(s_cur_tio.c_lflag & ISIG) || s_cur_tio.c_cc[VINTR] != 0x03) return;
+/* ZLE が行を読み終えてから設定を戻すまでに押された Ctrl-C は、誰も読まない。設定を戻した後に取り出す */
+static void take_interrupt_after_zle(void) {
     HANDLE hIn = open_console(L"CONIN$");
     if (hIn == INVALID_HANDLE_VALUE) return;
-    INPUT_RECORD irs[64];
-    DWORD queued = 0;
-    if (!PeekConsoleInputW(hIn, irs, 64, &queued)) queued = 0;
-    DWORD i = find_interrupt_key(irs, queued);
-    if (i < queued) {
-        wzsh_read_console_nowait(hIn, irs, i + 1, &queued);
-        discard_local_input();
-        wzsh_post_signal_to_self(SIGINT);
-    }
+    take_unread_interrupt(hIn);
     CloseHandle(hIn);
 }
 
@@ -803,10 +935,7 @@ static int set_terminal_attributes(int fd, int optional_actions, const struct te
         pty->tio = *termios_p;
         return 0;
     }
-    if (is_background_of_terminal()) {
-        errno = EIO;
-        return -1;
-    }
+    if (wait_to_change_terminal() < 0) return -1;
     if (optional_actions == TCSAFLUSH) discard_local_input();
     if (!(termios_p->c_lflag & ICANON)) wzsh_lineedit_release(keybuf_push_byte);
     int was_zle = is_zle_mode(&s_cur_tio);
@@ -815,7 +944,7 @@ static int set_terminal_attributes(int fd, int optional_actions, const struct te
     s_zle_busy_since = 0;
     apply_console_modes_from_termios(&s_cur_tio);
     if (!(s_cur_tio.c_lflag & ICANON)) disable_win32_input_mode();
-    else if (was_zle) take_unread_interrupt();
+    else if (was_zle) take_interrupt_after_zle();
     return 0;
 }
 
@@ -922,7 +1051,7 @@ int wzsh_ioctl(int fd, unsigned long request, ...) {
             *nbytes = n > 0 ? n : 0;
             res = 0;
         } else if (g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN) {
-            *nbytes = (int)(keybuf_count() + wzsh_lineedit_readable());
+            *nbytes = count_unread_input(wzsh_fd_get_handle(fd));
             res = 0;
         } else {
             HANDLE h = wzsh_fd_get_handle(fd);

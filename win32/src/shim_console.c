@@ -96,6 +96,15 @@ static int take_headless_option(int *argc, char **argv) {
 }
 
 /*
+ * 端末に打鍵できる人がいないか。CREATE_NO_WINDOW で起動されたプロセスには、画面の無いコンソールが付く。
+ * 起動元は標準入力からコマンドを送るため、対話モードの zsh が端末から読もうとすると、いつまでも進まない。
+ * ConPTY の端末ではウィンドウが NULL にならないが、古い Windows では異なりうるため、入出力の行き先も確かめる。
+ */
+int wzsh_console_is_unattended(void) {
+    return g_fd_meta[0].type != WZSH_FD_CONSOLE_IN && g_fd_meta[1].type != WZSH_FD_CONSOLE_OUT && !GetConsoleWindow();
+}
+
+/*
  * 起動時のコンソールを用意する。標準入出力の登録と Broker の起動より前に呼ぶこと。
  * is_program が真なら、argv は setsid で実行する別のプログラムのものであり、--headless を読み取らない。
  */

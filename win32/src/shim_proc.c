@@ -1532,6 +1532,7 @@ static void __attribute__((noreturn)) run_as_exec_wrapper(const spawned_t *spawn
         if (((pending >> sig) & 1ULL) && sig != SIGCHLD) wzsh_kill((pid_t)g_my_pid, sig);
     }
 
+    wzsh_mark_job_shell(0);
     wzsh_lock_keep_for_exec();
     wzsh_close_fds_while_waiting(_wcsicmp(hdr->app_path, g_self_exe_w) == 0);
 
@@ -1596,6 +1597,11 @@ static void fill_spawn_request(wzsh_broker_req_hdr_t *hdr, const wchar_t *app) {
     }
 }
 
+static HANDLE open_null_device(void) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    return CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+}
+
 /*
  * 起動要求の中の、コンソールを指すハンドルを NUL に替える。新しいセッションからは、元の端末を使えない。
  * 閉じてある標準入出力も同じにする。空けておくと、新しい zsh が見えないコンソールを開いて使ってしまう。
@@ -1610,6 +1616,21 @@ static void replace_console_handles(wzsh_broker_req_hdr_t *hdr, HANDLE null) {
 }
 
 /*
+ * 起動要求の中の、閉じてある標準入出力 (<&- など) を NUL に替える。空けておくと、起動した zsh は端末につなぎ直してしまう。
+ * 替えたものがあれば、起動した後に閉じるハンドルを返す。
+ */
+static HANDLE fill_closed_stdio(wzsh_broker_req_hdr_t *hdr) {
+    if (hdr->h_stdin && hdr->h_stdout && hdr->h_stderr) return NULL;
+    HANDLE null = open_null_device();
+    if (null == INVALID_HANDLE_VALUE) return NULL;
+    uint64_t *std[] = { &hdr->h_stdin, &hdr->h_stdout, &hdr->h_stderr };
+    for (int i = 0; i < 3; i++) {
+        if (!*std[i]) *std[i] = (uint64_t)(uintptr_t)null;
+    }
+    return null;
+}
+
+/*
  * 自分と同じ zsh.exe を argv で起動し、端末からも今のセッションからも切り離して走らせる。
  * 失敗時は NULL と errno を返す。
  */
@@ -1619,14 +1640,12 @@ HANDLE wzsh_spawn_session(char *const argv[], DWORD *pid) {
     wzsh_env_extra_t extra = {0};
     spawned_t spawned = {0};
     uint32_t env_wchars = 0;
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     if (build_pe_cmdline(&cmdline, g_self_exe_w, argv, 1, WZSH_EXE_NATIVE) != 0 || cmdline.len >= WZSH_CMDLINE_MAX) {
         free(cmdline.buf);
         errno = E2BIG;
         return NULL;
     }
-    HANDLE null = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                              OPEN_EXISTING, 0, NULL);
+    HANDLE null = open_null_device();
     if (null == INVALID_HANDLE_VALUE) {
         wzsh_win32_err_to_errno(GetLastError());
         free(cmdline.buf);
@@ -1769,6 +1788,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     wzsh_stdio_flush_before_fork();
     wzsh_broker_req_hdr_t hdr;
     fill_spawn_request(&hdr, wexec_app);
+    HANDLE null = is_shell ? fill_closed_stdio(&hdr) : NULL;
     hdr.contained = contained;
     if (is_shell) wzsh_append_give_to_shell(&hdr, _wcsicmp(wexec_app, g_self_exe_w) == 0);
     else if (kind != WZSH_EXE_NATIVE || runs_msys_children(wexec_app)) wzsh_append_give_to_msys(&hdr);
@@ -1793,6 +1813,7 @@ static int execve_depth(const char *pathname, char *const argv[], char *const en
     }
     int failed = request_spawn(&hdr, cmdline.buf, env_blk, &spawned);
     int saved_errno = errno;
+    if (null) CloseHandle(null);
     free(cmdline.buf);
     free(env_blk);
     if (hFeed) CloseHandle(hFeedRead);
@@ -1917,7 +1938,7 @@ pid_t wzsh_waitpid(pid_t pid, int *status, int options) {
             }
         }
         WaitForMultipleObjects(wcnt, waits, FALSE, 25);
-        if (wzsh_peek_console_ctrl_z()) {
+        if (wzsh_send_terminal_key_signal()) {
             continue;
         }
         if (wzsh_check_signals() > 0) {
@@ -1962,7 +1983,10 @@ int wzsh_setpgid(pid_t pid, pid_t pgid) {
     if (g_shm) {
         wzsh_shm_lock();
         wzsh_proc_slot_t *slot = wzsh_shm_find_proc(tpid);
-        if (slot) slot->pgid = tpgid;
+        if (slot) {
+            if (tpid == g_my_pid && !g_is_forked_child && slot->pgid != tpgid) slot->left_pgid = slot->pgid;
+            slot->pgid = tpgid;
+        }
         wzsh_shm_unlock();
         if (!slot) {
             errno = ESRCH;

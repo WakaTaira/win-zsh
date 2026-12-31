@@ -141,6 +141,8 @@ static BOOL handle_termination(DWORD ctrl_type) {
         wzsh_hangup_forward(ctrl_type, g_my_pgid);
         take_hangup(wzsh_hangup_signal(ctrl_type, g_my_slot));
         if (g_my_slot && g_my_slot->awaits_session) return TRUE;
+        /* 止まったままではシグナルを処理できず、端末が閉じるのを数秒待たせる。Unix の端末も、HUP に続けて CONT を送る */
+        if (g_my_slot && g_my_slot->state == WZSH_PROC_STOPPED) wzsh_signal_session_process(g_my_pid, SIGCONT);
         wzsh_notify_pid_event(g_my_pid);
         wzsh_interrupt_pipe_write(g_my_pid);
     }
@@ -310,6 +312,15 @@ static void run_handler(int sig) {
     s_blocked_mask = saved_mask;
 }
 
+/* 前回 wzsh_take_handled_signals() を呼んだ後に、登録ハンドラを実行したシグナル */
+static uint64_t s_handled_sigs;
+
+uint64_t wzsh_take_handled_signals(void) {
+    uint64_t handled = s_handled_sigs;
+    s_handled_sigs = 0;
+    return handled;
+}
+
 /* 取り出したシグナルを配送する。登録ハンドラを実行したら 1 を返す */
 static int dispatch_signal(int sig) {
     wzsh_sighandler_t fn = s_actions[sig].sa_handler;
@@ -321,6 +332,7 @@ static int dispatch_signal(int sig) {
     }
     if (fn == SIG_IGN) return 0;
     run_handler(sig);
+    s_handled_sigs |= SIGBIT(sig);
     return 1;
 }
 
@@ -462,57 +474,72 @@ int wzsh_sigpending(sigset_t *set) {
     return 0;
 }
 
+/* 入力の記録が、端末の設定でシグナルを送るキーであれば、そのシグナルを返す。違えば 0 を返す */
+static int signal_for_record(const INPUT_RECORD *ir) {
+    if (!wzsh_is_character_event(ir)) return 0;
+    WCHAR ch = ir->Event.KeyEvent.uChar.UnicodeChar;
+    if (ch == _POSIX_VDISABLE) return 0;
+    if (ch == g_shm->console_tio.c_cc[VSUSP]) return SIGTSTP;
+    return ch == g_shm->console_tio.c_cc[VQUIT] ? SIGQUIT : 0;
+}
+
+/* 並んだ記録のうち、シグナルを送る最初のキーの位置を返し、*sig へそのシグナルを書く。無ければ count を返す */
+static DWORD find_signal_key(const INPUT_RECORD *irs, DWORD count, int *sig) {
+    *sig = 0;
+    for (DWORD i = 0; i < count; i++) {
+        if ((*sig = signal_for_record(&irs[i])) != 0) return i;
+    }
+    return count;
+}
+
+/* 端末のキーを、自分がシグナルにしてよいか。前面のグループに自分の子がいて、その中で別のシェルが動いていない場合に限る */
+static int handles_terminal_keys(void) {
+    return wzsh_has_foreground_child() && !wzsh_foreground_runs_job_shell();
+}
+
 /*
- * フォアグラウンドジョブ実行中に CONIN$ (非 raw モード時のみ) から Ctrl-Z を検知し、
- * UNIX TTY 行規律の VSUSP 同様に SIGTSTP をプロセスグループへ送出する。
+ * シグナルを送るキーを、それより前の入力ごと取り出し、そのシグナルを返す。無ければ何も取り出さずに 0 を返す。
+ * 前面のプログラムが読まない文字やフォーカスの通知が前に残っていることがあるため、並んでいる分をすべて調べる。
+ * 入れ子の zsh も同じキーを見ているため、覗いた記録ではなく、実際に取り出した記録で判断する。
  */
-int wzsh_peek_console_ctrl_z(void) {
-    if (!g_shm || g_shm->console_owner_pid == 0 || g_ctty != WZSH_CTTY_CONSOLE) return 0;
-    if (g_shm->console_tio_ready && g_shm->console_tio.c_cc[VSUSP] == _POSIX_VDISABLE) return 0;
+static int take_signal_key(HANDLE hIn) {
+    DWORD queued = 0, got = 0;
+    if (!GetNumberOfConsoleInputEvents(hIn, &queued) || queued == 0) return 0;
+    INPUT_RECORD *irs = (INPUT_RECORD *)malloc(queued * sizeof(INPUT_RECORD));
+    if (!irs) return 0;
+    int sig = 0;
+    if (PeekConsoleInputW(hIn, irs, queued, &got)) {
+        DWORD at = find_signal_key(irs, got, &sig);
+        if (sig && (!handles_terminal_keys() || !wzsh_read_console_nowait(hIn, irs, at + 1, &got))) sig = 0;
+        if (sig) {
+            find_signal_key(irs, got, &sig);
+            /* 他の zsh が先にキーを取り出していた。代わりに取り出した、後ろの入力を戻す */
+            if (!sig && got) wzsh_prepend_console_input(irs, got);
+        }
+    }
+    free(irs);
+    return sig;
+}
+
+/*
+ * 前面のジョブを待つ間に呼ぶ。コンソールは Ctrl-Z と Ctrl-\ をシグナルにしないため、端末の行規律に代わって入力から探し、
+ * 前面のグループへ SIGTSTP と SIGQUIT を送る。送れば 1 を返す。
+ */
+int wzsh_send_terminal_key_signal(void) {
+    if (!g_shm || g_shm->console_owner_pid == 0 || g_ctty != WZSH_CTTY_CONSOLE || !g_shm->console_tio_ready) return 0;
     DWORD fg = g_shm->fg_pgid;
     if (fg == 0 || fg == g_my_pgid) return 0;
 
     HANDLE hConIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (hConIn == INVALID_HANDLE_VALUE) return 0;
-
     DWORD mode = 0;
-    if (!GetConsoleMode(hConIn, &mode) || !(mode & ENABLE_PROCESSED_INPUT)) {
-        /* vim 等の raw モード TUI アプリ実行中は入力を一切覗かない */
-        CloseHandle(hConIn);
-        return 0;
-    }
-
-    INPUT_RECORD ir;
-    DWORD peeked = 0;
-    int triggered = 0;
-    while (PeekConsoleInputW(hConIn, &ir, 1, &peeked) && peeked > 0) {
-        if (ir.EventType == KEY_EVENT && ir.Event.KeyEvent.bKeyDown) {
-            WORD vk = ir.Event.KeyEvent.wVirtualKeyCode;
-            WCHAR ch = ir.Event.KeyEvent.uChar.UnicodeChar;
-            DWORD ks = ir.Event.KeyEvent.dwControlKeyState;
-            BOOL ctrl = (ks & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
-            if (ch == 0x1A || (ctrl && vk == 'Z')) {
-                wzsh_read_console_nowait(hConIn, &ir, 1, &peeked);
-                triggered = 1;
-                break;
-            }
-        }
-        /* Ctrl-Z 以外の通常キー入力は子プロセスのため残す（モディファイア押下単体イベントのみ消費） */
-        if (ir.EventType == KEY_EVENT &&
-            (ir.Event.KeyEvent.wVirtualKeyCode == VK_CONTROL || !ir.Event.KeyEvent.bKeyDown)) {
-            wzsh_read_console_nowait(hConIn, &ir, 1, &peeked);
-            continue;
-        }
-        break;
-    }
+    /* vim のように、キーを自分で処理するプログラムの実行中は、入力に触れない */
+    int cooked = GetConsoleMode(hConIn, &mode) && (mode & ENABLE_PROCESSED_INPUT);
+    int sig = cooked ? take_signal_key(hConIn) : 0;
     CloseHandle(hConIn);
-
-    if (triggered) {
-        wzsh_killpg((pid_t)fg, SIGTSTP);
-        return 1;
-    }
-    return 0;
+    if (sig) wzsh_killpg((pid_t)fg, sig);
+    return sig != 0;
 }
 
 /*
@@ -532,7 +559,7 @@ int wzsh_sigsuspend(const sigset_t *mask) {
     ULONGLONG wait_start = GetTickCount64();
     for (;;) {
         wzsh_console_note_wait(wait_start);
-        wzsh_peek_console_ctrl_z();
+        wzsh_send_terminal_key_signal();
         if (s_handler_runs != runs || check_one_signal() > 0) {
             break;
         }
@@ -916,7 +943,60 @@ static int kill_group(pid_t pgrp, int sig) {
     return wzsh_relay_killpg((DWORD)pgrp, sig);
 }
 
+/* 止まったグループを再開させる者 */
+typedef enum {
+    RESUMER_NONE = 0,
+    RESUMER_SCRIPT,     /* ジョブ制御で前面を移さない親。親のジョブは再開させられるが、このグループは対象にならない */
+    RESUMER_SHELL       /* fg や bg で再開させるシェル */
+} resumer_t;
+
+/* 再開させられるのは、グループの外で生きている親だけである。自分で作ったグループ (left_pgid) は、シェルも知らない */
+static resumer_t find_resumer(DWORD pgid) {
+    resumer_t found = RESUMER_NONE;
+    wzsh_shm_lock();
+    for (int i = 0; i < g_shm->procs_used && found != RESUMER_SHELL; i++) {
+        const wzsh_proc_slot_t *s = &g_shm->procs[i];
+        if (!wzsh_slot_is_alive(s) || s->pgid != pgid || s->ppid <= 1) continue;
+        const wzsh_proc_slot_t *parent = wzsh_shm_find_proc(s->ppid);
+        if (!parent || !wzsh_slot_is_alive(parent) || parent->pgid == pgid) continue;
+        found = parent->pgid == g_shm->shell_pgid && !s->left_pgid ? RESUMER_SHELL : RESUMER_SCRIPT;
+    }
+    wzsh_shm_unlock();
+    return found;
+}
+
+/* 止まらずに少し待つ。届いたシグナルの trap が動いた場合と、端末が閉じられた場合は、errno を設定して -1 を返す */
+static int pause_for_terminal(void) {
+    enum { RECHECK_MS = 50 };
+    WaitForSingleObject(g_my_sig_event, RECHECK_MS);
+    int trapped = wzsh_check_signals() > 0;
+    if (!trapped && !g_shm->console_closing) return 0;
+    errno = trapped ? EINTR : EIO;
+    return -1;
+}
+
+/*
+ * 背景から端末を使おうとしたときに呼び、Unix の端末と同じく、自分のグループへ sig (SIGTTIN か SIGTTOU) を送って止まる。
+ * 再開した後に 0 を返す。止まれない場合と trap が動いた場合は、errno を設定して -1 を返す。
+ * 止まっても再開の対象にならないグループでは、止まる代わりに少し待って 0 を返す。親のジョブが fg で前面へ戻れば続けられる。
+ */
+int wzsh_stop_for_terminal(int sig) {
+    wzsh_sighandler_t action = s_actions[sig].sa_handler;
+    resumer_t resumer = find_resumer((DWORD)wzsh_getpgrp());
+    if (action == SIG_IGN || (s_blocked_mask & SIGBIT(sig)) || resumer == RESUMER_NONE) {
+        errno = EIO;
+        return -1;
+    }
+    if (resumer == RESUMER_SCRIPT) return pause_for_terminal();
+    wzsh_killpg(wzsh_getpgrp(), sig);
+    if (action == SIG_DFL) return 0;
+    errno = EINTR;
+    return -1;
+}
+
 int wzsh_killpg(pid_t pgrp, int sig) {
+    /* 本家の suspend は、ジョブ制御をしないシェルでは 0 を渡す。Linux では自分のグループを指す */
+    if (pgrp == 0) pgrp = wzsh_getpgrp();
     int rc = kill_group(pgrp, sig);
     if (g_trace_enabled) trace_kill(-pgrp, sig, rc);
     return rc;

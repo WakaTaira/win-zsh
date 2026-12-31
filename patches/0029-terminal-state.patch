@@ -1,0 +1,41 @@
+0029-terminal-state
+
+台本の中の zftp が、端末の設定を読まずにパスワードの入力へ進む問題を直す。
+ウィンドウの無いコンソールで起動したときは、標準入力が端末でなければ行編集を使わない。
+
+  Src/Modules/zftp.c  +3 -0
+  Src/init.c  +7 -1
+
+diff --git a/Src/Modules/zftp.c b/Src/Modules/zftp.c
+index 22b55c0d0..2338f4983 100644
+--- a/Src/Modules/zftp.c
++++ b/Src/Modules/zftp.c
+@@ -2019,6 +2019,9 @@ zfgetinfo(char *prompt, int noecho)
+ 	     */
+ 	    struct ttyinfo ti;
+ 
++	    /* as in bin_read(): a script hasn't got the tty state yet */
++	    if (unset(INTERACTIVE))
++		gettyinfo(&shttyinfo);
+ 	    ti = shttyinfo;
+ #ifdef HAS_TIO
+ 	    ti.tio.c_lflag &= ~ECHO;
+diff --git a/Src/init.c b/Src/init.c
+index 7411da80d..d1a45f796 100644
+--- a/Src/init.c
++++ b/Src/init.c
+@@ -282,7 +282,13 @@ parseargs(char *zsh_name, char **argv, char **runscript, char **cmdptr,
+      * USEZLE may also become unset in init_io() if the shell is not
+      * interactive or the terminal cannot be re-opened read/write.
+      */
+-    if (opts[SHINSTDIN])
++    if (opts[SHINSTDIN]
++#ifdef _WIN32
++	/* nobody can type on a console without a window */
++	|| (opts[INTERACTIVE] && !*argv && !*cmdptr &&
++	    wzsh_console_is_unattended())
++#endif
++	)
+ 	opts[USEZLE] = (opts[USEZLE] && isatty(0));
+ 
+     paramlist = znewlinklist();

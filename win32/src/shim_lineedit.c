@@ -66,7 +66,8 @@ static int append_bytes(bytes_t *b, const char *data, size_t n) {
     return 0;
 }
 
-static size_t encode_utf8(uint32_t cp, char out[4]) {
+/* UTF-8 で書き、長さを返す */
+size_t wzsh_encode_utf8(uint32_t cp, char out[4]) {
     static const unsigned char lead[5] = { 0, 0, 0xC0, 0xE0, 0xF0 };
     if (cp < 0x80) {
         out[0] = (char)cp;
@@ -154,7 +155,7 @@ static void draw_cell(const cell_t *cell) {
         emit(text + 1, 1);
     } else {
         s_pos = step_cell(before, cell);
-        emit(text, encode_utf8(cell->cp, text));
+        emit(text, wzsh_encode_utf8(cell->cp, text));
     }
     settle_wrap(before, s_pos);
 }
@@ -185,7 +186,7 @@ static void redraw_from(size_t index) {
 static int measure_width(uint32_t cp) {
     char text[4];
     if (s_pos.col + 2 >= s_columns) return guess_width(cp);
-    emit(text, encode_utf8(cp, text));
+    emit(text, wzsh_encode_utf8(cp, text));
     int width = query_column() - s_pos.col;
     if (width < 0 || width > 2) width = guess_width(cp);
     if (width) {
@@ -261,9 +262,8 @@ static size_t word_start(void) {
 /* 行を確定し、読み出せるようにする。newline が偽なら改行を付けない (^D による確定) */
 static void finish_line(int newline, const struct termios *tio) {
     char text[4];
-    /* Windows の作法に合わせ、^Z で始まる行も入力の終わりとする */
-    if (s_len == 0 ? !newline : s_line[0].cp == 0x1A) s_eof = 1;
-    for (size_t i = 0; i < s_len && !s_eof; i++) append_bytes(&s_done, text, encode_utf8(s_line[i].cp, text));
+    if (s_len == 0 && !newline) s_eof = 1;
+    for (size_t i = 0; i < s_len && !s_eof; i++) append_bytes(&s_done, text, wzsh_encode_utf8(s_line[i].cp, text));
     if (newline && !s_eof) append_bytes(&s_done, "\n", 1);
     if (newline && (s_echo || (tio->c_lflag & ECHONL))) {
         if (s_echo) move_cursor(position_of(s_len));
@@ -276,10 +276,24 @@ static int is_cc(const struct termios *tio, uint32_t cp, int which) {
     return cp != _POSIX_VDISABLE && cp == tio->c_cc[which];
 }
 
-/* Ctrl-Z で止めてよいか。再開させるシェルのいない、最上位の zsh のグループは止めない */
+/* Ctrl-Z で前面のジョブを止めてよいか。再開させるシェルのいない、最上位の zsh のグループは止めない */
 static int can_suspend_job(void) {
-    if (!g_shm || g_shm->fg_pgid == 0 || g_shm->fg_pgid != g_my_pgid || g_my_pgid == g_shm->root_pid) return 0;
+    if (!g_shm || g_shm->fg_pgid == 0 || g_shm->fg_pgid == g_shm->root_pid) return 0;
+    if (g_shm->fg_pgid != g_my_pgid && !wzsh_is_part_of_foreground_job()) return 0;
     return !g_my_slot || !((g_my_slot->ignored_sigs >> SIGTSTP) & 1ULL);
+}
+
+/* 打ちかけの行を捨てる。止めてよいグループなら、続けて自分ごと止める */
+static void input_suspend_key(void) {
+    if (!can_suspend_job()) {
+        s_cur = s_len;
+        erase_range(0, s_len);
+        return;
+    }
+    s_len = s_cur = 0;
+    /* 自分も止まるため、捨てた文字の表示を再開後へ持ち越さない */
+    flush_output();
+    wzsh_killpg((pid_t)g_shm->fg_pgid, SIGTSTP);
 }
 
 /* 1 文字の入力を処理する */
@@ -307,11 +321,13 @@ static void input_char(uint32_t cp, const struct termios *tio) {
     } else if ((tio->c_lflag & ISIG) && is_cc(tio, cp, VINTR)) {
         s_len = s_cur = 0;
         wzsh_post_signal_to_self(SIGINT);
-    } else if ((tio->c_lflag & ISIG) && is_cc(tio, cp, VSUSP) && can_suspend_job()) {
+    } else if ((tio->c_lflag & ISIG) && is_cc(tio, cp, VSUSP)) {
+        input_suspend_key();
+    } else if ((tio->c_lflag & ISIG) && is_cc(tio, cp, VQUIT)) {
         s_len = s_cur = 0;
-        /* 自分も止まるため、捨てた文字の表示を再開後へ持ち越さない */
+        /* 自分も終わりうるため、溜めた表示を先に出す */
         flush_output();
-        wzsh_killpg((pid_t)g_shm->fg_pgid, SIGTSTP);
+        wzsh_killpg(wzsh_getpgrp(), SIGQUIT);
     } else {
         insert_char(cp);
     }
@@ -332,7 +348,7 @@ static void input_special_key(WORD vk) {
 /* 打鍵 1 回分を処理する */
 static void input_key(const KEY_EVENT_RECORD *key, const struct termios *tio) {
     WCHAR wc = key->uChar.UnicodeChar;
-    if (wc == 0) {
+    if (wc == 0 && !wzsh_is_nul_key(key)) {
         input_special_key(key->wVirtualKeyCode);
     } else if (key->wVirtualKeyCode == VK_ESCAPE && !s_literal) {
         /* Windows の行編集と同じく、入力した行を取り消す */
@@ -470,7 +486,7 @@ void wzsh_lineedit_release(void (*sink)(unsigned char)) {
     char text[4];
     for (; s_done_pos < s_done.len; s_done_pos++) sink((unsigned char)s_done.data[s_done_pos]);
     for (size_t i = 0; i < s_len; i++) {
-        size_t n = encode_utf8(s_line[i].cp, text);
+        size_t n = wzsh_encode_utf8(s_line[i].cp, text);
         for (size_t k = 0; k < n; k++) sink((unsigned char)text[k]);
     }
     wzsh_lineedit_discard();

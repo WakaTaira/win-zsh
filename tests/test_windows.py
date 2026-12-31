@@ -68,10 +68,11 @@ SHOW_ARGS = "import json,sys;sys.stdout.write(json.dumps(sys.argv[1:]))"
 
 
 def zsh(
-    exe: Path, *args: str, timeout: float = 30, **env: str
+    exe: Path, *args: str, timeout: float = 30, stdin: str | None = None, **env: str
 ) -> subprocess.CompletedProcess:
     return subprocess.run(
         [str(exe), *args],
+        input=stdin,
         env=os.environ | {"PY": Path(sys.executable).as_posix()} | env,
         capture_output=True,
         text=True,
@@ -2950,10 +2951,61 @@ def test_build_scripts(exe: Path) -> None:
         run_part(part, exe)
 
 
-def zsh_stdin(exe: Path, lines: str) -> subprocess.CompletedProcess:
-    """対話モードの zsh に、標準入力から行を渡す。端末から読まないよう、行編集を無効にする。"""
+def test_terminfo_of_dumb_terminal(exe: Path) -> None:
+    """TERM=dumb では、使えない項目が "no" という値にならず、無い項目として扱われること。"""
+    script = """zmodload zsh/terminfo
+print $+terminfo[smkx]:$terminfo[kcuu1]:$+terminfo[kLFT5]:$+terminfo[zzz]:$terminfo[am]:$terminfo[bw]
+print ${(V)terminfo[cr]}${(V)terminfo[bel]}; echoti smkx 2>/dev/null; print $?"""
+    done = zsh(exe, "-fc", script, TERM="dumb")
+    check(done.stdout, "0::0:0:yes:no\n^M^G\n1\n")
+
+
+def test_terminfo_values(exe: Path) -> None:
+    """修飾キー付きのキーや罫線などの項目が、ncurses の xterm-256color と同じ値になること。"""
+    expected = {
+        "kLFT5": "^[[1;5D",
+        "kDC3": "^[[3;3~",
+        "kRIT": "^[[1;2C",
+        "kHOM": "^[[1;2H",
+        "kf13": "^[[1;2P",
+        "kf32": "^[[19;5~",
+        "kf63": "^[[1;4R",
+        "smacs": "^[(0",
+        "sgr0": "^[(B^[[m",
+        "rmam": "^[[?7l",
+        "Se": "^[[2 q",
+        "kLFT8": "",
+        "kf64": "",
+    }
+    script = """zmodload zsh/terminfo zsh/termcap; for k; do print -r -- ${(V)terminfo[$k]}; done
+print ${(V)termcap[me]} ${(V)termcap[#4]} ${${(k)terminfo}[(I)kLFT5]}
+for a in '0 1 0 0 0 1' '1' '0 0 1 0 0 0 0 0 1'; do print -r -- ${(V)"$(echoti sgr $=a)"}; done
+print -r -- ${(V)"$(echoti rep 65 5)"}"""
+    done = zsh(exe, "-fc", script, "zsh", *expected, TERM="xterm-256color")
+    lines = done.stdout.splitlines()
+    check(dict(zip(expected, lines)), expected)
+    sgr = ["^[(B^[[0;1;4m", "^[(B^[[0;7m", "^[(0^[[0;7m"]
+    check(lines[len(expected) :], ["^[[m ^[[1;2D 0", *sgr, "A^[[4b"])
+
+
+def test_select_from_pipe(exe: Path) -> None:
+    """パイプから読む select が、入力を待つ間に届いた TERM ですぐに終わり、残りの入力も失わないこと。"""
+    script = """print 'q\n2' | { select x in a b; do print -r -- "[$REPLY]"; break; done 2>/dev/null; read y; print $y }
+zsh -fc 'select x in a b; do :; done' < <(sleep 20) 2>/dev/null & sleep 1; kill -TERM $!; wait $!; print $? $((SECONDS < 10))"""
+    done = zsh(exe, "-fc", script, PATH=f"{exe.parent}{os.pathsep}{os.environ['PATH']}")
+    check(done.stdout.split(), ["[q]", "2", "143", "1"])
+
+
+def test_interactive_shell_on_hidden_console(exe: Path) -> None:
+    """画面を出さずに起動した対話モードの zsh が、標準入力からコマンドを読むこと。ジョブ制御は残ること。"""
+    done = zsh_stdin(exe, "echo hi\necho $options[monitor]\nexit 5\n", "-fi")
+    check((done.stdout, done.returncode), ("hi\non\n", 5))
+
+
+def zsh_stdin(exe: Path, lines: str, *options: str) -> subprocess.CompletedProcess:
+    """対話モードの zsh に、標準入力から行を渡す。options を省けば、端末から読まないよう行編集を無効にする。"""
     return subprocess.run(
-        [str(exe), "-fi", "+Z"],
+        [str(exe), *(options or ("-fi", "+Z"))],
         input=lines,
         capture_output=True,
         text=True,

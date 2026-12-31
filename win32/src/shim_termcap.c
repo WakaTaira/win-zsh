@@ -23,7 +23,7 @@ typedef struct {
 } cap_bool_t;
 
 typedef struct {
-    const char *tcap;
+    const char *tcap;           /* 対応する termcap の名前が無ければ NULL */
     const char *tinfo;
     const char *seq;
 } cap_str_t;
@@ -34,6 +34,8 @@ static const cap_bool_t s_bools[] = {
     { "mi", "mir" },
     { "ms", "msgr" },
     { "NP", "npc" },
+    { "km", "km" },
+    { "5i", "mc5i" },
     { "ut", "bce" },
     { "cc", "ccc" },
     { NULL, NULL }
@@ -94,9 +96,25 @@ static const cap_str_t s_strs[] = {
     { "cs", "csr",   "\x1b[%i%p1%d;%p2%dr" },
     { "sf", "ind",   "\n" },
     { "sr", "ri",    "\x1bM" },
+    { "SF", "indn",  "\x1b[%p1%dS" },
+    { "SR", "rin",   "\x1b[%p1%dT" },
+    { "ec", "ech",   "\x1b[%p1%dX" },
+    { "rp", "rep",   "%p1%c\x1b[%p2%{1}%-%db" },
+    { "bt", "cbt",   "\x1b[Z" },
+    { "st", "hts",   "\x1bH" },
+    { "ct", "tbc",   "\x1b[3g" },
+    { "SA", "smam",  "\x1b[?7h" },
+    { "RA", "rmam",  "\x1b[?7l" },
+    { NULL, "E3",    "\x1b[3J" },
 
     /* 文字属性・256色制御 */
-    { "me", "sgr0",  "\x1b[m" },
+    { "me", NULL,    "\x1b[m" },
+    /* ncurses と同じく、terminfo の側だけは罫線の文字集合も元へ戻す */
+    { NULL, "sgr0",  "\x1b(B\x1b[m" },
+    { "sa", "sgr",   "%?%p9%t\x1b(0%e\x1b(B%;\x1b[0%?%p6%t;1%;%?%p5%t;2%;%?%p2%t;4%;%?%p1%p3%|%t;7%;%?%p4%t;5%;%?%p7%t;8%;m" },
+    { "as", "smacs", "\x1b(0" },
+    { "ae", "rmacs", "\x1b(B" },
+    { "ac", "acsc",  "``aaffggiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz{{||}}~~" },
     { "md", "bold",  "\x1b[1m" },
     { "mh", "dim",   "\x1b[2m" },
     { "ZH", "sitm",  "\x1b[3m" },
@@ -108,6 +126,8 @@ static const cap_str_t s_strs[] = {
     { "so", "smso",  "\x1b[7m" },
     { "se", "rmso",  "\x1b[27m" },
     { "mk", "invis", "\x1b[8m" },
+    { NULL, "smxx",  "\x1b[9m" },
+    { NULL, "rmxx",  "\x1b[29m" },
     { "AF", "setaf", "\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m" },
     { "AB", "setab", "\x1b[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48;5;%p1%d%;m" },
     { "op", "op",    "\x1b[39;49m" },
@@ -116,6 +136,8 @@ static const cap_str_t s_strs[] = {
     { "vi", "civis", "\x1b[?25l" },
     { "ve", "cnorm", "\x1b[?12l\x1b[?25h" },
     { "vs", "cvvis", "\x1b[?12;25h" },
+    { NULL, "Ss",    "\x1b[%p1%d q" },
+    { NULL, "Se",    "\x1b[2 q" },
     { "ti", "smcup", "\x1b[?1049h" },
     { "te", "rmcup", "\x1b[?1049l" },
     { "ks", "smkx",  "\x1b[?1h\x1b=" },
@@ -149,12 +171,36 @@ static const cap_str_t s_strs[] = {
     { "k;", "kf10",  "\x1b[21~" },
     { "F1", "kf11",  "\x1b[23~" },
     { "F2", "kf12",  "\x1b[24~" },
+    { "@8", "kent",  "\x1bOM" },
+    { "kR", "kri",   "\x1b[1;2A" },
+    { "kF", "kind",  "\x1b[1;2B" },
+    { NULL, "kUP",   "\x1b[1;2A" },
+    { NULL, "kDN",   "\x1b[1;2B" },
+    { "#4", "kLFT",  "\x1b[1;2D" },
+    { "%i", "kRIT",  "\x1b[1;2C" },
+    { "#2", "kHOM",  "\x1b[1;2H" },
+    { "*7", "kEND",  "\x1b[1;2F" },
+    { "#3", "kIC",   "\x1b[2;2~" },
+    { "*4", "kDC",   "\x1b[3;2~" },
+    { "%e", "kPRV",  "\x1b[5;2~" },
+    { "%c", "kNXT",  "\x1b[6;2~" },
     { NULL, NULL,    NULL }
 };
 
-/* zsh/terminfo & zsh/termcap 連想配列構築用の公開配列 */
-char *boolnames[] = { "am", "xenl", "mir", "msgr", "npc", "bce", "ccc", NULL };
-char *boolcodes[] = { "am", "xn",   "mi",  "ms",   "NP",  "ut",  "cc",  NULL };
+/*
+ * zsh/terminfo & zsh/termcap 連想配列構築用の公開配列。names と codes は同じ順に並べる。
+ * kLFT5 などの拡張名は、ncurses と同じく一覧に含めず、名前を指定されたときだけ返す。
+ */
+char *boolnames[] = {
+    "bw","am","xsb","xhp","xenl","eo","gn","hc","km","hs","in","da","db","mir","msgr","os","eslok","xt","hz","ul","xon",
+    "nxon","mc5i","chts","nrrmc","npc","ndscr","ccc","bce","hls","xhpa","crxm","daisy","xvpa","sam","cpix","lpix",
+    NULL
+};
+char *boolcodes[] = {
+    "bw","am","xb","xs","xn","eo","gn","hc","km","hs","in","da","db","mi","ms","os","es","xt","hz","ul","xo",
+    "nx","5i","HC","NR","NP","ND","cc","ut","hl","YA","YB","YC","YD","YE","YF","YG",
+    NULL
+};
 char *numnames[]  = { "colors", "pairs", "it", NULL };
 char *numcodes[]  = { "Co",     "pa",    "it", NULL };
 char *strnames[]  = {
@@ -164,6 +210,11 @@ char *strnames[]  = {
     "civis","cnorm","cvvis","smcup","rmcup","smkx","rmkx","bel","ht",
     "kcuu1","kcud1","kcuf1","kcub1","khome","kend","kich1","kdch1","kpp","knp","kbs","kcbt",
     "kf1","kf2","kf3","kf4","kf5","kf6","kf7","kf8","kf9","kf10","kf11","kf12",
+    "kf13","kf14","kf15","kf16","kf17","kf18","kf19","kf20","kf21","kf22","kf23","kf24","kf25","kf26","kf27","kf28","kf29",
+    "kf30","kf31","kf32","kf33","kf34","kf35","kf36","kf37","kf38","kf39","kf40","kf41","kf42","kf43","kf44","kf45","kf46",
+    "kf47","kf48","kf49","kf50","kf51","kf52","kf53","kf54","kf55","kf56","kf57","kf58","kf59","kf60","kf61","kf62","kf63",
+    "indn","rin","ech","rep","cbt","hts","tbc","smam","rmam","sgr","smacs","rmacs","acsc",
+    "kent","kri","kind","kLFT","kRIT","kHOM","kEND","kIC","kDC","kPRV","kNXT",
     NULL
 };
 char *strcodes[]  = {
@@ -173,6 +224,11 @@ char *strcodes[]  = {
     "vi","ve","vs","ti","te","ks","ke","bl","ta",
     "ku","kd","kr","kl","kh","@7","kI","kD","kP","kN","kb","kB",
     "k1","k2","k3","k4","k5","k6","k7","k8","k9","k;","F1","F2",
+    "F3","F4","F5","F6","F7","F8","F9","FA","FB","FC","FD","FE","FF","FG","FH","FI","FJ",
+    "FK","FL","FM","FN","FO","FP","FQ","FR","FS","FT","FU","FV","FW","FX","FY","FZ","Fa",
+    "Fb","Fc","Fd","Fe","Ff","Fg","Fh","Fi","Fj","Fk","Fl","Fm","Fn","Fo","Fp","Fq","Fr",
+    "SF","SR","ec","rp","bt","st","ct","SA","RA","sa","as","ae","ac",
+    "@8","kR","kF","#4","%i","#2","*7","#3","*4","%e","%c",
     NULL
 };
 
@@ -239,11 +295,11 @@ int tgetflag(char *id) {
 
 int tigetflag(char *capname) {
     if (!capname) return -1;
-    if (s_is_dumb) return (strcmp(capname, "am") == 0) ? 1 : 0;
     for (int i = 0; s_bools[i].tinfo; i++) {
-        if (strcmp(s_bools[i].tinfo, capname) == 0) return 1;
+        /* dumb 端末が持つのは am だけである */
+        if (strcmp(s_bools[i].tinfo, capname) == 0) return !s_is_dumb || strcmp(capname, "am") == 0;
     }
-    /* 真偽値でない名前には -1 を返す規約。0 を返すと echoti が文字列型の能力まで "no" と表示してしまう */
+    /* 真偽値でない名前には -1 を返す規約。0 を返すと、$terminfo が文字列型の能力まで "no" という値にしてしまう */
     for (int i = 0; boolnames[i]; i++) {
         if (strcmp(boolnames[i], capname) == 0) return 0;
     }
@@ -285,42 +341,108 @@ int tigetnum(char *capname) {
     return -1;
 }
 
-char *tgetstr(char *id, char **area) {
-    if (!id || !*id) return NULL;
-    if (s_is_dumb) {
-        if (strcmp(id, "cr") == 0 || strcmp(id, "do") == 0 || strcmp(id, "bl") == 0) {
-            /* dumb 端末でも最低限の改行・ベルのみ許可 */
-        } else {
-            return NULL;
-        }
-    }
-    for (int i = 0; s_strs[i].tcap; i++) {
-        if (strcmp(s_strs[i].tcap, id) == 0) {
-            const char *val = s_strs[i].seq;
-            if (area && *area) {
-                size_t len = strlen(val) + 1;
-                memcpy(*area, val, len);
-                char *ret = *area;
-                *area += len;
-                return ret;
-            }
-            return (char *)val;
-        }
+/* 修飾キーを添えて押した特殊キーの列。number が 0 のものは、最後の文字 final で見分ける */
+static char *format_modified_key(int number, int modifier, char final) {
+    static char seq[16];
+    snprintf(seq, sizeof(seq), "\x1b[%d;%d%c", number ? number : 1, modifier, final);
+    return seq;
+}
+
+/* kLFT5 や kDC3 のように、修飾キーの番号 (3 から 7) が付いた拡張名の列を返す */
+static char *find_modified_key(const char *capname) {
+    static const struct { const char *name; int number; char final; } keys[] = {
+        { "kUP", 0, 'A' }, { "kDN", 0, 'B' }, { "kRIT", 0, 'C' }, { "kLFT", 0, 'D' }, { "kEND", 0, 'F' },
+        { "kHOM", 0, 'H' }, { "kIC", 2, '~' }, { "kDC", 3, '~' }, { "kPRV", 5, '~' }, { "kNXT", 6, '~' },
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        size_t n = strlen(keys[i].name);
+        if (strncmp(capname, keys[i].name, n) != 0 || capname[n] < '3' || capname[n] > '7' || capname[n + 1]) continue;
+        return format_modified_key(keys[i].number, capname[n] - '0', keys[i].final);
     }
     return NULL;
+}
+
+/* kf13 から kf63 は、F1 から F12 を修飾キーと共に押したものである */
+static char *find_modified_function_key(const char *capname) {
+    static const int numbers[12] = { 0, 0, 0, 0, 15, 17, 18, 19, 20, 21, 23, 24 };
+    static const int modifiers[] = { 2, 5, 6, 3, 4 };
+    char *end;
+    if (strncmp(capname, "kf", 2) != 0 || !isdigit((unsigned char)capname[2])) return NULL;
+    long n = strtol(capname + 2, &end, 10);
+    if (*end || n < 13 || n > 63) return NULL;
+    int key = (int)(n - 1) % 12;
+    return format_modified_key(numbers[key], modifiers[(n - 13) / 12], key < 4 ? (char)('P' + key) : '~');
+}
+
+/* dumb 端末で使える文字列か。改行とベルなど、最低限のものに限る */
+static int is_dumb_string(const char *tinfo) {
+    static const char *const names[] = { "cr", "cud1", "ind", "bel" };
+    for (size_t i = 0; tinfo && i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(names[i], tinfo) == 0) return 1;
+    }
+    return 0;
 }
 
 char *tigetstr(char *capname) {
-    if (!capname || s_is_dumb) return NULL;
-    for (int i = 0; s_strs[i].tinfo; i++) {
-        if (strcmp(s_strs[i].tinfo, capname) == 0) {
-            return (char *)s_strs[i].seq;
-        }
+    if (!capname || (s_is_dumb && !is_dumb_string(capname))) return NULL;
+    for (int i = 0; s_strs[i].seq; i++) {
+        if (s_strs[i].tinfo && strcmp(s_strs[i].tinfo, capname) == 0) return (char *)s_strs[i].seq;
+    }
+    char *key = find_modified_key(capname);
+    return key ? key : find_modified_function_key(capname);
+}
+
+/* termcap の側には載せない能力か (NO_TERMCAP の説明を参照) */
+static int is_hidden_from_termcap(const char *tinfo) {
+    for (int i = 0; s_strs[i].seq; i++) {
+        if (s_strs[i].tinfo && strcmp(s_strs[i].tinfo, tinfo) == 0) return s_strs[i].tcap && !*s_strs[i].tcap;
+    }
+    return 0;
+}
+
+/* termcap の名前に対応する文字列を探す */
+static const char *find_termcap_string(const char *id) {
+    if (!*id) return NULL;
+    for (int i = 0; s_strs[i].seq; i++) {
+        if (!s_strs[i].tcap || strcmp(s_strs[i].tcap, id) != 0) continue;
+        return s_is_dumb && !is_dumb_string(s_strs[i].tinfo) ? NULL : s_strs[i].seq;
+    }
+    for (int i = 0; strcodes[i]; i++) {
+        if (strcmp(strcodes[i], id) == 0) return is_hidden_from_termcap(strnames[i]) ? NULL : tigetstr(strnames[i]);
     }
     return NULL;
 }
 
-/* terminfo パラメータ展開機 (%p1..%p9, %d, %s, %i, %{N}, %+, %-, %<, %?%t%e%; 対応) */
+char *tgetstr(char *id, char **area) {
+    const char *val = id ? find_termcap_string(id) : NULL;
+    if (!val || !area || !*area) return (char *)val;
+    size_t len = strlen(val) + 1;
+    char *ret = memcpy(*area, val, len);
+    *area += len;
+    return ret;
+}
+
+/* 2 つの値を取る演算子の結果を out に入れる。演算子でなければ 0 を返す */
+static int apply_binary_operator(char op, intptr_t a, intptr_t b, intptr_t *out) {
+    switch (op) {
+    case '+': *out = a + b; return 1;
+    case '-': *out = a - b; return 1;
+    case '*': *out = a * b; return 1;
+    case '/': *out = b ? a / b : 0; return 1;
+    case 'm': *out = b ? a % b : 0; return 1;
+    case '&': *out = a & b; return 1;
+    case '|': *out = a | b; return 1;
+    case '^': *out = a ^ b; return 1;
+    case '=': *out = a == b; return 1;
+    case '<': *out = a < b; return 1;
+    case '>': *out = a > b; return 1;
+    case 'A': *out = a && b; return 1;
+    case 'O': *out = a || b; return 1;
+    default:  return 0;
+    }
+}
+
+/* terminfo パラメータ展開機 (%p1..%p9, %d, %s, %c, %i, %{N}, 2 つの値を取る演算子、%?%t%e%; 対応) */
 static char *eval_terminfo_params(const char *fmt, intptr_t p[9]) {
     static char out[4][256];
     static int slot = 0;
@@ -376,20 +498,10 @@ static char *eval_terminfo_params(const char *fmt, intptr_t p[9]) {
             s++;
             break;
         }
-        case '+':
-            if (sp >= 2) { intptr_t b = stack[--sp]; stack[sp - 1] += b; }
-            s++;
-            break;
-        case '-':
-            if (sp >= 2) { intptr_t b = stack[--sp]; stack[sp - 1] -= b; }
-            s++;
-            break;
-        case '<':
-            if (sp >= 2) { intptr_t b = stack[--sp]; stack[sp - 1] = (stack[sp - 1] < b) ? 1 : 0; }
-            s++;
-            break;
-        case '=':
-            if (sp >= 2) { intptr_t b = stack[--sp]; stack[sp - 1] = (stack[sp - 1] == b) ? 1 : 0; }
+        case 'c':
+            /* 文字 0 は文字列に入れられない。ncurses と同じく 0x80 で代える */
+            if (sp > 0) buf[pos++] = stack[sp - 1] ? (char)stack[sp - 1] : (char)0x80;
+            if (sp > 0) sp--;
             s++;
             break;
         case '?':
@@ -431,6 +543,7 @@ static char *eval_terminfo_params(const char *fmt, intptr_t p[9]) {
             s++;
             break;
         default:
+            if (sp >= 2 && apply_binary_operator(*s, stack[sp - 2], stack[sp - 1], &stack[sp - 2])) sp--;
             s++;
             break;
         }

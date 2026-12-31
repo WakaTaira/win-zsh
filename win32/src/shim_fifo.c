@@ -320,7 +320,10 @@ static int wait_for_client(const pending_fifo_t *f, int we_write) {
 static HANDLE accept_client(pending_fifo_t *f, int we_write) {
     if (g_my_slot) g_my_slot->fifo_waiting = 1;
     HANDLE active = f->server[wait_for_client(f, we_write)];
-    if (g_my_slot) g_my_slot->fifo_waiting = 0;
+    if (g_my_slot) {
+        g_my_slot->fifo_waiting = 0;
+        g_my_slot->feeds_procsubst = we_write;
+    }
     close_servers(f, active);
     return active;
 }
