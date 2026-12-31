@@ -26,6 +26,7 @@
     "C02cond": {
       "status": "fail",
       "cases": {
+        "-b cond": "MSYS の find が挙げるブロックデバイス (/dev/sda など) を見せていない。PATH の find が MSYS 製でないときは成功する",
         "-g cond": "setgid ビットが無い",
         "-k cond": "sticky ビットが無い",
         "-u cond": "setuid ビットが無い",
