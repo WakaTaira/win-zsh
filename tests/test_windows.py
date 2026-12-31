@@ -1633,7 +1633,7 @@ def test_restricted_by_name(exe: Path) -> None:
     with work_dir() as work:
         # 台本の名前は、制限とは関係しない
         Path(work, "run").write_text("#!/bin/zsh -f\nprint $options[restricted]\n")
-        body = f"cd {shlex.quote(Path(work).as_posix())}; ./run; zsh -f run"
+        body = f"cd {shlex.quote(Path(work).as_posix())}; ./run; {shlex.quote(exe.as_posix())} -f run"
         check(zsh(exe, "-fc", body).stdout.split(), ["off", "off"])
 
 
@@ -2727,7 +2727,8 @@ def run_in(exe: Path, work: str, script: str, *args: str, **env: str) -> list[st
 
 def test_modifiers_of_missing_paths(exe: Path) -> None:
     r"""まだ無い C:\... のパスでも :A と :P がすぐに答えを返し、元の値も変わらないこと。"""
-    root = os.environ["SystemRoot"]
+    # 環境変数の綴り (C:\WINDOWS) は、実際のフォルダの名前と大文字・小文字が違うことがある
+    root = str(Path(os.environ["SystemRoot"]).resolve())
     drive = Path(root).drive
     cases = {
         rf"{root}\nope.txt": Path(root, "nope.txt").as_posix(),
@@ -2760,7 +2761,8 @@ def test_modifiers_keep_history_quotes(exe: Path) -> None:
 
 def test_modifiers_keep_history_backslashes(exe: Path) -> None:
     r"""履歴の語の「\\\\」は 1 つの区切りを表すため、:A と :P を付けても、まだ無い部分で「\\」が減らないこと。"""
-    root = os.environ["SystemRoot"]
+    # 環境変数の綴り (C:\WINDOWS) は、実際のフォルダの名前と大文字・小文字が違うことがある
+    root = str(Path(os.environ["SystemRoot"]).resolve())
     folder = Path(root).as_posix()
     drive = Path(root).drive
     cases = {
