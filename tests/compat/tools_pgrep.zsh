@@ -47,4 +47,6 @@ kill $c
 
 # シグナルの名前は、大文字と小文字を区別しない
 pkill -term -P $$ nosuch; print "none $?"
-sleep 30 & pkill -sigterm -P $$ -x sleep; wait $!; print "lower $?"
+sleep 30 &
+until pgrep -P $$ -x sleep >/dev/null; do sleep 0.1; done; sleep 0.2
+pkill -sigterm -P $$ -x sleep; wait $!; print "lower $?"

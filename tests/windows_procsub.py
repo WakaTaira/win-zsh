@@ -10,6 +10,7 @@ Linux と同じ台本で確かめられるものは tests/compat の io_procsubs
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import shlex
 import subprocess
@@ -17,7 +18,7 @@ import sys
 from pathlib import Path
 
 import test_compat
-from peer import work_dir
+from peer import identify, terminate_tree, work_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -168,6 +169,32 @@ SECONDS=0; true >(cat); true <(print a); : >(cat) <(print b); (( SECONDS < 20 ))
 kill $job
 """
     check(run(exe, script), ["0"])
+
+
+def test_starved_cpu(exe: Path) -> None:
+    """CPU が足りず、スレッドがなかなか動けないときも、固まらずに最後まで進むこと。"""
+    script = """
+both() { local x y; read -r x < $1; read -r y < $2; [[ $x$y == 12 ]] || print "bad $x$y" }
+rounds() { repeat 30 both <(print 1) <(print 2) }
+read -r go; repeat 16; do rounds & done; wait; print done
+"""
+    with subprocess.Popen(
+        [str(exe), "-fc", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        creationflags=NO_WINDOW,
+    ) as shell:
+        # 子にも引き継がれる。2 個の CPU を奪い合わせる (1 個では、以前の停止は再現しない)
+        handle = ctypes.c_void_p(int(shell._handle))
+        check(
+            ctypes.windll.kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(3)), 1
+        )
+        try:
+            out, _ = shell.communicate(b"go\n", timeout=120)
+        except subprocess.TimeoutExpired:
+            terminate_tree(identify(shell.pid))
+            raise
+    check(out.decode().split(), ["done"])
 
 
 def main() -> int:

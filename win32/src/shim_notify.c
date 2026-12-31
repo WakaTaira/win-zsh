@@ -118,9 +118,9 @@ static HANDLE start_msys_kill(const wchar_t *path, HANDLE process, int sig) {
     return pi.hProcess;
 }
 
-/* スレッドが CPU に割り当てられた回数を返す。調べられなければ 0 を返す */
-static ULONG count_switches(HANDLE thread) {
-    enum { SYSTEM_THREAD_INFORMATION_CLASS = 40 };
+/* スレッドが CPU に割り当てられた回数を返す。何かを待って止まっているのでなければ、または調べられなければ 0 を返す */
+static ULONG count_switches_if_waiting(HANDLE thread) {
+    enum { SYSTEM_THREAD_INFORMATION_CLASS = 40, STATE_WAITING = 5 };
     struct {
         LARGE_INTEGER times[3];
         ULONG wait_time;
@@ -130,7 +130,7 @@ static ULONG count_switches(HANDLE thread) {
         ULONG switches, state, reason;
     } info;
     if (!thread || NtQueryInformationThread(thread, SYSTEM_THREAD_INFORMATION_CLASS, &info, sizeof(info), NULL) != STATUS_SUCCESS) return 0;
-    return info.switches;
+    return info.state == STATE_WAITING ? info.switches : 0;
 }
 
 /* 最初に作られたスレッドを開く */
@@ -142,11 +142,13 @@ static HANDLE open_main_thread(HANDLE process) {
 /*
  * シグナルを送っても主スレッドが 1 度も動かなければ、MSYS が割り込めない読み書きで止まっている。中断させると、
  * 戻ったところでシグナルが処理される。動いた相手には trap の途中の読み書きがあるため、手を出さない。
+ * 混んでいて CPU を待っているだけの相手にも手を出さない。読み書きの待ちに入る寸前のスレッドに対して呼ぶと、
+ * CancelSynchronousIo が戻らなくなることがある (実測)。
  */
 static void unblock_msys(const target_t *t) {
     enum { REACTION_MS = 20 };
     if (!t->switches || WaitForSingleObject(t->process, REACTION_MS) == WAIT_OBJECT_0) return;
-    if (count_switches(t->main_thread) == t->switches) CancelSynchronousIo(t->main_thread);
+    if (count_switches_if_waiting(t->main_thread) == t->switches) CancelSynchronousIo(t->main_thread);
 }
 
 /* kill.exe の終了を待つ。送れれば 1 を返す */
@@ -221,7 +223,7 @@ static void start_notifying(target_t *t, int sig, int is_child) {
     if (!direct && find_msys_kill(t->process, msys_kill, WZSH_PATH_CHARS)) {
         t->is_msys = 1;
         t->main_thread = open_main_thread(t->process);
-        t->switches = count_switches(t->main_thread);
+        t->switches = count_switches_if_waiting(t->main_thread);
         t->msys_kill = start_msys_kill(msys_kill, t->process, sig);
     } else if (!direct && has_same_routine(t->process, routine)) {
         if (sig == SIGINT) unblock_interrupt(t, peb);

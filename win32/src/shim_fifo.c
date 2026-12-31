@@ -21,7 +21,9 @@
 #define FIFO_LISTENERS 64
 #define FIFO_SPIN 200               /* 確認のための接続を受けた後、眠らずに次を待つ回数 */
 #define FIFO_BUFFER_SIZE 65536
-#define FIFO_IDLE_CLIENT_MS 50      /* 読み書きを始めない接続も、これだけ続けば本命とみなす */
+/* 読み書きを始めない接続も、これだけ続けば本命とみなす (100ns 単位)。GetTickCount64 の刻みは約 16 ミリ秒あり、短いほうを測れない */
+#define FIFO_IDLE_CLIENT_SPAN 500000    /* 50 ミリ秒 */
+#define FIFO_IDLE_ZSH_SPAN 20000        /* 2 ミリ秒。相手が zsh の場合 */
 #define FIFO_MAGIC_PROBE_SIZE 3     /* MSYS / Cygwin の stat() が実行形式の判定のために読む長さ */
 
 /* 接続を待つ側へ fork で引き渡すサーバハンドル */
@@ -283,7 +285,7 @@ static int query_pipe(HANDLE h, pipe_local_info_t *info) {
 
 /*
  * 接続相手が同じセッションの zsh であるか。zsh は属性確認のためだけにパイプを開くことがない。ただし、`: < $1` のように
- * 開いてすぐ閉じることはあるため、時刻の刻みが進むまで開いたままであることを確かめてから採用する。
+ * 開いてすぐ閉じることはあるため、少しの間は開いたままであることを確かめてから採用する (FIFO_IDLE_ZSH_SPAN)。
  */
 static int client_is_zsh(HANDLE h) {
     ULONG pid = 0;
@@ -342,7 +344,7 @@ static int is_magic_probe(HANDLE h, const pipe_local_info_t *info) {
 /* 接続を待つ側の状態。1 つのプロセスが待つパイプは 1 本だけである */
 typedef struct {
     HANDLE server[FIFO_LISTENERS];
-    ULONGLONG connected_at[FIFO_LISTENERS];     /* 最初に接続を確認した時刻 (0 = 未接続) */
+    uint64_t connected_at[FIFO_LISTENERS];      /* 最初に接続を確認した時刻 (0 = 未接続) */
     wchar_t name[128];
     ULONGLONG order[FIFO_LISTENERS];            /* 待ち受けを始めた順。相手は、最も古い待ち受けにつながる */
     ULONGLONG last_order;
@@ -406,12 +408,23 @@ static int take_watch_result(acceptor_t *a) {
     return 1;
 }
 
-/* 見張りをやめる。取り消しは、スレッドが待ち始める前には効かないため、終わるまで繰り返す */
+/* 自分で一瞬だけ接続し、待ち受けを 1 つ終わらせる。相手は、読み書きせずに閉じた接続と同じに扱われる */
+static void touch_oldest_listener(const acceptor_t *a) {
+    HANDLE h = CreateFileW(a->name, FILE_READ_ATTRIBUTES, 0, NULL, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, NULL);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+
+/*
+ * 見張りをやめる。以後に新しい相手を待つことは無い。
+ * CancelSynchronousIo は、混んでいるときに呼び出しから戻らなくなることがあるため (実測)、自分で接続して待ちを終わらせる。
+ * 接続は最も古い待ち受け、つまり見張りの対象につながる。先に本物の相手がつながっていれば、待ちはもう終わっている。
+ */
 static void stop_watching(acceptor_t *a) {
+    enum { WATCH_END_MS = 10 };
     if (!a->watcher) return;
     do {
-        CancelSynchronousIo(a->watcher);
-    } while (WaitForSingleObject(a->watcher, 1) == WAIT_TIMEOUT);
+        touch_oldest_listener(a);
+    } while (WaitForSingleObject(a->watcher, WATCH_END_MS) == WAIT_TIMEOUT);
     end_watch(a);
 }
 
@@ -431,7 +444,7 @@ static int prefer_started_client(acceptor_t *a, int idle) {
 
 /* 全インスタンスを 1 巡調べ、本命の接続があればその番号を、無ければ -1 を返す */
 static int find_active_client(acceptor_t *a) {
-    ULONGLONG now = GetTickCount64();
+    uint64_t now = wzsh_monotonic_100ns();
     a->listening = a->connected = a->reopened = 0;
     for (int k = 0; k < FIFO_LISTENERS; k++) {
         pipe_local_info_t info;
@@ -447,7 +460,7 @@ static int find_active_client(acceptor_t *a) {
         if (info.state != PIPE_STATE_CONNECTED) { listen_again(a, k); continue; }
         if (!a->connected_at[k]) a->connected_at[k] = now;
         a->connected++;
-        if (now - a->connected_at[k] >= (client_is_zsh(a->server[k]) ? 1 : FIFO_IDLE_CLIENT_MS)) {
+        if (now - a->connected_at[k] >= (client_is_zsh(a->server[k]) ? FIFO_IDLE_ZSH_SPAN : FIFO_IDLE_CLIENT_SPAN)) {
             return prefer_started_client(a, k);
         }
     }
