@@ -10,13 +10,17 @@ win-zsh で実際に使える例を集めました。どの例も `tests/test_re
 - [フォルダの監視](#フォルダの監視)
 - [クリップボード](#クリップボード)
 - [定期実行と排他](#定期実行と排他)
+- [Windows Terminal](#windows-terminal)
 - [起動を速くする](#起動を速くする)
+- [プラグインマネージャー](#プラグインマネージャー)
+- [starship と zoxide を使う](#starship-と-zoxide-を使う)
 - [困ったときの調べ方](#困ったときの調べ方)
 
 ## 使う前に
 
-- 例の中の `cat`・`grep`・`mkdir`・`mv`・`rm`・`wc` は外部のコマンドです。Git for Windows の `usr\bin` フォルダか、[uutils-coreutils](https://github.com/uutils/coreutils) を `PATH` に加えてください（`uutils-coreutils` に `grep` は含まれません）。
-- 加える場所は、`C:\Windows\System32` より前にしてください。Windows にも `sort` や `find` という名前の別のコマンドがあり、後ろに置くとそちらが動きます。どれが動くかは `whence -p sort` で分かります。
+- 例の中の `zsh` という名前と、`#!/usr/bin/env zsh` は、`PATH` から `zsh.exe` を探します。`zsh.exe` のある `bin` フォルダを `PATH` に加えてください（[README](../README.md#path-に加える)）。
+- 例の中の `cat`・`grep`・`mkdir`・`mv`・`rm`・`wc` は外部のコマンドで、zsh には含まれません。Git for Windows の `usr\bin` フォルダなどを `PATH` に加えてください（[README](../README.md#ls-や-grep-などを使えるようにする)）。
+- `sort` と `find` は、Windows にも同じ名前の別のコマンドがあります。`usr\bin` を `PATH` の末尾に加えた場合は、そちらが動きます。スクリプトの中で Git for Windows のものを使うには、`C:\Windows\System32` より前に置いてください。どれが動くかは `whence -p sort` で分かります。
 - `#!/usr/bin/env zsh` で始まる例はファイルに保存して実行し、それ以外は `.zshrc` や自分のスクリプトに写して使います。
 
 ## 常駐
@@ -249,7 +253,7 @@ while zfswatch -u $fd; do process_all; done
 
 - 変更の内容（`$reply`）は使わず、届くたびにフォルダ全体を調べます。変更が多すぎて個別に伝えられなかったとき（`overflow`）にも、取りこぼしません。
 - 失敗して残ったファイルは、次に何かが届いたときにもう一度処理します。
-- 変更は 0.1 秒静かになってから届きます。大きなファイルを時間をかけて書く相手には `-w 2` などで長くしてください。確実なのは、相手が別の名前（`data.tmp` など）で書き終えてから `.csv` に改名することです。
+- 変更は、ファイルへの書き込みが 0.1 秒途切れてから届きます。書き込みの間隔が長く空く相手には、`-w 2` などで、空く時間より長くしてください。ただし、`-w` の 10 倍の時間が過ぎると、書き込みの途中でも届きます。確実なのは、相手が別の名前（`data.tmp` など）で書き終えてから `.csv` に改名することです。
 
 ## クリップボード
 
@@ -339,6 +343,33 @@ write_atomically() {
 }
 ```
 
+## Windows Terminal
+
+### 同じフォルダでタブや画面を開き、コマンドの成否に印を付ける
+
+Windows Terminal は、シェルが今いるフォルダを自分では調べません。そのため、タブを複製したり画面を分割したりすると、いつも最初のフォルダで開きます。次の行を `.zshrc` に加えると、プロンプトを出すたびに、今のフォルダとコマンドの終了コードを知らせます。
+
+<!-- test: windows_terminal -->
+```zsh
+if [[ -n $WT_SESSION && $TERM_PROGRAM != vscode ]]; then
+  autoload -Uz add-zsh-hook
+  wt_command_start() { wt_ran=1; printf '\e]133;C\e\\' }
+  wt_prompt_start() {
+    local code=$?
+    [[ -n $wt_ran ]] && printf '\e]133;D;%s\e\\' $code    # 何も実行していなければ、印を付けない
+    wt_ran=
+    printf '\e]9;9;"%s"\e\\\e]133;A\e\\' ${PWD//\//\\}
+  }
+  add-zsh-hook preexec wt_command_start
+  add-zsh-hook precmd wt_prompt_start
+fi
+```
+
+- 同じフォルダで開くには、タブの複製（`Ctrl`+`Shift`+`D`）か、画面の分割（`Alt`+`Shift`+`D`）を使います。普通の「新しいタブ」は、これまでどおり設定したフォルダで開きます。
+- 印は、Windows Terminal の設定（`settings.json`）で、プロファイルに `"showMarksOnScrollbar": true` を加えると、スクロールバーに出ます。失敗したコマンドは色が変わります。
+- 前のプロンプトへ飛ぶには、`scrollToMark` という操作にキーを割り当てます。書き方は [Microsoft の説明](https://learn.microsoft.com/windows/terminal/tutorials/shell-integration)にあります。印とこの操作は、Windows Terminal 1.21 以降で使えます。
+- プロンプトのテーマが自分で印を出す場合は、`133` を含む出力を外してください。powerlevel10k では、`POWERLEVEL9K_TERM_SHELL_INTEGRATION` を `true` にした場合が当たります。
+
 ## 起動を速くする
 
 端末を開いてからプロンプトが出るまでの時間は、ほとんどが `.zshrc` の中身で決まります。Windows で特に遅いのは次の 2 つです。
@@ -377,7 +408,7 @@ source_cached() {
 
 ### powerlevel10k を使う場合
 
-powerlevel10k には、設定を読み終える前にプロンプトを出す機能（instant prompt）があります。ただし、`C:/` で始まるフォルダでは動きません。また、SSH で接続しているかを調べるために `who` を、端末の設定のために `stty` を起動します。次の 2 つを `.zshrc` に加えると、どちらも解消します。v1.20.0 で確かめました。
+powerlevel10k には、設定を読み終える前にプロンプトを出す機能（instant prompt）があります。ただし、`C:/` で始まるフォルダでは動きません。また、SSH で接続しているかを調べるために `who` を、端末の設定のために `stty` を起動します。さらに、Git の状態を調べる付属のプログラム（gitstatus）を始められず、端末を開くたびに `gitstatus failed to initialize` と表示します。次の 3 つを `.zshrc` に加えると、いずれも解消します。v1.20.0 で確かめました。
 
 1 つ目は、`p10k-instant-prompt-*.zsh` を読み込む行より前に置きます。
 
@@ -404,11 +435,48 @@ fi
 }
 ```
 
-保存済みの古いプロンプトを消してから、端末を 2 回開き直してください。2 回目から効きます。
+3 つ目は、`~/.p10k.zsh` を読み込む行より後に置きます。`~/.p10k.zsh` は、先頭で `POWERLEVEL9K_` で始まる変数をすべて消すため、前に置くと効きません。
+
+<!-- test: p10k_gitstatus -->
+```zsh
+# gitstatus を使わず、zsh に付属する vcs_info で Git の状態を表示する
+typeset -g POWERLEVEL9K_DISABLE_GITSTATUS=true
+```
+
+ブランチ名と変更の印は、gitstatus が無くても表示されます。ただし、大きなリポジトリではプロンプトが遅くなることがあります。
+
+保存済みの古いプロンプトを消してから、端末を 2 回開き直してください。2 回目から効きます。`%TEMP%` に `gitstatus.` で始まり `.fifo` か `.fifo.lnk` で終わるファイルが残っていれば、消してかまいません。
 
 ```
 rm -r ~/.cache/p10k-*
 ```
+
+## プラグインマネージャー
+
+### zinit を使う場合
+
+zinit は、`/` で始まらないパスを相対パスとみなします。そのため、標準の手順で入れると、起動のたびに `cp: cannot stat` と表示し、zinit 自身の補完と man も入りません。`zinit.zsh` を読み込む行より前に、次の行を置くと直ります。`ZINIT_HOME` は、標準の手順で `.zshrc` に書く、zinit のフォルダです。
+
+<!-- test: zinit_bin_dir -->
+```zsh
+# C:/... の形のパスを、/c/... の形で zinit に渡す
+typeset -A ZINIT
+[[ $ZINIT_HOME == [A-Za-z]:/* ]] && ZINIT[BIN_DIR]=/${ZINIT_HOME[1]:l}${ZINIT_HOME#?:}
+```
+
+## starship と zoxide を使う
+
+どちらも、Windows の zsh には MSYS2 の `cygpath` コマンドがあるとみなします。`PATH` に無いと、starship ではプロンプトが空になり、zoxide は移動先を覚えません。次のように書くと、`cygpath` が無くても動きます。
+
+<!-- test: tools_without_cygpath -->
+```zsh
+# 隣り合う引用符 ('') はつながって消え、パスの \ が失われるため、" に替える
+() { local init="$(starship init zsh)"; eval "${init//\'\'/\"}" }
+eval "$(zoxide init zsh)"
+(( $+commands[cygpath] )) || __zoxide_pwd() { print -r -- $PWD }
+```
+
+Git for Windows の `usr\bin` フォルダを `PATH` に加えている場合は、`cygpath` も入っているため、公式の手順のままで動きます。
 
 ## 困ったときの調べ方
 

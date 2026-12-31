@@ -9,8 +9,9 @@ Windows 対応の本体は `win32/` の互換層（shim）にあり、本家ソ�
 ## 主な機能
 
 - **シェル構文とプロセス制御**: `ntdll.dll!RtlCloneUserProcess` による Copy-on-Write `fork()` と外部プロセス起動用の Spawn Broker により、サブシェル `(...)`、コマンド置換 `$(...)`、プロセス置換 `<(...)` `>(...)`、シェル関数を含む多段パイプラインを本家 C コードのまま実行できます。
-- **ジョブ制御とシグナル**: `&`、`fg`、`bg`、`jobs`、`kill`、`trap`、`Ctrl-C`、`Ctrl-Z`（ネイティブプログラムおよび zsh サブシェル）、ウィンドウリサイズ時の `SIGWINCH` が動作します。
+- **ジョブ制御とシグナル**: `&`、`fg`、`bg`、`jobs`、`kill`、`trap`、`Ctrl-C`、`Ctrl-\`、`Ctrl-Z`（ネイティブプログラムおよび zsh サブシェル。例外は[主な制約](#主な制約)を参照）、ウィンドウリサイズ時の `SIGWINCH` が動作します。
 - **対話機能とプラグイン**: ZLE 行編集（UTF-8 / 絵文字などの補助面文字対応）、`RPROMPT`、`compinit` による補完、`zsh/zpty`、`zsh/regex`、`zsh/datetime`、`zsh/system`（`zsystem flock` を含む）などの内蔵モジュールが利用できます。`oh-my-zsh`、`zsh-autosuggestions`、`zsh-syntax-highlighting`、`zsh-async`、`pure` の動作を確認しています。
+- **正規表現**: `[[ 文字列 =~ 式 ]]`（`zsh/regex`）は、Linux（glibc）と同じ規則で動きます。Linux では使えない `\d`・`\D`・`\n`・`\r`・`\t` も使えます。`[ぁ-ん]` のような日本語の範囲は、文字番号の順で判定します。
 - **Perl 互換の正規表現**: `zsh/pcre`（`pcre_compile`・`pcre_match`、`setopt rematch_pcre` での `=~`）が、PCRE2 の静的な組み込みにより UTF-8 で使えます。
 - **ログオンの監視と拡張属性**: `zsh/watch`（`WATCH`、`log`）は Windows にログオン中の利用者を、`zsh/attr`（`zgetattr` など）は NTFS の代替データストリームを扱います。
 - **ネットワーク**: `zsh/net/tcp`（`ztcp`）、`zsh/net/socket`（`zsocket`）、`zsh/zftp` が、サブシェルやパイプの中も含めて動作します。
@@ -20,6 +21,46 @@ Windows 対応の本体は `win32/` の互換層（shim）にあり、本家ソ�
 ## インストール
 
 ビルドせずに使う場合は、[Releases](https://github.com/WakaTaira/win-zsh/releases) の zip を任意のフォルダ（`zsh.exe` までのパスが 260 文字未満の場所）に展開し、`bin\zsh.exe` を起動します。端末に登録するときも、この `zsh.exe` を直接指定してください。
+
+- 「長いパス」の設定（レジストリの `LongPathsEnabled`）が無効な Windows では、もっと短い場所に置いてください。付属の関数のファイルも、260 文字未満に収める必要があります。
+- 複数の人が使う PC では、`C:\` の直下ではなく、自分のホームの下に展開してください。`C:\` の直下に作ったフォルダは、既定ではほかの利用者も書き換えられます。
+
+### 最初の起動
+
+設定ファイル（`.zshenv`・`.zprofile`・`.zshrc`・`.zlogin`）が 1 つも無いと、履歴・補完・キー操作を選ぶ案内が始まります。`q` で抜けられます。`0` を選ぶと空の `.zshrc` ができ、次からは出ません。
+
+後からやり直すには、次のように実行します。前に案内で保存した部分だけが置き換わり、保存する前の内容は `.zshrc.zni` に残ります。
+
+```zsh
+autoload -Uz zsh-newuser-install
+zsh-newuser-install -f
+```
+
+### `PATH` に加える
+
+普段の起動だけなら要りません。`zsh script.zsh` のように名前で起動するときと、`#!/usr/bin/env zsh` で始まるスクリプトを実行するときは、`zsh.exe` のある `bin` フォルダを `PATH` に加えます。この README と[レシピ集](docs/recipes.md)の例も、`PATH` に加えてあることを前提にしています。
+
+- zsh の中だけで使う場合は、`~/.zshrc` に次の行を加えます。フォルダは、展開した場所に合わせてください。
+
+  ```zsh
+  path=(C:/Tools/win-zsh/bin $path)
+  ```
+
+- PowerShell やタスクスケジューラからも使う場合は、Windows の設定の「環境変数を編集」で、ユーザー環境変数の `Path` に `bin` フォルダを加え、端末を開き直します。
+
+### `ls` や `grep` などを使えるようにする
+
+zsh には `ls`・`cat`・`mkdir`・`grep`・`sed` などのコマンドが含まれません。Linux では OS が用意しますが、Windows には無いため、そのままでは `command not found` になります。Git for Windows を入れてあれば、`~/.zshrc` に次の行を加えると使えます。1 行目は、`git` を入れた場所に合わせてください（scoop では、引用符を付けずに `gitbin=~/scoop/apps/git/current/usr/bin`）。
+
+```zsh
+gitbin='C:/Program Files/Git/usr/bin'
+path+=($gitbin)
+alias find=${(q)gitbin}/find sort=${(q)gitbin}/sort
+```
+
+- `find` と `sort` は、Windows にも同じ名前の別のコマンドがあり、`PATH` の末尾に加えただけではそちらが動きます。3 行目は、打ち込んだ `find` と `sort` だけを Git for Windows のものに切り替えます。スクリプトの中では効きません。
+- `path=($gitbin $path)` と先頭に加えると、スクリプトの中でも切り替わります。ただし、`whoami` や `tar`、`ssh` など、ほかの同名のコマンドも置き換わります。
+- [uutils-coreutils](https://github.com/uutils/coreutils) も使えます（`grep`・`sed`・`find` は含まれません）。
 
 ## ビルドに必要なもの
 
@@ -53,8 +94,22 @@ pwsh scripts/build.ps1
 
 - `build/bin/zsh.exe`: シェル本体（有効なモジュールを静的リンク済み）
 - `build/share/zsh/functions/`: `compinit` 等の付属シェル関数一式
+- `build/share/zsh/scripts/`・`build/share/zsh/help/`: 最初の起動で読む台本と、`run-help` の説明
 
-最初のビルドでは、PCRE2 の公式リリースの書庫を `upstream/` へ取得し、SHA256 を確かめて組み込みます。60 秒以内に取得できないときは警告を出し、`zsh/pcre` だけを外してビルドを続けます。ネットワークに接続できない環境で組み込むには、警告に表示された書庫を `upstream/` に置いてください。最初から組み込まない場合は、CMake に `-DWINZSH_PCRE=OFF` を指定します。
+最初のビルドでは、PCRE2 の公式リリースの書庫を `upstream/` へ取得し、SHA256 を確かめて組み込みます。60 秒以内に取得できないときは警告を出し、`zsh/pcre` だけを外してビルドを続けます。ネットワークに接続できない環境で組み込むには、警告に表示された書庫を `upstream/` に置いてください。最初から組み込まない場合は、次のように実行します。
+
+```powershell
+pwsh scripts/build.ps1 -DWINZSH_PCRE=OFF
+```
+
+`-D名前=値` の形の指定は CMake へ渡り、`build/` に残ります。組み込む設定に戻すには、`-DWINZSH_PCRE=ON` を付けてビルドします。
+
+`git pull` で `patches/` が新しくなったときは、パッチを当て直してからビルドします。当て直していないときと、当て直したかどうかの記録が無いときは、ビルドの最初に警告が出ます。`upstream/zsh` を直接編集していた場合、その内容は消えます。
+
+```powershell
+python scripts/sync_upstream.py apply --force
+pwsh scripts/build.ps1
+```
 
 クリーンビルドを行う場合は `pwsh scripts/build.ps1 -Clean` を実行します（`build/` 全体が削除されます）。
 
@@ -115,7 +170,7 @@ pwsh scripts/install.ps1
 pwsh scripts/install.ps1 -Prefix C:\Tools\win-zsh
 ```
 
-設置先に稼働中の `zsh.exe` がある場合でも、`zsh.exe.old-<日時>` に退避してから新しいバイナリを配置するため、使用中のシェルを閉じずに更新できます（退避ファイルは次回以降の実行時に削除されます）。`bin/zsh.exe` と `share/zsh/functions/` の相対位置を保てば、任意のフォルダへ移動しても動作します。
+設置先に稼働中の `zsh.exe` がある場合でも、`zsh.exe.old-<日時>` に退避してから新しいバイナリを配置するため、使用中のシェルを閉じずに更新できます（退避ファイルは次回以降の実行時に削除されます）。途中で失敗したときは、元の `zsh.exe` がそのまま残ります。`bin/zsh.exe` と `share/zsh/` の相対位置を保てば、任意のフォルダへ移動しても動作します。
 
 ### 起動
 
@@ -125,7 +180,9 @@ pwsh scripts/install.ps1 -Prefix C:\Tools\win-zsh
 & "$HOME\.local\opt\win-zsh\bin\zsh.exe"
 ```
 
-起動時に `HOME` が未設定の場合は `USERPROFILE` が使われ、`PATH` は Windows の `;` 区切りから zsh 内部の `:` 区切り（スラッシュ表記）へ自動変換されます。外部プログラムを起動する際は Windows 形式の `PATH` に戻して渡されます。
+Windows Terminal でタブを複製したときに同じフォルダを開くには、`.zshrc` に設定が要ります（[レシピ集](docs/recipes.md#windows-terminal)）。
+
+起動時に `HOME` が未設定の場合は `USERPROFILE`（それも無ければ、Windows に登録されたプロファイルの場所）が使われます。`PATH` は Windows の `;` 区切りから zsh 内部の `:` 区切り（スラッシュ表記）へ自動変換され、このとき空の要素と、要素を囲む引用符や空白は除かれます。名前に `;` を含むフォルダは、引用符で囲んでも使えません。外部プログラムを起動する際は Windows 形式の `PATH` に戻して渡されます。
 
 ### ウィンドウを出さずに実行する（`--headless`）
 
@@ -179,7 +236,7 @@ done
 ```
 
 - 種別は `create`・`delete`・`modify`・`rename` のほか、変更が多すぎて個別に伝えられないときの `overflow`（フォルダを調べ直してください）と、監視を続けられなくなったときの `gone` です。
-- 変更は 0.1 秒静かになるまでまとめて届きます（`-w 秒` で変更）。`-u` の終了状態は、変更ありが 0、`-t` の時間切れが 1、監視の終了とエラーが 2 です。
+- 変更は 0.1 秒静かになるまでまとめて届きます（`-w 秒` で変更）。書き込みが続いているファイルは、途切れるまで待ちます（最長で `-w` の 10 倍）。ログのように開いたまま追記されるファイルの変更は、閉じられるまで届かないことがあります。`-u` の終了状態は、変更ありが 0、`-t` の時間切れが 1、監視の終了とエラーが 2 です。
 - FD は `zselect` や `zle -F` でも待てます。監視をやめるときは `zfswatch -c $fd` を実行します。
 - 実行するコマンドが監視対象へ書き込むと、繰り返し実行されます。出力先は `-i` で除いてください。
 
@@ -189,8 +246,25 @@ done
 
 - `tee >(cmd)` のようなプロセス置換への書き込みや、サブシェルからの `stty` も動作します。
 - 外部のコマンドを使うには、`command tee` や `tee.exe` と書くか、`disable tee` を実行します。対応していない指定は、同名の外部コマンドへ渡します。
-- `timeout 5 cmd` は GNU と同じ動作です。`cmd` が zsh のスクリプトなら、その中で動いている外部プログラムも一緒に止めます（[例外](DESIGN.md#5-制約と代替)があります）。`timeout /t 5` のような Windows の書き方は、Windows 付属の `timeout.exe` へ渡します。
+- `timeout 5 cmd` は GNU と同じ動作です。`cmd` が zsh や Git Bash のスクリプトなら、その中で動いている外部プログラムも一緒に止めます（[例外](DESIGN.md#5-制約と代替)があります）。`timeout /t 5` のような Windows の書き方は、Windows 付属の `timeout.exe` へ渡します。
 - `setsid zsh script.zsh` で起動すると、端末を閉じても動き続けます。Linux と同じく、プロンプトからはすぐに戻り、スクリプトの中では終わるまで待ちます（`setsid -f` ならすぐに戻ります）。端末への出力は捨てられるため、残すには `> log 2>&1` を付けてください。止めるには、スクリプトの中で `print $$ > pid` として番号を残し、別の端末から `kill $(<pid)` を実行します。
+
+### ファイルの表示（`< file`）
+
+コマンドを書かずに `< file` と打つと、ファイルの中身を表示します。端末では `less`、それ以外では `cat` を使い、どちらも無ければ Windows の `more.com` を使います。
+
+- 環境変数 `LESS` が無ければ `less -FR` で動き、1 画面に収まるファイルはすぐに表示して終わります。
+- 別のコマンドを使うには、`READNULLCMD=bat` のように設定します。`more` という関数を作った場合は、その関数を使います。`less` や `cat` という関数を作っていても、使うのは外部コマンドです。関数を使うには、`READNULLCMD=cat` のように設定します。
+- `more.com` は、日本語の多い行を表示しないことがあります。それでも使うには、`READNULLCMD=more.com` とします。
+
+### 組み込みコマンドの説明（`run-help`）
+
+`.zshrc` に次の 2 行を加えると、`run-help cd` のように打つか、コマンドの入力中に `Esc` `h` を押すと、説明を表示します。`man` は要りません。
+
+```zsh
+unalias run-help
+autoload -Uz run-help
+```
 
 ### 待ち受けるアドレスの指定
 
@@ -225,7 +299,8 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
 
 - **ログオフとシャットダウン**: 端末を閉じると `HUP`、ログオフとシャットダウンでも `HUP` の `trap` が動き、後始末に使えるのは約 4 秒です。対話シェルの履歴も保存します。シャットダウンでは、`HUP` の直後に `TERM` も届くことがあります。`--headless` と `setsid` のスクリプトに届くのは `TERM` です。ただし、端末の中から起動した `--headless` には、端末と同じものが届きます。スクリプトでは `HUP` と `TERM` の両方に `trap` を設定してください。ログオフとシャットダウンの間は、Windows の制限により、端末で動いている zsh から外部コマンドを起動できません。ファイルへの書き込みなど、zsh の中だけで済む後始末にしてください。従来のコンソールの画面では、端末への出力も止まり、`trap` がそこから進まなくなります。`--headless` と `setsid` では外部コマンドも使えます。
 - **FIFO**: `mkfifo` で作った FIFO は zsh だけが開けます。`cat` や `sort` など読むだけの主なコマンドには引数で渡せますが、それ以外は `cmd < p` や `cmd > p` と書いてください。Git Bash や WSL の FIFO とはつながりません。
-- **ファイルの権限**: `chmod +x` だけでの実行権付与、`chmod` による読み取り禁止や setuid / setgid / sticky ビットには対応していません。
+- **ファイルの権限**: `chmod +x` だけでの実行権付与、`chmod` による読み取り禁止や setuid / setgid / sticky ビットには対応していません。実行権が無いため、`#!` の無いテキストも、名前を指定すると台本として実行されます（`.txt` や `.csv` など、文書やデータの拡張子を持つものを除きます）。
+- **シンボリックリンク**: 作るには、Windows の開発者モードか管理者権限が要ります。Git for Windows の `ln -s` は、既定ではリンクではなくコピーを作ります。リンクを作るには、`zmodload -F zsh/files b:zf_ln` の後に `zf_ln -s` を使ってください。
 - **MSYS 製プログラムへの FD 3 以降の引き継ぎ**: Git for Windows の `sh` などには、FD 0〜2 だけが渡ります（ネイティブ製プログラムには 3 以降も渡ります）。
 - **外部プログラムへの `kill`**: `kill -INT` では Python や Node.js などの後始末が動きます。`kill -TERM` で後始末ができるのは、Windows のシャットダウンの通知を受け取る Go などのプログラムと Git Bash 製だけで、ほかはその場で終わります。
 - **資源制限**: `ulimit` は `-t`（CPU 時間）と `-v`・`-d`（メモリ）が有効です。`-c` も受け付けますが、Windows では core ファイルを作らないため効果はありません。`-f`・`-n`・`-u`・`-m`・`-l`・`-s` を有限の値に変えようとするとエラーになります。
@@ -233,6 +308,13 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
 - **`read` の行編集**: 上矢印や `F7` による、コンソール標準の履歴呼び出しは使えません。
 - **使用中ディレクトリの操作**: カレントディレクトリとして使用中のフォルダは Windows がハンドルで保護するため、改名・削除できません。
 - **MSYS 製プログラムへの `Ctrl-Z`**: MSYS ランタイムとの端末制御の競合を避けるため、MSYS 製プログラムを `Ctrl-Z` で一時停止することはできません（`Ctrl-C` による中断や、最初から `&` を付けたバックグラウンド実行は可能です）。
+- **入力を待っているプログラムへの `Ctrl-Z`**: Python の `input()` や `findstr` のように 1 行の入力を待っているプログラムは、`Ctrl-Z` を押しても止まりません（`^Z` と表示されるだけです）。`Ctrl-\` も同じです。`Ctrl-C` では終わります。Windows では、行の先頭の `Ctrl-Z` と `Enter` が入力の終わりを表します。
+- **背景で動かす Windows 製プログラムの入力**: `&` を付けて動かしたプログラムが端末から入力を読むと、プロンプトに打った文字を取ってしまいます。`python x.py </dev/null &` のように、`</dev/null` を付けてください。そのプログラムが zsh のスクリプトを呼ぶ場合（git のフック、npm、make など）も同じです。
+- **Shift_JIS のバッチファイル**: zsh から動かす `.cmd` と `.bat` は、UTF-8 として読まれます。Shift_JIS（CP932）で保存したものは日本語が化け、別の名前のファイルやフォルダを扱うことがあります。UTF-8 で保存し直してください。保存し直せないときの動かし方は、DESIGN.md の 5 章にあります。`chcp` で変えた文字コードは、zsh を終えるまで残ります。ほかのプログラムの日本語が化けたら、`chcp.com 65001` で戻してください。
+- **引数の長さ**: 外部プログラムに渡せる引数は、合わせて約 32000 文字までです。バッチファイルと `cmd.exe` では約 8000 文字です。ファイルの多いフォルダでの `ls *` などは `arg list too long` になります。`autoload -Uz zargs` の後に `zargs -- * -- ls` とすると、分けて実行します。バッチファイルには `zargs -s 5000 -- * -- ./a.cmd` のように長さも指定してください（空白を含む名前に付く引用符は、この長さに数えられないため、上限より小さくします）。
+- **並び順と日付の形式**: `LANG` や `LC_ALL` に `ja_JP.UTF-8` などを設定しても、`*` や `${(o)...}` の並び順、曜日と月の名前、桁区切りは `C.UTF-8` と同じです。大文字が小文字より先に並びます。区別せずに並べるには `${(oi)...}` を使います。
+- **プロセス置換 `<(...)`**: Git Bash 製の `head -c 3 <(cmd)` のように先頭の 3 バイトだけを読むと、エラーになります。`cmd | head -c 3` と書いてください。Git Bash の台本へ渡して中で `source` すると、空のファイルとみなされます。`bash s.sh =(cmd)` のように `=(...)` を使ってください。
+- **複数のプロセスでの `read`**: 1 つのファイルやパイプを、複数のプロセスが同時に `read` で読んで分け合うと、行が混ざったり、抜けたり、重複したりします。`zmodload zsh/system` を実行してから、`zsystem flock` で 1 つずつ読むようにしてください。
 - **`zsh/zpty` 内の外部プログラム**: `zpty` 用の擬似端末はパイプと自前の行規律で実装しているため、zsh 同士では端末として振る舞いますが、外部プログラムからはパイプに見えます。
 - **Windows で使えない文字を含むファイル名**: `log-12:30.txt` のような名前（`:` `?` `*` `|` `<` `>` `"` と制御文字）は、使えない文字を特別な文字に置き換えて保存します。zsh・Git Bash・WSL では元の名前で扱えますが、次の点に注意してください。
   - エクスプローラーなど、ほかのアプリでは、置き換えた文字が `□` などの記号で表示されます。
@@ -249,7 +331,7 @@ Windows および NTFS の仕組みに起因する主な制約は以下のとお
 
 ## ウイルス対策ソフトに止められたとき
 
-win-zsh は、`fork()` のために自分のプロセスを複製し、`kill -INT` などのために相手のプロセスの中でスレッドを動かします。どちらもマルウェアが使う手口と似ており、`zsh.exe` にはコード署名も無いため、ウイルス対策ソフトや Windows のスマート アプリ コントロールに止められることがあります。リリースする zip は、作るときに Microsoft Defender で検査しています。
+win-zsh は、`fork()` のために自分のプロセスを複製し、`kill -INT` などのために相手のプロセスの中でスレッドを動かします。どちらもマルウェアが使う手口と似ており、`zsh.exe` にはコード署名も無いため、ウイルス対策ソフトや Windows のスマート アプリ コントロールに止められることがあります。リリースする zip は、作るときに Microsoft Defender で検査しています。zsh から起動したプログラムが止められたときは、`permission denied` と表示します。
 
 1. zip の SHA256 が、[Releases](https://github.com/WakaTaira/win-zsh/releases) に表示されている値と同じか確かめてください。違う場合は使わずに削除してください。
 
@@ -270,7 +352,7 @@ win-zsh は、`fork()` のために自分のプロセスを複製し、`kill -IN
 pwsh scripts/package.ps1 -Version 5.9.3-windows.5
 ```
 
-zip には、本家 `zsh` と PCRE2 のライセンス（`LICENSE-zsh`、`LICENSE-pcre2`）も入ります。作る前に `zsh.exe` で `zsh/pcre` を読み込めることを確かめ、読み込めなければ中止します。できた zip は Microsoft Defender で検査し、脅威が見つかれば削除して中止します。
+zip には、本家 `zsh`・PCRE2・Unicode のデータのライセンス（`LICENSE-zsh`、`LICENSE-pcre2`、`LICENSE-unicode`）も入ります。作る前に `zsh.exe` で `zsh/pcre` を読み込めることを確かめ、読み込めなければ中止します。できた zip は Microsoft Defender で検査し、脅威が見つかれば削除して中止します。
 
 ## 詳しい文書
 
@@ -282,6 +364,6 @@ zip には、本家 `zsh` と PCRE2 のライセンス（`LICENSE-zsh`、`LICENS
 
 このリポジトリのコードは [MIT License](LICENSE) です。ただし、本家 `zsh` に由来する部分（`patches/` の内容と、ビルドした `zsh.exe`・付属関数）には、本家のライセンス（[LICENCE](https://github.com/zsh-users/zsh/blob/master/LICENCE)）が適用されます。
 
-`zsh.exe` に組み込む [PCRE2](https://github.com/PCRE2Project/pcre2) には、[BSD ライセンス](https://github.com/PCRE2Project/pcre2/blob/main/LICENCE.md)が適用されます。
+`zsh.exe` に組み込む [PCRE2](https://github.com/PCRE2Project/pcre2) には、[BSD ライセンス](https://github.com/PCRE2Project/pcre2/blob/main/LICENCE.md)が適用されます。文字の幅と種類の表は Unicode のデータから作っており、[Unicode のライセンス](win32/src/LICENSE-unicode)が適用されます。
 
 本家の付属関数のうち、GPL の補完関数（`_darcs`、`_osc`、`_qdbus`、`_zypper`）は配布版の zip に含めていません。自分でビルドした場合は含まれます。
