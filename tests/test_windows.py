@@ -40,6 +40,7 @@ import windows_files
 import windows_mkfifo
 import windows_notify
 import windows_pipes
+import windows_poll
 import windows_trace
 import windows_watch
 from offscreen import ensure_offscreen
@@ -1333,6 +1334,11 @@ def test_file_operations(exe: Path) -> None:
     run_script(windows_files, exe)
 
 
+def test_poll_and_zpty(exe: Path) -> None:
+    """poll と select による待機と、zpty (tests/windows_poll.py)。"""
+    run_script(windows_poll, exe)
+
+
 def test_trace_log(exe: Path) -> None:
     """WINZSH_TRACE (tests/windows_trace.py)。"""
     run_script(windows_trace, exe)
@@ -1565,7 +1571,9 @@ def test_home_on_missing_drive(exe: Path) -> None:
     check(done, [home])
 
 
-def run_with_env(exe: Path, folder: Path, script: str, env: dict[str, str]) -> list[str]:
+def run_with_env(
+    exe: Path, folder: Path, script: str, env: dict[str, str]
+) -> list[str]:
     done = subprocess.run(
         [str(exe), "-fc", script],
         cwd=folder,
@@ -2066,6 +2074,137 @@ def test_device_names_with_colon(exe: Path) -> None:
         script = f"cd -- {shlex.quote(Path(work).as_posix())}; print x > NUL:; print $?; print x > nul:; print x > com9:"
         check(zsh(exe, "-fc", script).stdout.split(), ["0"])
         check(os.listdir(work), [])
+
+
+READ_LINES = r"""
+zmodload zsh/system zsh/zselect
+rest() { local x; sysread x; print -r -- "rest=${(q)x}" }
+print -l a b c d > f
+{ read x; print $x; rest } < f
+{ read x; ( read y; print $x $y ); read z; print $z; rest } < f
+cat f | { read x; ( read y; print $x $y ); read z; print $z; rest }
+print -rn -- $'one\\\ntwo\nthree' | { read x; print $x; read x; print $? $x }
+{ print -n ab; zselect -t 5; print -n c; zselect -t 5; print d } | { read x; print $x; rest }
+{ print -r -- ${(l:4095::x:)}; print -r -- ${(l:4096::y:)}; print -r -- ${(l:4094::z:)}あ; print end } > b
+while read -r l; do print -r -- $#l ${l[-1]}; done < b
+cat b | while read -r l; do print -r -- $#l ${l[-1]}; done
+print -rn -- 'aあbあc' | { read -d あ x; print $x; rest }
+print -rn -- $'p q\0r\0' | { read -rd '' x y; print $x $y; read -t 1 -rd '' x; print $x }
+exec 5<f; read -u5 x; read -u5 -A y; print $x $y; rest <&5; exec 5<&-
+TRAPUSR1() { read inner; print inner=$inner }
+{ print l1; print l2; print l3; zselect -t 30; print l4 } | {
+  read x; kill -USR1 $sysparams[pid]; read y; read z; print $x $y $z
+}
+"""
+READ_RESULTS = r"""a
+rest=b$'\n'c$'\n'd$'\n'
+a b
+c
+rest=d$'\n'
+a b
+c
+rest=d$'\n'
+onetwo
+1 three
+abcd
+rest=''
+4095 x
+4096 y
+4095 あ
+3 d
+4095 x
+4096 y
+4095 あ
+3 d
+a
+rest=bあc
+p q
+r
+a b
+rest=c$'\n'd$'\n'
+inner=l2
+l1 l3 l4
+"""
+
+
+def test_read_stops_after_line(exe: Path) -> None:
+    """read が 1 行分だけを消費し、残りを次の読み手へ渡すこと。まとめて読んでいることが、結果に現れないこと。"""
+    with work_dir() as work:
+        done = in_dir(exe, work, READ_LINES)
+    check((done.stderr, done.stdout), ("", READ_RESULTS))
+
+
+def test_read_is_fast(exe: Path) -> None:
+    """read が、1 バイトごとに OS を呼ばないこと。混雑の影響を除くため、最も速い回で判断する。"""
+    script = """
+zmodload zsh/datetime; print -rn -- ${(l:1000000::x:)} > f
+repeat 5 { s=$EPOCHREALTIME; read -rd '' x < f; print $(( (EPOCHREALTIME - s) * 1000 )) $#x }
+repeat 5 { cat f | { s=$EPOCHREALTIME; read -rd '' x; print $(( (EPOCHREALTIME - s) * 1000 )) $#x } }
+"""
+    with work_dir() as work:
+        lines = [x.split() for x in in_dir(exe, work, script).stdout.splitlines()]
+    check([size for _, size in lines], ["1000000"] * 10)
+    for part in (lines[:5], lines[5:]):
+        fastest = min(float(ms) for ms, _ in part)
+        assert fastest < 250, f"{fastest} ミリ秒"
+
+
+def test_command_output_at_buffer_edge(exe: Path) -> None:
+    """読み取りの境目に CR LF や複数バイトの文字があっても、出力を正しく取り込むこと。"""
+    script = r"""
+for n in {4090..4097}; do
+  print -rn -- ${(l:n::x:)}$'\r\n'あ${(l:n::y:)}い$'\r\n' > f
+  want=${(l:n::x:)}$'\n'あ${(l:n::y:)}い
+  [[ $(<f) == $want && "$(cat f)" == $want ]] || print "違う: $n"
+done
+print done
+"""
+    with work_dir() as work:
+        check(in_dir(exe, work, script).stdout, "done\n")
+
+
+def test_bare_redirection_shows_file(exe: Path) -> None:
+    """コマンドの無い < file が、日本語の行を落とさず、改行も変えずに中身を出すこと。cat という関数は動かさないこと。"""
+    text = "日本語の内容\nhello\n1日本語\n"
+    script = """
+show() { read x; print "own $x" }
+cat() { print wrapped; for f; < $f }
+{ < ja.txt; print $?; cat ja.txt; unfunction cat; READNULLCMD=show; < ja.txt } > out
+"""
+    with work_dir() as work:
+        Path(work, "ja.txt").write_text(text, "utf-8", newline="\n")
+        in_dir(exe, work, script)
+        out = Path(work, "out").read_bytes().decode()
+    check(out, f"{text}0\nwrapped\n{text}own 日本語の内容\n")
+
+
+def test_print_into_variable(exe: Path) -> None:
+    """print と printf の -v、-z、-s が、一時ファイルに頼らず、値をそのまま受け取ること。"""
+    script = r"""
+TMPPREFIX=/no/such/dir/zsh; x=old; printf -v x '%05d' 5; print $? $x
+printf -v x '%s' $'a\0b\r\n\x1a\r'; print -r -- $#x ${(q)x}
+f() { local y; printf -v y '<%s>' in; print -v z -- $y; (( ${#y} * 7 )) }; functions -M f 0 0
+printf -v x 'n=%d %s' 'f()' end; print -r -- $x $z
+print -v x -r -- ${(l:1048576::あ:)}; print $#x ${x[-1]}
+print -v x -C 2 a b c d; print -r -- ${(q)x}
+typeset -a a; printf -v a '<%f>' nan 1 -inf 2; print -r -- $a
+printf -v x '%z' 1 2>/dev/null; print -r -- $? ${(q)x}
+print -z 'from stack'; read -z x; print $x; print -s 'from history'; print $history[$HISTCMD]
+print still
+"""
+    expected = r"""0 00005
+7 a$'\0'b$'\r'$'\n'$'\032'$'\r'
+n=28 end <in>
+1048576 あ
+a\ \ c$'\n'b\ \ d$'\n'
+<nan> <1.000000> <-inf> <2.000000>
+1 a\ \ c$'\n'b\ \ d$'\n'
+from stack
+from history
+still
+"""
+    done = zsh(exe, "-fc", script)
+    check((done.stderr, done.stdout), ("", expected))
 
 
 def test_symbols_in_tmp_arguments(exe: Path) -> None:

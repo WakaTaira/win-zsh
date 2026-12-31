@@ -1034,6 +1034,50 @@ def test_trapalrm_while_idle(s: Session) -> None:
     expect(s, "ALRM.*ALRM", 8)
 
 
+def test_zle_watches_reused_fd(s: Session) -> None:
+    """zle -F の関数の中で FD を閉じ、同じ番号で次の監視を始めても、打鍵を待たずに通知が届くこと。
+
+    zsh-autocomplete のように、処理が終わるたびに次の処理を始めるプラグインが頼る動作である。
+    """
+    for line in (
+        "zmodload zsh/system zsh/zselect; watch() { exec 7< <(eval $1); zle -F 7 $2 }",
+        "first() { sysread -i 7 c; zle -F 7; exec 7<&-; watch $next second }",
+        "second() { zle -I; if sysread -i 7 c; then print GOT $c; else print END; zle -F 7; exec 7<&-; fi }",
+    ):
+        run(s, line, "")
+    for text, pattern in (("", "END"), ("print data", "GOT data.*END")):
+        run(s, f"next='zselect -t 20; {text}'; print SET", r"\nSET")
+        s.mark()
+        s.send("watch 'zselect -t 20' first\r")
+        expect(s, pattern + ".*" + PROMPT)
+
+
+def test_ctrl_c_stops_zpty_write(s: Session) -> None:
+    """読まないコマンドへの zpty -w を、Ctrl-C で止められること。"""
+    run(
+        s,
+        "zmodload zsh/zpty zsh/zselect; zpty p 'zselect -t 6000'; print SET",
+        r"\nSET",
+    )
+    s.mark()
+    s.send("print START; zpty -w p ${(l:300000::x:)}\r")
+    expect(s, r"\nSTART")
+    time.sleep(0.5)
+    s.mark()
+    s.send("\x03")
+    expect(s, PROMPT, 5)
+    run(s, "zpty -d p; print alive", r"\nalive")
+
+
+def test_bare_redirection_in_terminal(s: Session) -> None:
+    """端末での < file が、短い日本語のファイルを、キーを待たずに表示すること。"""
+    if not (shutil.which("less") or shutil.which("cat")):
+        print("SKIP: less も cat も無い")
+        return
+    run(s, "unset LESS; print -l 日本語の内容 hello > ja.txt; print SET", r"\nSET")
+    run(s, "< ja.txt", "日本語の内容.*hello")
+
+
 def test_zle_watches_socket(s: Session) -> None:
     """プロンプトで待っている間にソケットへ届いたデータを、zle -F の関数が受け取ること。"""
     with socket.create_server(("127.0.0.1", 0)) as listener:

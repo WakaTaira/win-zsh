@@ -612,30 +612,98 @@ int wzsh_open(const char *pathname, int flags, ...) {
     return fd;
 }
 
-/*
- * パイプのポーリング 1 回分の待機。シグナルイベントでも起きる。
- * 通常の待機は 15.6ms 単位に丸められ $(...) が遅くなるため、高分解能タイマーを使い、
- * 待ち始めは 0.2ms、長く待つほど 5ms まで間隔を延ばす。
- */
-void wzsh_wait_poll_tick(unsigned idle) {
+/* 通常の待機は 15.6ms 単位に丸められるため、短い待機に使う高分解能タイマー。非継承であるため、fork した子では作り直す */
+static HANDLE tick_timer(void) {
     static HANDLE s_timer;
     static DWORD s_timer_owner;
     if (s_timer_owner != g_real_pid) {
-        /* タイマーは非継承であるため、fork した子では作り直す */
         s_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         s_timer_owner = g_real_pid;
     }
-    HANDLE waits[2];
+    return s_timer;
+}
+
+/*
+ * span (100ns 単位) が過ぎるか、シグナルが届くか、terminal に入力が届くまで待つ。terminal は NULL でもよい。
+ * terminal のために起きたなら 1 を返す。
+ */
+static int wait_for_tick(int64_t span, HANDLE terminal) {
+    HANDLE waits[3], timer = tick_timer();
     DWORD n = 0;
-    LARGE_INTEGER due;
-    due.QuadPart = idle < 50 ? -2000 : idle < 100 ? -10000 : -50000;
-    if (s_timer && SetWaitableTimer(s_timer, &due, 0, NULL, NULL, FALSE)) waits[n++] = s_timer;
+    LARGE_INTEGER due = { .QuadPart = -span };
+    if (terminal) waits[n++] = terminal;
+    if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) waits[n++] = timer;
     if (g_my_sig_event) waits[n++] = g_my_sig_event;
-    if (n) {
-        WaitForMultipleObjects(n, waits, FALSE, 5);
-    } else {
-        Sleep(1);
+    DWORD woke = n ? WaitForMultipleObjects(n, waits, FALSE, (DWORD)(span / 10000) + 1) : WAIT_FAILED;
+    /* 閉じられた端末は待てない。間を置かずに戻ると、呼び出し元が CPU を使い続ける */
+    if (woke == WAIT_FAILED) Sleep(1);
+    return terminal && woke == WAIT_OBJECT_0;
+}
+
+/* 待ち始めてから idle 回目の間隔 (100ns 単位)。$(...) などを遅くしないよう短く始め、負荷を抑えるために延ばしていく */
+static int64_t tick_span(unsigned idle) {
+    return idle < 50 ? 2000 : idle < 100 ? 10000 : 50000;
+}
+
+/* パイプのポーリング 1 回分の待機。シグナルイベントでも起きる */
+void wzsh_wait_poll_tick(unsigned idle) {
+    wait_for_tick(tick_span(idle), NULL);
+}
+
+/* 相手側が閉じたことを表すエラーか。パイプの読み手には、入力の終わりとして見せる */
+static int is_disconnected(DWORD err) {
+    return err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_NO_DATA;
+}
+
+/*
+ * パイプにデータが届くまで待ち、すぐに読める長さを返す。終わりなら 0、失敗や中断なら -1 を返す。
+ * delim が負でなければ、区切りの後ろを読まずに済むよう、その次までの長さにする。buf は中身の下見に使う。
+ * Peek できないハンドルでは、待たずに count を返す。ソケットだと分かれば、FD の種別を直して -1 を返す。
+ */
+static ssize_t wait_pipe_data(int fd, HANDLE h, char *buf, DWORD count, int delim) {
+    ULONGLONG wait_start = GetTickCount64();
+    for (unsigned idle = 0;; idle++) {
+        wzsh_console_note_wait(wait_start);
+        if (wzsh_check_signals() > 0) {
+            errno = EINTR;
+            return -1;
+        }
+        DWORD avail = 0, seen = 0;
+        if (!PeekNamedPipe(h, delim >= 0 ? buf : NULL, delim >= 0 ? count : 0, &seen, &avail, NULL)) {
+            if (is_disconnected(GetLastError())) return 0;
+            return wzsh_socket_adopt(fd) ? -1 : (ssize_t)count;
+        }
+        if (avail > 0) {
+            const char *end = seen ? (const char *)memchr(buf, delim, seen) : NULL;
+            DWORD ready = end ? (DWORD)(end - buf) + 1 : seen ? seen : avail;
+            return ready < count ? ready : count;
+        }
+        if (g_fd_meta[fd].fl_flags & O_NONBLOCK) {
+            errno = EAGAIN;
+            return -1;
+        }
+        wzsh_wait_poll_tick(idle);
     }
+}
+
+static ssize_t read_handle(HANDLE h, void *buf, DWORD count) {
+    DWORD got = 0;
+    if (ReadFile(h, buf, count, &got, NULL)) return (ssize_t)got;
+    DWORD err = GetLastError();
+    if (err == ERROR_HANDLE_EOF || is_disconnected(err)) return 0;
+    wzsh_win32_err_to_errno(err);
+    return -1;
+}
+
+static int is_pipe_type(wzsh_fd_type_t t) {
+    return t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER;
+}
+
+/* パイプから読む。delim の意味は wait_pipe_data() と同じ */
+static ssize_t read_pipe(int fd, HANDLE h, void *buf, DWORD count, int delim) {
+    ssize_t ready = wait_pipe_data(fd, h, (char *)buf, count, delim);
+    if (ready < 0 && g_fd_meta[fd].type == WZSH_FD_SOCKET) return wzsh_socket_read(fd, buf, count);
+    return ready > 0 ? read_handle(h, buf, (DWORD)ready) : ready;
 }
 
 ssize_t wzsh_read(int fd, void *buf, size_t count) {
@@ -663,57 +731,53 @@ ssize_t wzsh_read(int fd, void *buf, size_t count) {
         return -1;
     }
 
-    /* パイプの O_NONBLOCK またはシグナル割り込み可能読み取り */
-    if (t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER) {
-        ULONGLONG wait_start = GetTickCount64();
-        for (unsigned idle = 0;;) {
-            wzsh_console_note_wait(wait_start);
-            if (wzsh_check_signals() > 0) {
-                errno = EINTR;
-                return -1;
-            }
-            DWORD avail = 0;
-            BOOL ok_peek = PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL);
-            if (!ok_peek) {
-                DWORD err = GetLastError();
-                if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_NO_DATA) {
-                    return 0;
-                }
-                if (wzsh_socket_adopt(fd)) return wzsh_socket_read(fd, buf, count);
-                /* PeekNamedPipe 非対応のハンドルでは直接 ReadFile へフォールバックする */
-                break;
-            }
-            if (avail > 0) {
-                DWORD to_read = (count > 0x7fffffff) ? 0x7fffffff : (DWORD)count;
-                if (to_read > avail) to_read = avail;
-                DWORD got = 0;
-                if (!ReadFile(h, buf, to_read, &got, NULL)) {
-                    DWORD err = GetLastError();
-                    if (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA) return 0;
-                    wzsh_win32_err_to_errno(err);
-                    return -1;
-                }
-                return (ssize_t)got;
-            }
-            if (g_fd_meta[fd].fl_flags & O_NONBLOCK) {
-                errno = EAGAIN;
-                return -1;
-            }
-            wzsh_wait_poll_tick(idle++);
-        }
-    }
-
     DWORD to_read = (count > 0x7fffffff) ? 0x7fffffff : (DWORD)count;
-    DWORD got = 0;
-    if (!ReadFile(h, buf, to_read, &got, NULL)) {
-        DWORD err = GetLastError();
-        if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF || err == ERROR_NO_DATA) {
-            return 0;
-        }
-        wzsh_win32_err_to_errno(err);
+    return is_pipe_type(t) ? read_pipe(fd, h, buf, to_read, -1) : read_handle(h, buf, to_read);
+}
+
+/* --- 組み込みの read の先読み --- */
+
+void wzsh_readahead_init(struct wzsh_readahead *ahead, int delim) {
+    ahead->delim = delim;
+    ahead->pos = ahead->len = 0;
+}
+
+/* ファイルを区切りまで読む。まとめて読み、区切りの次まで位置を戻す。後に続くコマンドが、残りを続きから読めるようにする */
+static ssize_t read_file_through(HANDLE h, char *buf, DWORD count, int delim) {
+    ssize_t got = read_handle(h, buf, count);
+    const char *end = got > 0 ? (const char *)memchr(buf, delim, (size_t)got) : NULL;
+    if (!end) return got;
+    ssize_t used = end + 1 - buf;
+    LARGE_INTEGER back = { .QuadPart = used - got };
+    if (used < got && !SetFilePointerEx(h, back, NULL, FILE_CURRENT)) {
+        wzsh_win32_err_to_errno(GetLastError());
         return -1;
     }
-    return (ssize_t)got;
+    return used;
+}
+
+/*
+ * read(fd, c, 1) と同じ結果を返す。OS の読み取りは 1 回に 1 マイクロ秒ほどかかるため、区切りまでをまとめて読む。
+ * 端末やソケットなど、先に読んだ分を戻すことも、消費せずに見ることもできないものは、1 バイトずつ読む。
+ */
+int wzsh_read_byte(int fd, char *c, struct wzsh_readahead *ahead) {
+    if (ahead->pos == ahead->len) {
+        HANDLE h = ahead->delim >= 0 ? wzsh_fd_get_handle(fd) : INVALID_HANDLE_VALUE;
+        wzsh_fd_type_t t = h == INVALID_HANDLE_VALUE ? WZSH_FD_NONE : g_fd_meta[fd].type;
+        ssize_t got;
+        if (is_pipe_type(t)) {
+            got = read_pipe(fd, h, ahead->data, sizeof(ahead->data), ahead->delim);
+        } else if (t == WZSH_FD_FILE && GetFileType(h) == FILE_TYPE_DISK) {
+            got = read_file_through(h, ahead->data, sizeof(ahead->data), ahead->delim);
+        } else {
+            return (int)wzsh_read(fd, c, 1);
+        }
+        if (got <= 0) return (int)got;
+        ahead->pos = 0;
+        ahead->len = (size_t)got;
+    }
+    *c = ahead->data[ahead->pos++];
+    return 1;
 }
 
 /* 書き込みに使うハンドルを返す。読み書き両用で開いた FIFO だけは、読み取りとは別のハンドルになる */
@@ -884,6 +948,27 @@ int wzsh_fcntl(int fd, int cmd, ...) {
     return res;
 }
 
+/*
+ * パイプの読み取り側を調べる。切断は、Linux と同じく、まだ読めるデータが残っていても、POLLIN を求められていなくても知らせる。
+ * ZLE は、切断を一度見た FD の番号を、次からは events を 0 にして見張る。関数の中で閉じて開き直した FD が同じ番号に
+ * なると、この知らせだけが頼りになる。
+ */
+static short probe_pipe(int fd, HANDLE h, short events) {
+    DWORD avail = 0;
+    if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+        if (wzsh_socket_adopt(fd)) return wzsh_socket_probe(h, events);
+        return POLLHUP | (events & POLLIN);
+    }
+    if (avail == 0) return 0;
+    return (events & POLLIN) | (wzsh_pipe_is_closing(h) ? POLLHUP : 0);
+}
+
+static short probe_pty(int fd, short events) {
+    int n = wzsh_pty_readable(fd);
+    if (n == 0) return 0;
+    return (events & POLLIN) | (n < 0 || wzsh_pty_is_closing(fd) ? POLLHUP : 0);
+}
+
 /* 単一 FD の読み書き可能状態をノンブロッキング検査する */
 static short probe_fd_events(int fd, short events) {
     if (fd < 0 || fd >= WZSH_MAX_FDS) return POLLNVAL;
@@ -894,23 +979,14 @@ static short probe_fd_events(int fd, short events) {
     wzsh_fd_type_t t = g_fd_meta[fd].type;
     if (t == WZSH_FD_SOCKET) return wzsh_socket_probe(h, events);
 
-    if (events & POLLIN) {
-        if (t == WZSH_FD_CONSOLE_IN) {
-            if (wzsh_console_input_ready(h)) rev |= POLLIN;
-        } else if (t == WZSH_FD_PTY_MASTER || t == WZSH_FD_PTY_SLAVE) {
-            int n = wzsh_pty_readable(fd);
-            if (n != 0) rev |= n > 0 ? POLLIN : POLLIN | POLLHUP;
-        } else if (t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER) {
-            DWORD avail = 0;
-            if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
-                if (wzsh_socket_adopt(fd)) return wzsh_socket_probe(h, events);
-                rev |= POLLHUP | POLLIN;
-            } else if (avail > 0) {
-                rev |= POLLIN;
-            }
-        } else {
-            rev |= POLLIN;
-        }
+    /* 書き込めるかだけを尋ねられたパイプは、読み取り側として調べない */
+    int reading = (events & POLLIN) || events == 0;
+    if (t == WZSH_FD_PTY_MASTER || t == WZSH_FD_PTY_SLAVE) {
+        if (reading) rev |= probe_pty(fd, events);
+    } else if (t == WZSH_FD_PIPE || t == WZSH_FD_FIFO_SERVER) {
+        if (reading) rev |= probe_pipe(fd, h, events);
+    } else if ((events & POLLIN) && (t != WZSH_FD_CONSOLE_IN || wzsh_console_input_ready(h))) {
+        rev |= POLLIN;
     }
     if (events & POLLOUT) {
         rev |= POLLOUT;
@@ -918,19 +994,42 @@ static short probe_fd_events(int fd, short events) {
     return rev;
 }
 
-/* 端末の入力を待つか */
-static int polls_terminal(const struct wzsh_pollfd *fds, nfds_t nfds) {
+/* 端末の入力を待つなら、そのハンドルを返す。待たなければ NULL を返す */
+static HANDLE polled_terminal(const struct wzsh_pollfd *fds, nfds_t nfds) {
     for (nfds_t i = 0; i < nfds; i++) {
         int fd = fds[i].fd;
-        if (fd >= 0 && fd < WZSH_MAX_FDS && (fds[i].events & POLLIN) && g_fd_meta[fd].type == WZSH_FD_CONSOLE_IN) return 1;
+        if (fd < 0 || fd >= WZSH_MAX_FDS || !(fds[i].events & POLLIN) || g_fd_meta[fd].type != WZSH_FD_CONSOLE_IN) continue;
+        HANDLE h = wzsh_fd_get_handle(fd);
+        return h == INVALID_HANDLE_VALUE ? NULL : h;
+    }
+    return NULL;
+}
+
+/* 繰り返し調べなければ変化に気付けない FD があるか。端末は入力が届いた時点で起きられ、ファイルは待つ必要がない */
+static int needs_polling(const struct wzsh_pollfd *fds, nfds_t nfds) {
+    for (nfds_t i = 0; i < nfds; i++) {
+        int fd = fds[i].fd;
+        if (fd >= 0 && fd < WZSH_MAX_FDS && g_fd_meta[fd].type != WZSH_FD_CONSOLE_IN) return 1;
     }
     return 0;
 }
 
-static int poll_until_ready(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
-    DWORD start_tick = GetTickCount();
-    for (;;) {
-        if (wzsh_check_signals() > 0) {
+/*
+ * poll() で次に調べるまでの間隔 (100ns 単位)。プロンプトで FD を見張り続けても負荷にならないよう、
+ * 約 2 秒動きが無ければさらに延ばす。端末だけを待つときも、端末のクローズなどに気付けるよう時々起きる。
+ */
+static int64_t poll_span(unsigned idle, int polling) {
+    enum { QUIET_TICKS = 500, QUIET_SPAN = 150000 };
+    return polling && idle < QUIET_TICKS ? tick_span(idle) : QUIET_SPAN;
+}
+
+/* timeout_ms が負なら無期限に待つ */
+static int poll_until_ready(struct wzsh_pollfd *fds, nfds_t nfds, int64_t timeout_ms, HANDLE terminal) {
+    uint64_t start = wzsh_monotonic_100ns();
+    int polling = needs_polling(fds, nfds), terminal_woke = 0;
+    for (unsigned idle = 0;; idle++) {
+        /* 待たずに調べるだけなら、Linux と同じく中断とは扱わない。本家の ztcp -t と zsocket -t は、中断をエラーとみなす */
+        if (wzsh_check_signals() > 0 && timeout_ms != 0) {
             errno = EINTR;
             return -1;
         }
@@ -943,37 +1042,33 @@ static int poll_until_ready(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
             fds[i].revents = r;
             if (r != 0) ready_count++;
         }
-        if (ready_count > 0 || timeout == 0) {
+        if (ready_count > 0 || timeout_ms == 0) {
             return ready_count;
         }
 
         wzsh_console_check_busy_widget();
-        DWORD wait_ms = 10;
-        if (timeout > 0) {
-            DWORD elapsed = GetTickCount() - start_tick;
-            if (elapsed >= (DWORD)timeout) return 0;
-            DWORD rem = (DWORD)timeout - elapsed;
-            if (rem < wait_ms) wait_ms = rem;
+        int64_t span = poll_span(terminal_woke ? 0 : idle, polling || terminal_woke);
+        if (timeout_ms > 0) {
+            int64_t left = timeout_ms * 10000 - (int64_t)(wzsh_monotonic_100ns() - start);
+            if (left <= 0) return 0;
+            if (left < span) span = left;
         }
-        if (g_my_sig_event) {
-            if (WaitForSingleObject(g_my_sig_event, wait_ms) == WAIT_OBJECT_0) {
-                if (wzsh_check_signals() > 0) {
-                    errno = EINTR;
-                    return -1;
-                }
-            }
-        } else {
-            Sleep(wait_ms);
-        }
+        /* 起きても読めるものが無かった端末は、続けて待たない。起き続ける端末で CPU を使い切らないためである */
+        terminal_woke = wait_for_tick(span, terminal_woke ? NULL : terminal);
     }
 }
 
-int wzsh_poll(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
-    if (!polls_terminal(fds, nfds)) return poll_until_ready(fds, nfds, timeout);
+static int poll_fds(struct wzsh_pollfd *fds, nfds_t nfds, int64_t timeout_ms) {
+    HANDLE terminal = polled_terminal(fds, nfds);
+    if (!terminal) return poll_until_ready(fds, nfds, timeout_ms, NULL);
     wzsh_console_begin_read();
-    int n = poll_until_ready(fds, nfds, timeout);
+    int n = poll_until_ready(fds, nfds, timeout_ms, terminal);
     wzsh_console_end_read();
     return n;
+}
+
+int wzsh_poll(struct wzsh_pollfd *fds, nfds_t nfds, int timeout) {
+    return poll_fds(fds, nfds, timeout);
 }
 
 int wzsh_select(int nfds, wzsh_fd_set *readfds, wzsh_fd_set *writefds,
@@ -982,9 +1077,9 @@ int wzsh_select(int nfds, wzsh_fd_set *readfds, wzsh_fd_set *writefds,
         errno = EINVAL;
         return -1;
     }
-    struct wzsh_pollfd pfds[256];
+    struct wzsh_pollfd pfds[WZSH_FD_SETSIZE];
     nfds_t pcnt = 0;
-    for (int fd = 0; fd < nfds && pcnt < 256; fd++) {
+    for (int fd = 0; fd < nfds; fd++) {
         short ev = 0;
         if (readfds && WZSH_FD_ISSET(fd, readfds)) ev |= POLLIN;
         if (writefds && WZSH_FD_ISSET(fd, writefds)) ev |= POLLOUT;
@@ -997,13 +1092,14 @@ int wzsh_select(int nfds, wzsh_fd_set *readfds, wzsh_fd_set *writefds,
         }
     }
 
-    int tms = -1;
+    int64_t timeout_ms = -1;
     if (timeout) {
-        tms = (int)(timeout->tv_sec * 1000 + (timeout->tv_usec + 999) / 1000);
-        if (tms < 0) tms = 0;
+        /* tv_sec は 32 ビットであり、そのままミリ秒に直すと約 25 日であふれる */
+        timeout_ms = (int64_t)timeout->tv_sec * 1000 + (timeout->tv_usec + 999) / 1000;
+        if (timeout_ms < 0) timeout_ms = 0;
     }
 
-    int rc = wzsh_poll(pfds, pcnt, tms);
+    int rc = poll_fds(pfds, pcnt, timeout_ms);
     if (rc < 0) return -1;
 
     if (readfds) WZSH_FD_ZERO(readfds);
@@ -1164,6 +1260,15 @@ int wzsh_msync(void *addr, size_t length, int flags) {
 }
 
 /*
+ * 書き込みのための fdopen() を断るべき FD か。CRT は向きを調べず、書き出すまで失敗しないため、
+ * 長い出力ではエラーを見落とす。受け継いだ標準入力は、実際に書けるハンドルであることがあるため、権限を調べる。
+ */
+static int refuses_writing(int fd) {
+    if ((g_fd_meta[fd].fl_flags & O_ACCMODE) != O_RDONLY) return 0;
+    return g_fd_meta[fd].type == WZSH_FD_DEVNULL || !wzsh_is_writable_handle(wzsh_fd_get_handle(fd));
+}
+
+/*
  * fdopen() 実装:
  * zsh の SHTTY (/dev/tty を O_RDWR で開いた FD) は入力待機の都合上 CONIN$ を保持しているため、
  * shout = fdopen(SHTTY, "w") で書き込みストリームを作る際は専用の CONOUT$ FD を割り当てて結合する。
@@ -1200,6 +1305,10 @@ FILE *wzsh_fdopen(int fd, const char *mode) {
             }
         }
     }
+    if ((mode[0] == 'w' || mode[0] == 'a') && refuses_writing(fd)) {
+        errno = EINVAL;
+        return NULL;
+    }
     return _fdopen(fd, mode);
 }
 
@@ -1209,6 +1318,8 @@ int wzsh_fclose(FILE *fp) {
         errno = EINVAL;
         return EOF;
     }
+    int mem_rc;
+    if (wzsh_memstream_close(fp, &mem_rc)) return mem_rc;
     int fd = _fileno(fp);
     int flush_rc = wzsh_fflush(fp); /* 切断されたパイプなら、ここで SIGPIPE になる */
     int known = fd >= 0 && fd < WZSH_MAX_FDS;

@@ -7,7 +7,7 @@
   Src/exec.c  +45 -3
 
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..257cc7742 100644
+index 5b4370441..8d990a5cb 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -328,6 +328,17 @@ zfork(struct timeval *tv)
@@ -53,7 +53,7 @@ index 5b4370441..257cc7742 100644
  
  	ltype = WC_LIST_TYPE(code);
  	csp = cmdsp;
-@@ -2935,6 +2965,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+@@ -2935,6 +2989,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
      int fil, dfil, is_cursh = 0, do_exec = 0, redir_err = 0, i;
      int nullexec = 0, magic_assign = 0, forked = 0, old_lastval;
      int is_shfunc = 0, is_builtin = 0, is_exec = 0, use_defpath = 0;
@@ -61,7 +61,7 @@ index 5b4370441..257cc7742 100644
      /* Various flags to the command. */
      int cflags = 0, orig_cflags = 0, checked = 0, oautocont = -1;
      FILE *oxtrerr = xtrerr, *newxtrerr = NULL;
-@@ -3638,6 +3669,16 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+@@ -3638,6 +3700,16 @@ execcmd_exec(Estate state, Execcmd_params eparams,
  
      /* This is nonzero if the command is a current shell procedure? */
      is_cursh = (is_builtin || is_shfunc || nullexec || type >= WC_CURSH);
@@ -78,7 +78,7 @@ index 5b4370441..257cc7742 100644
  
      /**************************************************************************
       * Do we need to fork?  We need to fork if:                               *
-@@ -3663,7 +3704,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+@@ -3663,7 +3735,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
  
      if (!forked) {
  	if (!do_exec &&
@@ -87,7 +87,7 @@ index 5b4370441..257cc7742 100644
  	     (!is_cursh && (last1 != 1 || nsigtrapped || havefiles() ||
  			    fdtable_flocks)))) {
  	    switch (execcmd_fork(state, how, type, varspc, &filelist,
-@@ -4093,7 +4134,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+@@ -4093,7 +4165,7 @@ execcmd_exec(Estate state, Execcmd_params eparams,
  		 * but not if it's a builtin.
  		 */
  		int flags = 0;
@@ -96,7 +96,7 @@ index 5b4370441..257cc7742 100644
  		    flags |= ADDVAR_EXPORT;
  		if (restorelist)
  		    flags |= ADDVAR_RESTORE;
-@@ -4366,13 +4407,19 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+@@ -4366,13 +4438,19 @@ execcmd_exec(Estate state, Execcmd_params eparams,
  	    if (fdtable[i] != FDT_UNUSED)
  		close(i);
  	closem(FDT_UNUSED, 1);
@@ -117,7 +117,7 @@ index 5b4370441..257cc7742 100644
      if (isset(POSIXBUILTINS) &&
  	(cflags & (BINF_PSPECIAL|BINF_EXEC)) &&
  	!(orig_cflags & BINF_COMMAND)) {
-@@ -5008,7 +5061,11 @@ getoutputfile(char *cmd, char **eptr)
+@@ -5008,7 +5092,11 @@ getoutputfile(char *cmd, char **eptr)
  static char *
  namedpipe(void)
  {

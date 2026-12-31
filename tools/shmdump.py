@@ -98,6 +98,8 @@ class Pty(C.Structure):
         ("id", C.c_int),
         ("owner_pid", W.DWORD),
         ("fg_pgid", W.DWORD),
+        ("leader_pid", W.DWORD),
+        ("leader_start", C.c_uint64),
         ("eof_count", W.LONG),
         ("tio", Termios),
         ("winsize", C.c_ushort * 4),

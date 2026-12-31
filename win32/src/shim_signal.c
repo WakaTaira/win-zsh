@@ -758,6 +758,8 @@ int wzsh_signal_session_process(DWORD target_pid, int sig) {
     if (!slot) return 0;
 
     if (fx.job_op) apply_job_effect(target_pid, &fx, sig);
+    /* 強制終了された zsh は、自分では後始末ができない */
+    if (sig == SIGKILL && target_pid != g_my_pid) wzsh_pty_hang_up_owned_by(target_pid);
     for (int held = 1; held < NSIG; held++) {
         if (fx.held_sigs & SIGBIT(held)) wzsh_signal_session_process(target_pid, held);
     }
@@ -813,7 +815,7 @@ static void trace_kill(pid_t target, int sig, int result) {
 
 /* 自分を終わらせるシグナルでは戻らない。その場合は signal の行だけが残る */
 int wzsh_kill(pid_t pid, int sig) {
-    int rc = send_signal(pid, sig);
+    int rc = wzsh_pty_take_repeated_hangup(pid, sig) ? 0 : send_signal(pid, sig);
     if (g_trace_enabled) trace_kill(pid, sig, rc);
     return rc;
 }

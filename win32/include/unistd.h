@@ -84,6 +84,18 @@ long wzsh_sysconf(int name);
 int wzsh_nice(int inc);
 void wzsh_sync(void);
 
+/*
+ * 組み込みの read が 1 行の中で先に読んだ分。区切りの後ろは読まないため、行を読み終えたときには必ず空になる。
+ * read の呼び出しごとに用意する。静的な領域に置くと、trap などの中の別の read と混ざる。
+ */
+struct wzsh_readahead {
+    int delim;                      /* 区切りのバイト。-1 なら先読みしない */
+    size_t pos, len;
+    char data[4096];
+};
+void wzsh_readahead_init(struct wzsh_readahead *ahead, int delim);
+int wzsh_read_byte(int fd, char *c, struct wzsh_readahead *ahead);
+
 #ifndef WINZSH_SHIM_IMPL
 #define fork      wzsh_fork
 #define vfork     wzsh_fork

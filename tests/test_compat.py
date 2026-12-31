@@ -17,6 +17,7 @@ import argparse
 import difflib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -94,15 +95,37 @@ def run_case(exe: Path, case: Path, msys: Path) -> tuple[str, bool]:
             pass
 
 
+# 記録に使う隔離環境。/home と /mnt を空のメモリ上のフォルダで覆い、台本が利用者のファイルに触れられないようにする。
+# 覆ったフォルダは終了と共に無くなるため、後片付けで消すものは無い
+RECORD_SCRIPT = r"""
+set -e
+for dir in /home /mnt /tmp; do mount -t tmpfs tmpfs "$dir"; done
+[ -z "$(ls -A /home)$(ls -A /mnt)" ] || exit 9
+mkdir /tmp/work
+cd /tmp/work
+cat > /tmp/case.zsh
+HOME=/tmp/work LANG=C.UTF-8 exec timeout 30 zsh -f /tmp/case.zsh 2>&1 </dev/null
+"""
+
+
 def record_case(case: Path) -> str:
-    """WSL の zsh で台本を実行し、出力を返す。"""
-    script = 'd=$(mktemp -d); cat > "$d.zsh"; cd "$d"; HOME=$d LANG=C.UTF-8 zsh -f "$d.zsh" 2>&1 </dev/null; cd /; rm -rf "$d" "$d.zsh"'
+    """WSL の zsh で台本を実行し、出力を返す。隔離環境を作れなければ止まる。"""
     done = subprocess.run(
-        ["wsl", "-e", "sh", "-lc", script],
-        input=case.read_bytes(),
+        [
+            "wsl",
+            "-e",
+            "sh",
+            "-lc",
+            f"exec unshare -Urm sh -c {shlex.quote(RECORD_SCRIPT)}",
+        ],
+        input=case.read_bytes().replace(b"\r\n", b"\n"),
         capture_output=True,
         timeout=TIMEOUT,
     )
+    if done.returncode in (9, 124) or done.stderr:
+        raise SystemExit(
+            f"{case.name} を記録できない: {done.stderr.decode('utf-8', 'replace')}"
+        )
     return decode(done.stdout)
 
 

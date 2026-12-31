@@ -29,6 +29,12 @@ static ACCESS_MASK granted_access(HANDLE h) {
     return NtQueryObject(h, 0, &info, sizeof(info), NULL) == STATUS_SUCCESS ? info.access : 0;
 }
 
+/* 書き込みの権限を持つハンドルか。調べられなければ、書けるものとみなす */
+int wzsh_is_writable_handle(HANDLE h) {
+    ACCESS_MASK access = granted_access(h);
+    return !access || (access & (FILE_WRITE_DATA | FILE_APPEND_DATA));
+}
+
 /* 継承できる複製を作る。access が 0 なら元と同じ権限にする */
 static HANDLE duplicate(HANDLE h, DWORD access) {
     HANDLE self = GetCurrentProcess(), copy = NULL;

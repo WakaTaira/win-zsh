@@ -6,7 +6,7 @@
   Src/hashtable.c  +22 -6
 
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..257cc7742 100644
+index 5b4370441..8d990a5cb 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -994,11 +1010,15 @@ findcmd(char *arg0, int docopy, int default_path)

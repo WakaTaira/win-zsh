@@ -146,6 +146,7 @@
 #define HAVE_REALPATH 1
 #define REALPATH_ACCEPTS_NULL 1
 #define HAVE_MKSTEMP 1
+#define HAVE_OPEN_MEMSTREAM 1
 /* HAVE__MKTEMP は無効化し、仮想パス対応の wzsh_mktemp (mktemp) を使用する */
 #define HAVE_PATHCONF 1
 #define HAVE_SYSCONF 1

@@ -186,6 +186,65 @@ def test_zftp_timeout(exe: Path) -> None:
         check(time.monotonic() - began < 4, True)
 
 
+def test_signals_do_not_break_sockets(exe: Path) -> None:
+    """trap を設定したシグナルを受け続けても、接続と、待たない確認が「interrupt」で失敗しないこと。"""
+    loop = """
+zmodload zsh/net/socket; cd $WORK; hits=0; TRAPUSR1() { (( ++hits )) }
+zsocket -l ./s.sock; l=$REPLY; ztcp -l $PORT; t=$REPLY
+( trap - USR1; repeat 100 { zselect -t 2; kill -USR1 $$ } 2>/dev/null ) &
+until (( hits >= 60 )); do
+  zsocket ./s.sock; fd=$REPLY; zsocket -a $l; exec {fd}>&- {REPLY}>&-
+  repeat 20 { ztcp -t -a $t; zsocket -t -a $l }
+done
+print reached
+"""
+    with work_dir() as work:
+        env = {"WORK": Path(work).as_posix(), "PORT": str(free_port())}
+        for _ in range(2):
+            check(run(exe, PRELUDE + loop, 60, **env), "reached\n")
+            Path(work, "s.sock").unlink()
+
+
+def test_connect_from_trap(exe: Path) -> None:
+    """接続を待つ間に動いた trap が別の接続をしても、どちらも成功すること。"""
+    script = """
+zmodload zsh/net/socket; cd $WORK; hits=0
+meet() {
+  local REPLY fd; zsocket ./s.sock || print failed; fd=$REPLY
+  zsocket -a $l; exec {fd}>&- {REPLY}>&-
+}
+TRAPUSR1() { meet; (( ++hits )) }
+zsocket -l ./s.sock; l=$REPLY
+( trap - USR1; repeat 100 { zselect -t 2; kill -USR1 $$ } 2>/dev/null ) &
+until (( hits >= 60 )); do meet; done
+print reached
+"""
+    with work_dir() as work:
+        check(run(exe, PRELUDE + script, 60, WORK=Path(work).as_posix()), "reached\n")
+
+
+def test_unix_socket_names(exe: Path) -> None:
+    """日本語を含むパスで、待ち受けと接続ができ、エラーにも同じ名前が出ること。"""
+    script = """
+zmodload zsh/net/socket; cd $WORK; mkdir 日本
+for name in ./ユ日本.sock ./日本/x.sock 日本/ー.sock; do
+  zsocket -v -l $name; l=$REPLY; [[ -S $name ]]; print $?
+  zsocket $name; fd=$REPLY; zsocket -a $l; print -u $fd hi; read -u $REPLY x; print $x
+  exec {fd}>&- {REPLY}>&- {l}>&-
+done
+zsocket -l ./無い日本/x.sock; zsocket ./無い日本.sock
+zsocket -l ./${(l:120::日:)}
+"""
+    with work_dir() as work:
+        out = run(exe, PRELUDE + script, WORK=Path(work).as_posix())
+    lines = [line.split(" listener is on fd")[0] for line in out.splitlines()]
+    names = ("./ユ日本.sock", "./日本/x.sock", "日本/ー.sock")
+    check(lines[:9], [text for name in names for text in (name, "0", "hi")])
+    assert "could not bind to ./無い日本/x.sock: " in lines[9], lines[9]
+    assert "connection failed: no such file or directory" in lines[10], lines[10]
+    assert "socket path too long: 362 > 107" in lines[11], lines[11]
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

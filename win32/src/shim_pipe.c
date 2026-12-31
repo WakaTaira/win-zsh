@@ -63,15 +63,24 @@ static NTSTATUS write_published(HANDLE h, const void *buf, ULONG len) {
     return st;
 }
 
+static int query_quota(HANDLE h, pipe_quota_info_t *info) {
+    ULONG_PTR io_status[2];
+    return g_NtQueryInformationFile(h, io_status, info, sizeof(*info), PIPE_LOCAL_INFORMATION) >= 0;
+}
+
+/* 相手側がすべて閉じているか。PeekNamedPipe は、残ったデータを読み切るまで成功するため、これでしか分からない */
+int wzsh_pipe_is_closing(HANDLE h) {
+    enum { PIPE_STATE_CLOSING = 4 };
+    pipe_quota_info_t info;
+    return query_quota(h, &info) && info.state == PIPE_STATE_CLOSING;
+}
+
 /* 1 回に書ける上限を返す。パイプの割り当て量は途中で変わらないため、FD ごとに 1 度だけ調べる */
 static ULONG write_unit(int fd, HANDLE h) {
     if (g_fd_meta[fd].pipe_unit) return g_fd_meta[fd].pipe_unit;
-    ULONG_PTR io_status[2];
-    pipe_quota_info_t info = {0};
+    pipe_quota_info_t info;
     ULONG quota = 0;
-    if (g_NtQueryInformationFile(h, io_status, &info, sizeof(info), PIPE_LOCAL_INFORMATION) >= 0) {
-        quota = info.end ? info.outbound_quota : info.inbound_quota;
-    }
+    if (query_quota(h, &info)) quota = info.end ? info.outbound_quota : info.inbound_quota;
     return g_fd_meta[fd].pipe_unit = quota ? quota : WZSH_PIPE_UNIT;
 }
 

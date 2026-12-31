@@ -13,14 +13,19 @@
 #include "winzsh_internal.h"
 
 
+#define PTY_LINE_MAX sizeof(((wzsh_pty_t *)0)->line)
+
 /* このプロセスが保持する端点ハンドル。クローンされた子では同じ値がそのまま使える */
 typedef struct {
     int id;                 /* 0 = 未使用 */
     HANDLE slave_read;
     HANDLE slave_write;
-    HANDLE master_write;
+    HANDLE master_write;    /* 非同期用。スレーブが読まない間も、送った分を OS に預けて戻れるようにする */
+    OVERLAPPED tx_status;
+    unsigned char *tx;      /* 預けた分。OS が受け取り終えるまで書き換えない */
     int slave_pending;      /* 作成直後で、まだスレーブ側を子へ渡していない */
-    unsigned char *rx;      /* マスターが読み出す前の、変換済み出力とエコー */
+    unsigned char *rx;      /* マスターが読み出す前の、変換済み出力とエコー。rx_pos から rx_len の手前までが未読 */
+    size_t rx_pos;
     size_t rx_len;
     size_t rx_cap;
 } pty_local_t;
@@ -73,22 +78,98 @@ static int register_pty_fd(HANDLE h, wzsh_fd_type_t type, int id, int cloexec, i
     return fd;
 }
 
+/* --- マスターが閉じられたことの通知 --- */
+
+/* 破棄した擬似端末の中で、切断を伝えるべきプロセスグループ。シグナルは共有ロックの外で送るため、いったん控える */
+typedef struct {
+    int count;
+    DWORD pgids[WZSH_MAX_PTYS * 2];
+} hangup_list_t;
+
+static void add_group(hangup_list_t *list, DWORD pgid) {
+    for (int i = 0; i < list->count; i++) {
+        if (list->pgids[i] == pgid) return;
+    }
+    if (pgid) list->pgids[list->count++] = pgid;
+}
+
 /*
- * マスターを閉じる前に kill されたプロセスの擬似端末を解放する (共有ロックを保持して呼ぶこと)。
- * zsh-autosuggestions は、候補を計算中の子を打鍵のたびに kill するため、放置すると枠がすぐに尽きる。
+ * 擬似端末を破棄し、中のグループを list へ加える（ロック保持前提）。
+ * 端末の持ち主 (Unix のセッションリーダー) が既に終わっていれば加えない。番号が無関係なプロセスに使い回されていることがある。
  */
-static void reclaim_orphaned_ptys(void) {
+static void discard_pty(wzsh_pty_t *p, hangup_list_t *list) {
+    const wzsh_proc_slot_t *leader = p->leader_pid ? wzsh_shm_find_proc(p->leader_pid) : NULL;
+    if (leader && wzsh_slot_is_alive(leader) && leader->start_time == p->leader_start) {
+        add_group(list, leader->pgid);
+        add_group(list, p->fg_pgid);
+    }
+    p->id = 0;
+}
+
+/*
+ * 端末が切れたことを伝える。端末を読み書きするコマンドは終わりやエラーで気付けるが、待つだけのコマンドは気付けない。
+ * 停止中の者も受け取れるよう、Unix のカーネルと同じく SIGCONT を続けて送る。
+ */
+static void hang_up_groups(const hangup_list_t *list) {
+    for (int i = 0; i < list->count; i++) {
+        wzsh_signal_session_group(list->pgids[i], SIGHUP);
+        wzsh_signal_session_group(list->pgids[i], SIGCONT);
+    }
+}
+
+/* owner_pid が終わるとき、または終わった後に、閉じずに残した擬似端末を片付ける */
+void wzsh_pty_hang_up_owned_by(DWORD owner_pid) {
+    hangup_list_t list = {0};
+    if (!g_shm) return;
+    wzsh_shm_lock();
     for (int i = 0; i < WZSH_MAX_PTYS; i++) {
         wzsh_pty_t *p = &g_shm->ptys[i];
-        if (p->id != 0 && !wzsh_is_win32_pid_alive(p->owner_pid)) p->id = 0;
+        if (p->id != 0 && p->owner_pid == owner_pid) discard_pty(p, &list);
+    }
+    wzsh_shm_unlock();
+    hang_up_groups(&list);
+}
+
+/* 直前のマスターの close() で SIGHUP を送ったグループ */
+static hangup_list_t s_just_hung_up;
+
+/*
+ * zpty -d は、マスターを閉じた直後に、中のグループへ自分でも SIGHUP を送る。Unix では 2 つが 1 つにまとまるが、
+ * ここでは 1 つ目の trap が先に動き、2 回になることがある。閉じた直後の 1 回に限り、送り終えたものとして 1 を返す。
+ */
+int wzsh_pty_take_repeated_hangup(pid_t pid, int sig) {
+    int repeated = 0;
+    for (int i = 0; i < s_just_hung_up.count; i++) {
+        repeated |= sig == SIGHUP && pid == -(pid_t)s_just_hung_up.pgids[i];
+    }
+    s_just_hung_up.count = 0;
+    return repeated;
+}
+
+/* 端末の fd で TIOCSCTTY を行ったプロセスを、端末の持ち主として記録する */
+void wzsh_pty_set_leader(wzsh_pty_t *pty) {
+    pty->fg_pgid = (DWORD)wzsh_getpgrp();
+    pty->leader_start = g_my_slot ? g_my_slot->start_time : 0;
+    pty->leader_pid = g_my_pid;
+}
+
+/*
+ * マスターを閉じる前に強制終了されたプロセスの擬似端末を解放する（ロック保持前提）。
+ * zsh-autosuggestions は、候補を計算中の子を打鍵のたびに kill するため、放置すると枠がすぐに尽きる。
+ */
+static void reclaim_orphaned_ptys(hangup_list_t *list) {
+    for (int i = 0; i < WZSH_MAX_PTYS; i++) {
+        wzsh_pty_t *p = &g_shm->ptys[i];
+        if (p->id != 0 && !wzsh_is_win32_pid_alive(p->owner_pid)) discard_pty(p, list);
     }
 }
 
 /* 共有メモリに擬似端末を 1 つ確保して初期化する。空きがなければ 0 を返す */
 static int allocate_shared_pty(void) {
     int id = 0;
+    hangup_list_t orphans = {0};
     wzsh_shm_lock();
-    reclaim_orphaned_ptys();
+    reclaim_orphaned_ptys(&orphans);
     for (int i = 0; i < WZSH_MAX_PTYS && !id; i++) {
         wzsh_pty_t *p = &g_shm->ptys[i];
         if (p->id != 0) continue;
@@ -103,6 +184,7 @@ static int allocate_shared_pty(void) {
         p->id = id;
     }
     wzsh_shm_unlock();
+    hang_up_groups(&orphans);
     return id;
 }
 
@@ -114,8 +196,10 @@ int wzsh_posix_openpt(int flags) {
     pty_local_t *l = &s_local[id % WZSH_MAX_PTYS];
     free(l->rx);
     ZeroMemory(l, sizeof(*l));
+    l->tx = (unsigned char *)malloc(PTY_LINE_MAX);
     HANDLE master_read = NULL;
-    int ok = wzsh_create_pipe_pair(WZSH_PIPE_INHERIT, &l->slave_read, &l->master_write) == 0 &&
+    int ok = l->tx &&
+             wzsh_create_pipe_pair(WZSH_PIPE_INHERIT | WZSH_PIPE_ASYNC_WRITER, &l->slave_read, &l->master_write) == 0 &&
              wzsh_create_pipe_pair(WZSH_PIPE_INHERIT, &master_read, &l->slave_write) == 0;
     int fd = ok ? register_pty_fd(master_read, WZSH_FD_PTY_MASTER, id, 0, flags) : -1;
     if (fd < 0) {
@@ -123,6 +207,7 @@ int wzsh_posix_openpt(int flags) {
         if (l->slave_read) CloseHandle(l->slave_read);
         if (l->slave_write) CloseHandle(l->slave_write);
         if (l->master_write) CloseHandle(l->master_write);
+        free(l->tx);
         ZeroMemory(l, sizeof(*l));
         return -1;
     }
@@ -182,7 +267,24 @@ void wzsh_pty_release_slaves_after_fork(void) {
 
 /* 子プロセス側の初期化: 継承したスレーブはこの子が使うため、次の fork で閉じる対象から外す */
 void wzsh_pty_init_forked_child(void) {
-    for (int i = 0; i < WZSH_MAX_PTYS; i++) s_local[i].slave_pending = 0;
+    s_just_hung_up.count = 0;
+    for (int i = 0; i < WZSH_MAX_PTYS; i++) {
+        s_local[i].slave_pending = 0;
+        /* 親が預けた書き込みの完了は、親にしか伝わらない */
+        ZeroMemory(&s_local[i].tx_status, sizeof(s_local[i].tx_status));
+    }
+}
+
+/* マスターの書き込み側を閉じる。預けた分が残っていれば取り消す。OS が tx に触れなくなるまで待つ */
+static void close_master_write(pty_local_t *l) {
+    DWORD done = 0;
+    if (!HasOverlappedIoCompleted(&l->tx_status) && CancelIoEx(l->master_write, &l->tx_status)) {
+        GetOverlappedResult(l->master_write, &l->tx_status, &done, TRUE);
+    }
+    CloseHandle(l->master_write);
+    l->master_write = NULL;
+    free(l->tx);
+    l->tx = NULL;
 }
 
 /* FD を閉じる直前に呼ばれる: マスターの最後の FD であれば書き込み側も閉じ、擬似端末を破棄する */
@@ -194,14 +296,18 @@ void wzsh_pty_on_close(int fd) {
     }
     pty_local_t *l = local_find(id);
     if (l && l->master_write) {
-        CloseHandle(l->master_write);
-        l->master_write = NULL;
+        close_master_write(l);
         free(l->rx);
         l->rx = NULL;
-        l->rx_len = l->rx_cap = 0;
+        l->rx_pos = l->rx_len = l->rx_cap = 0;
     }
+    if (!g_shm) return;
+    s_just_hung_up.count = 0;
+    wzsh_shm_lock();
     wzsh_pty_t *p = pty_find(id);
-    if (p && p->owner_pid == g_my_pid) p->id = 0;
+    if (p && p->owner_pid == g_my_pid) discard_pty(p, &s_just_hung_up);
+    wzsh_shm_unlock();
+    hang_up_groups(&s_just_hung_up);
 }
 
 /*
@@ -265,7 +371,16 @@ void wzsh_pty_adopt(void) {
 
 /* --- マスター側の受信キュー --- */
 
+/* 未読が残り半分以下なら、前へ詰めて場所を空ける。毎回詰めると、溜まった量の 2 乗の時間がかかる */
+static void rx_compact(pty_local_t *l) {
+    if (l->rx_pos * 2 < l->rx_len) return;
+    memmove(l->rx, l->rx + l->rx_pos, l->rx_len - l->rx_pos);
+    l->rx_len -= l->rx_pos;
+    l->rx_pos = 0;
+}
+
 static void rx_append(pty_local_t *l, const void *data, size_t n) {
+    if (l->rx_pos > 0 && l->rx_len + n > l->rx_cap) rx_compact(l);
     if (l->rx_len + n > l->rx_cap) {
         size_t cap = (l->rx_len + n) * 2 + 256;
         unsigned char *grown = (unsigned char *)realloc(l->rx, cap);
@@ -275,6 +390,19 @@ static void rx_append(pty_local_t *l, const void *data, size_t n) {
     }
     memcpy(l->rx + l->rx_len, data, n);
     l->rx_len += n;
+}
+
+static size_t rx_unread(const pty_local_t *l) {
+    return l->rx_len - l->rx_pos;
+}
+
+/* 受信キューの先頭から最大 count バイトを取り出し、その長さを返す */
+static size_t rx_take(pty_local_t *l, void *buf, size_t count) {
+    size_t n = count < rx_unread(l) ? count : rx_unread(l);
+    if (n) memcpy(buf, l->rx + l->rx_pos, n);
+    l->rx_pos += n;
+    if (l->rx_pos == l->rx_len) l->rx_pos = l->rx_len = 0;
+    return n;
 }
 
 /* 出力変換 (\n -> \r\n) を施して受信キューへ積む */
@@ -288,17 +416,30 @@ static void rx_append_output(pty_local_t *l, const unsigned char *cur, const uns
     }
 }
 
-/* スレーブの出力を受信キューへ取り込む。相手側がすべて閉じていれば 0 を返す */
-static int rx_pump(wzsh_pty_t *p, pty_local_t *l, HANDLE h) {
+/* スレーブの出力を、limit バイトまで受信キューへ取り込む。相手側がすべて閉じていれば 0 を返す */
+static int rx_pump(wzsh_pty_t *p, pty_local_t *l, HANDLE h, DWORD limit) {
     int expand = (p->tio.c_oflag & OPOST) && (p->tio.c_oflag & ONLCR);
-    for (;;) {
-        DWORD avail = 0, got = 0;
+    while (limit > 0) {
+        DWORD want = 0, got = 0;
         unsigned char buf[4096];
-        if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return 0;
-        if (avail == 0) return 1;
-        if (!ReadFile(h, buf, avail < sizeof(buf) ? avail : sizeof(buf), &got, NULL)) return 0;
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &want, NULL)) return 0;
+        if (want == 0) return 1;
+        if (want > limit) want = limit;
+        if (!ReadFile(h, buf, want < sizeof(buf) ? want : sizeof(buf), &got, NULL)) return 0;
         rx_append_output(l, buf, buf + got, expand);
+        limit -= got;
     }
+    return 1;
+}
+
+/*
+ * 受信キューが空なら補充し、未読の長さを返す。空のまま相手側がすべて閉じていれば -1 を返す。
+ * 残りはパイプに置いたままにし、Linux と同じく、読まれるまで書き手を待たせる。すべて取り込むと、メモリを際限なく使う。
+ */
+static int rx_fill(wzsh_pty_t *p, pty_local_t *l, HANDLE h) {
+    enum { RX_CHUNK = 4096 };
+    int open = rx_unread(l) > 0 || rx_pump(p, l, h, RX_CHUNK);
+    return rx_unread(l) > 0 ? (int)rx_unread(l) : open ? 0 : -1;
 }
 
 /* マスター側の read() */
@@ -308,15 +449,9 @@ ssize_t wzsh_pty_master_read(int fd, void *buf, size_t count) {
         pty_local_t *l = local_find(g_fd_meta[fd].pty_id);
         wzsh_pty_t *p = wzsh_pty_from_fd(fd);
         if (!l || !p) { errno = EIO; return -1; }
-        int open = rx_pump(p, l, wzsh_fd_get_handle(fd));
-        if (l->rx_len > 0) {
-            size_t n = count < l->rx_len ? count : l->rx_len;
-            memcpy(buf, l->rx, n);
-            memmove(l->rx, l->rx + n, l->rx_len - n);
-            l->rx_len -= n;
-            return (ssize_t)n;
-        }
-        if (!open) { errno = EIO; return -1; }
+        int unread = rx_fill(p, l, wzsh_fd_get_handle(fd));
+        if (unread > 0) return (ssize_t)rx_take(l, buf, count);
+        if (unread < 0) { errno = EIO; return -1; }
         if (g_fd_meta[fd].fl_flags & O_NONBLOCK) { errno = EAGAIN; return -1; }
         wzsh_wait_poll_tick(idle);
     }
@@ -336,9 +471,28 @@ static void echo_byte(wzsh_pty_t *p, pty_local_t *l, unsigned char c) {
     }
 }
 
+/*
+ * 前に預けた分を、OS が受け取り終えるまで待つ。スレーブが読まなければ、パイプが一杯の間は終わらない。
+ * シグナルを処理したら EINTR、nonblock が真で待つ必要があれば EAGAIN で -1 を返す。
+ */
+static int wait_sent(pty_local_t *l, int nonblock) {
+    for (unsigned idle = 0; !HasOverlappedIoCompleted(&l->tx_status); idle++) {
+        if (nonblock) { errno = EAGAIN; return -1; }
+        if (wzsh_check_signals() > 0) { errno = EINTR; return -1; }
+        wzsh_wait_poll_tick(idle);
+    }
+    return 0;
+}
+
+/* スレーブへ送る。パイプに空きが無ければ OS に預けて戻るため、先に wait_sent() で前の分が済んだことを確かめておく */
 static void send_to_slave(pty_local_t *l, const unsigned char *data, size_t n) {
-    DWORD written = 0;
-    if (n) WriteFile(l->master_write, data, (DWORD)n, &written, NULL);
+    if (!n) return;
+    memcpy(l->tx, data, n);
+    ZeroMemory(&l->tx_status, sizeof(l->tx_status));
+    /* 直ちに失敗したときは、状態が完了のままとは限らない */
+    if (!WriteFile(l->master_write, l->tx, (DWORD)n, NULL, &l->tx_status) && GetLastError() != ERROR_IO_PENDING) {
+        ZeroMemory(&l->tx_status, sizeof(l->tx_status));
+    }
 }
 
 /* 組み立て中の行をスレーブへ送り出す */
@@ -422,7 +576,7 @@ static void canonical_input(wzsh_pty_t *p, pty_local_t *l, unsigned char c) {
     }
 }
 
-/* 入力 1 バイトを行規律に通す */
+/* 入力 1 バイトを行規律に通す。スレーブへ送るのは多くても 1 回 */
 static void process_input_byte(wzsh_pty_t *p, pty_local_t *l, unsigned char c) {
     int sig = signal_for_key(p, c);
     if (sig) {
@@ -441,20 +595,53 @@ static void process_input_byte(wzsh_pty_t *p, pty_local_t *l, unsigned char c) {
     if (p->tio.c_lflag & ICANON) {
         canonical_input(p, l, c);
     } else {
-        if (p->line_len > 0) flush_line(p, l);
-        send_to_slave(l, &c, 1);
+        /* カノニカルモードの間に組み立てた分があれば、後ろにつなげて 1 回で送る */
+        if (p->line_len > 0) {
+            append_to_line(p, c);
+            flush_line(p, l);
+        } else {
+            send_to_slave(l, &c, 1);
+        }
         echo_byte(p, l, c);
     }
 }
 
-/* マスター側の write() */
+/* カノニカルモードでないときに、変換も解釈もされずそのまま送られるバイトが、先頭から続く長さを返す */
+static size_t plain_run(const wzsh_pty_t *p, const unsigned char *bytes, size_t count) {
+    size_t n = 0;
+    if ((p->tio.c_lflag & ICANON) || p->line_len > 0) return 0;
+    if (count > PTY_LINE_MAX) count = PTY_LINE_MAX;
+    while (n < count && bytes[n] != '\r' && bytes[n] != '\n' && !signal_for_key(p, bytes[n]) &&
+           !is_cc(p, bytes[n], VSTART) && !is_cc(p, bytes[n], VSTOP)) {
+        n++;
+    }
+    return n;
+}
+
+/*
+ * マスター側の write()。処理できたバイト数を返す。スレーブが読まずにパイプが一杯になっても、シグナルで中断できる。
+ * 待つのは 1 バイトを処理し始める前だけにする。途中で中断しても、行の中身やエコーが失われたり重なったりしない。
+ */
 ssize_t wzsh_pty_master_write(int fd, const void *buf, size_t count) {
     pty_local_t *l = local_find(g_fd_meta[fd].pty_id);
     wzsh_pty_t *p = wzsh_pty_from_fd(fd);
     if (!l || !p || !l->master_write) { errno = EIO; return -1; }
-    /* エコーより前にスレーブが出力していた分を先に並べる */
-    rx_pump(p, l, wzsh_fd_get_handle(fd));
-    for (size_t i = 0; i < count; i++) process_input_byte(p, l, ((const unsigned char *)buf)[i]);
+    /* エコーより前にスレーブが出力していた分を先に並べる。書き終えた出力は、パイプの容量を超えて残ることがない */
+    rx_pump(p, l, wzsh_fd_get_handle(fd), WZSH_PIPE_UNIT);
+    int nonblock = g_fd_meta[fd].fl_flags & O_NONBLOCK;
+    const unsigned char *bytes = (const unsigned char *)buf;
+    for (size_t i = 0, n; i < count; i += n) {
+        /* スレーブが読まずに固まっていても、割り込みのキーは届ける */
+        if (!signal_for_key(p, bytes[i]) && wait_sent(l, nonblock) != 0) return i > 0 ? (ssize_t)i : -1;
+        n = plain_run(p, bytes + i, count - i);
+        send_to_slave(l, bytes + i, n);
+        for (size_t j = 0; j < n; j++) echo_byte(p, l, bytes[i + j]);
+        if (n > 0) continue;
+        process_input_byte(p, l, bytes[i]);
+        n = 1;
+    }
+    /* 最後の分も送り終えてから戻る。中断されても、OS に預けてあるため、処理は済んだものとする */
+    if (!nonblock) wait_sent(l, 0);
     return (ssize_t)count;
 }
 
@@ -533,13 +720,21 @@ int wzsh_pty_readable(int fd) {
     wzsh_pty_t *p = wzsh_pty_from_fd(fd);
     if (!l || !p) return -1;
     if (g_fd_meta[fd].type == WZSH_FD_PTY_MASTER) {
-        int open = rx_pump(p, l, wzsh_fd_get_handle(fd));
-        return l->rx_len ? (int)l->rx_len : open ? 0 : -1;
+        return rx_fill(p, l, wzsh_fd_get_handle(fd));
     }
     DWORD avail = 0;
     if (!l->slave_read || !PeekNamedPipe(l->slave_read, NULL, 0, NULL, &avail, NULL)) return -1;
     if (p->tio.c_lflag & ICANON) return p->eof_count > 0 && !avail ? 1 : (int)avail;
     return (int)(avail + p->line_len);
+}
+
+/* poll() 用: 未読のデータを残したまま、相手側がすべて閉じているか */
+int wzsh_pty_is_closing(int fd) {
+    const pty_local_t *l = local_find(g_fd_meta[fd].pty_id);
+    if (g_fd_meta[fd].type == WZSH_FD_PTY_SLAVE) return l && l->slave_read && wzsh_pipe_is_closing(l->slave_read);
+    /* 出力を受信キューへ移し終えた後は、パイプは空であり、切断は PeekNamedPipe の失敗で分かる */
+    HANDLE h = wzsh_fd_get_handle(fd);
+    return !PeekNamedPipe(h, NULL, 0, NULL, NULL, NULL) || wzsh_pipe_is_closing(h);
 }
 
 /* 未読の入力を捨てる (TCSAFLUSH / tcflush) */

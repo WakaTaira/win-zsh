@@ -437,6 +437,7 @@ static DWORD finish_clipboard(DWORD exit_code) {
 static void __attribute__((noreturn)) exit_with_code(DWORD exit_code) {
     wzsh_console_return_input();
     wzsh_hangup_stopped_children();
+    wzsh_pty_hang_up_owned_by(g_my_pid);
     exit_code = finish_clipboard(exit_code);
     if (!g_is_forked_child) wzsh_term_restore();
     wzsh_release_created_fifos();

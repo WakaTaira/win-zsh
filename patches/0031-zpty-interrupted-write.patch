@@ -1,0 +1,26 @@
+0031-zpty-interrupted-write
+
+zpty -w の途中でシグナルを受け取ると、相手の出力を待ち続けて止まる問題を直す。
+
+  Src/Modules/zpty.c  +9 -0
+
+diff --git a/Src/Modules/zpty.c b/Src/Modules/zpty.c
+index d87e32744..ca2512d62 100644
+--- a/Src/Modules/zpty.c
++++ b/Src/Modules/zpty.c
+@@ -745,6 +745,15 @@ ptywritestr(Ptycmd cmd, char *s, int len)
+ #endif
+ 	    )
+ 	    return !all;
++	if (written < 0 && errno == EINTR) {
++	    /*
++	     * A signal arrived before anything was written: just try again.
++	     * checkptycmd() would wait for output from the command, which
++	     * may in turn be waiting for the rest of its input.
++	     */
++	    written = 0;
++	    continue;
++	}
+ 	if (written < 0) {
+ 	    checkptycmd(cmd);
+ 	    if (cmd->fin)

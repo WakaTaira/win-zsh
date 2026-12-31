@@ -41,6 +41,87 @@ static int checked(int rc, FILE *fp) {
     return rc;
 }
 
+/* --- メモリへの出力 --- */
+
+/*
+ * open_memstream() の代わり。print -v や printf -v は、書いた内容をこれで受け取る。
+ * FILE * として渡すのは CRT の FILE ではなくこの構造体であるため、CRT の関数へは渡せない。
+ * 数式関数の中でさらに printf -v を呼べるため、開いているものを一覧にする。
+ */
+typedef struct mem_stream {
+    struct mem_stream *next;
+    char **out_buf;
+    size_t *out_size;
+    char *data;
+    size_t len, cap;
+    int failed;
+} mem_stream_t;
+
+static mem_stream_t *s_mem_streams;
+
+/* メモリへの出力でなければ NULL を返す。普通の出力を遅くしないよう、一覧が空であることを先に見る */
+static mem_stream_t *mem_stream_of(const FILE *fp) {
+    mem_stream_t *m = s_mem_streams;
+    while (m && (const FILE *)m != fp) m = m->next;
+    return m;
+}
+
+/* 終わりの NUL を含めて total バイトを加えられる大きさにする */
+static int mem_reserve(mem_stream_t *m, size_t total) {
+    if (m->len + total < m->cap) return 0;
+    size_t cap = (m->len + total) * 2 + 64;
+    char *grown = (char *)realloc(m->data, cap);
+    if (!grown) {
+        m->failed = 1;
+        errno = ENOMEM;
+        return -1;
+    }
+    m->data = grown;
+    m->cap = cap;
+    return 0;
+}
+
+static size_t mem_write(mem_stream_t *m, const void *buf, size_t total) {
+    if (mem_reserve(m, total) != 0) return 0;
+    memcpy(m->data + m->len, buf, total);
+    m->len += total;
+    return total;
+}
+
+FILE *wzsh_open_memstream(char **buf, size_t *size) {
+    mem_stream_t *m = (mem_stream_t *)calloc(1, sizeof(*m));
+    if (!m) return NULL;
+    if (mem_reserve(m, 0) != 0) {
+        free(m);
+        return NULL;
+    }
+    m->out_buf = buf;
+    m->out_size = size;
+    m->next = s_mem_streams;
+    s_mem_streams = m;
+    return (FILE *)m;
+}
+
+/* 書いた内容を呼び出し元へ渡す。内容は呼び出し元が free() する */
+static void mem_publish(mem_stream_t *m) {
+    m->data[m->len] = '\0';
+    *m->out_buf = m->data;
+    *m->out_size = m->len;
+}
+
+/* fp がメモリへの出力なら閉じて 1 を返し、fclose() の戻り値を rc に入れる */
+int wzsh_memstream_close(FILE *fp, int *rc) {
+    mem_stream_t *m = mem_stream_of(fp);
+    if (!m) return 0;
+    mem_stream_t **link = &s_mem_streams;
+    while (*link != m) link = &(*link)->next;
+    *link = m->next;
+    mem_publish(m);
+    *rc = m->failed ? EOF : 0;
+    free(m);
+    return 1;
+}
+
 /* --- パイプへの出力 --- */
 
 /*
@@ -163,7 +244,13 @@ static size_t pipe_fwrite(const void *buf, size_t total, FILE *fp) {
     return write_direct(fp, (const char *)buf, total);
 }
 
-static int pipe_vfprintf(FILE *fp, const char *fmt, va_list ap) {
+/* CRT に任せずに書き出す。メモリへの出力にも使う */
+static size_t write_formatted(FILE *fp, const char *text, size_t len) {
+    mem_stream_t *m = mem_stream_of(fp);
+    return m ? mem_write(m, text, len) : pipe_fwrite(text, len, fp);
+}
+
+static int format_and_write(FILE *fp, const char *fmt, va_list ap) {
     char small[1024];
     char *text = small;
     va_list again;
@@ -175,7 +262,7 @@ static int pipe_vfprintf(FILE *fp, const char *fmt, va_list ap) {
     }
     va_end(again);
     if (len < 0 || !text) return -1;
-    size_t done = pipe_fwrite(text, (size_t)len, fp);
+    size_t done = write_formatted(fp, text, (size_t)len);
     if (text != small) free(text);
     return done == (size_t)len ? len : -1;
 }
@@ -270,6 +357,11 @@ int wzsh_getchar(void) {
 }
 
 int wzsh_fflush(FILE *fp) {
+    mem_stream_t *m = mem_stream_of(fp);
+    if (m) {
+        mem_publish(m);
+        return 0;
+    }
     if (fp && is_pipe_stream(fp)) {
         wzsh_poll_signals_hook();
         return drain_pipe(fp);
@@ -278,13 +370,24 @@ int wzsh_fflush(FILE *fp) {
 }
 
 size_t wzsh_fwrite(const void *buf, size_t size, size_t n, FILE *fp) {
+    mem_stream_t *m = mem_stream_of(fp);
+    if (m) return size ? mem_write(m, buf, size * n) / size : 0;
     if (size && n && is_pipe_stream(fp)) return pipe_fwrite(buf, size * n, fp) / size;
     size_t done = fwrite(buf, size, n, fp);
     if (done < n) report_failure(fp);
     return done;
 }
 
+/*
+ * メモリへの出力では、書いた長さを返す。
+ * 本家の printf -v は、nan と inf の長さとして戻り値を足し、配列の区切りの位置を決めるためである。
+ */
 int wzsh_fputs(const char *s, FILE *fp) {
+    mem_stream_t *m = mem_stream_of(fp);
+    if (m) {
+        size_t len = strlen(s);
+        return mem_write(m, s, len) == len ? (int)len : EOF;
+    }
     if (is_pipe_stream(fp)) {
         size_t len = strlen(s);
         return pipe_fwrite(s, len, fp) == len ? 0 : EOF;
@@ -293,6 +396,11 @@ int wzsh_fputs(const char *s, FILE *fp) {
 }
 
 int wzsh_fputc(int c, FILE *fp) {
+    mem_stream_t *m = mem_stream_of(fp);
+    if (m) {
+        unsigned char byte = (unsigned char)c;
+        return mem_write(m, &byte, 1) == 1 ? byte : EOF;
+    }
     if (is_pipe_stream(fp)) {
         unsigned char byte = (unsigned char)c;
         return pipe_fwrite(&byte, 1, fp) == 1 ? byte : EOF;
@@ -306,7 +414,7 @@ int wzsh_puts(const char *s) {
 }
 
 static int stream_vfprintf(FILE *fp, const char *fmt, va_list ap) {
-    if (is_pipe_stream(fp)) return pipe_vfprintf(fp, fmt, ap);
+    if (mem_stream_of(fp) || is_pipe_stream(fp)) return format_and_write(fp, fmt, ap);
     return checked(vfprintf(fp, fmt, ap), fp);
 }
 

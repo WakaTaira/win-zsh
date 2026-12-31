@@ -595,7 +595,7 @@ char *wzsh_nl_langinfo(nl_item item) {
  * QueryPerformanceCounter と GetSystemTimePreciseAsFileTime は、VBS / Hyper-V 環境では fork した子に
  * 写らないページ (HypervisorSharedUserVa) を参照して落ちるため、システムコールで取得する。
  */
-static uint64_t monotonic_100ns(void) {
+uint64_t wzsh_monotonic_100ns(void) {
     LARGE_INTEGER count, freq;
     if (g_NtQueryPerformanceCounter(&count, &freq) < 0 || freq.QuadPart <= 0) return GetTickCount64() * 10000ULL;
     uint64_t c = (uint64_t)count.QuadPart, f = (uint64_t)freq.QuadPart;
@@ -613,7 +613,7 @@ static uint64_t realtime_100ns(void) {
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     uint64_t coarse = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - EPOCH_DIFF;
-    uint64_t counter = monotonic_100ns();
+    uint64_t counter = wzsh_monotonic_100ns();
     uint64_t now = counter + s_offset;
     if (now < coarse || now - coarse > MAX_TICK) {
         s_offset = coarse - counter;
@@ -634,7 +634,7 @@ int wzsh_gettimeofday(struct timeval *tv, void *tz) {
 
 int wzsh_clock_gettime(int clk_id, struct timespec *tp) {
     if (!tp) { errno = EFAULT; return -1; }
-    uint64_t t = clk_id == CLOCK_MONOTONIC ? monotonic_100ns() : realtime_100ns();
+    uint64_t t = clk_id == CLOCK_MONOTONIC ? wzsh_monotonic_100ns() : realtime_100ns();
     tp->tv_sec = (time_t)(t / 10000000ULL);
     tp->tv_nsec = (long)((t % 10000000ULL) * 100ULL);
     return 0;

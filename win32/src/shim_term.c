@@ -1068,7 +1068,7 @@ int wzsh_ioctl(int fd, unsigned long request, ...) {
     case TIOCSCTTY:
         if (pty) {
             g_ctty = g_fd_meta[fd].pty_id;
-            pty->fg_pgid = (DWORD)wzsh_getpgrp();
+            wzsh_pty_set_leader(pty);
         }
         res = 0;
         break;

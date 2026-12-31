@@ -1,0 +1,55 @@
+0033-default-pager
+
+`< file` だけの行で、日本語の行を落とす more.com の代わりに less か cat を使う。
+
+  Src/exec.c  +31 -0
+
+diff --git a/Src/exec.c b/Src/exec.c
+index 5b4370441..8d990a5cb 100644
+--- a/Src/exec.c
++++ b/Src/exec.c
+@@ -2916,6 +2946,30 @@ execcmd_fork(Estate state, int how, int type, Wordcode varspc,
+     return 0;
+ }
+ 
++#ifdef _WIN32
++/*
++ * Add the command for a bare "< file" when READNULLCMD is left at "more".
++ * That is more.com here, which silently drops lines that are mostly
++ * non-ASCII and turns LF into CRLF: use it only if nothing else is there.
++ * The caller must keep functions of the same name out of the way, as they
++ * often wrap the command and may themselves use "< file".
++ */
++
++/**/
++static void
++adddefaultpager(LinkList args, int paged)
++{
++    if (paged && findcmd("less", 0, 0)) {
++	addlinknode(args, dupstring("less"));
++	/* like more, show short files without waiting for a key */
++	if (!getenv("LESS"))
++	    addlinknode(args, dupstring("-FR"));
++    } else
++	addlinknode(args, dupstring(findcmd("cat", 0, 0) ? "cat" :
++				    DEFAULT_READNULLCMD));
++}
++#endif
++
+ /*
+  * Execute a command at the lowest level of the hierarchy.
+  */
+@@ -3370,6 +3425,13 @@ execcmd_exec(Estate state, Execcmd_params eparams,
+ 			       !nextnode(firstnode(redir))) {
+ 			if (!args)
+ 			    args = newlinklist();
++#ifdef _WIN32
++			if (!strcmp(readnullcmd, DEFAULT_READNULLCMD) &&
++			    !shfunctab->getnode(shfunctab, readnullcmd)) {
++			    adddefaultpager(args, !output && isatty(1));
++			    cflags |= BINF_COMMAND;
++			} else
++#endif
+ 			addlinknode(args, dupstring(readnullcmd));
+ 		    } else {
+ 			if (!args)

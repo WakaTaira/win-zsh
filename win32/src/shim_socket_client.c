@@ -9,11 +9,13 @@ int wzsh_h_errno;
  * 途中で中断された接続の依頼。POSIX の connect() は EINTR の後も裏で接続を続け、本家は同じ引数で呼び直す。
  * Broker の応答を捨てずに覚えておき、呼び直されたら続きを待つ。
  */
-static struct {
+typedef struct {
     HANDLE pipe;
     HANDLE sock;
     DWORD owner;                    /* 作ったプロセス。fork した子では無効である */
-} s_pending;
+} pending_t;
+
+static pending_t s_pending;
 
 static void abandon_pending(void) {
     if (s_pending.pipe && s_pending.owner == g_real_pid) CloseHandle(s_pending.pipe);
@@ -81,6 +83,16 @@ static int call_broker(const wzsh_socket_req_t *req, wzsh_socket_resp_t *resp) {
     return WSASYSNOTREADY;
 }
 
+/* 応答を待ち続けるときのハンドラの実行。ハンドラの中の別の依頼に捨てられないよう、s_pending を預かっておく */
+static int run_handlers_keeping_pending(void) {
+    pending_t mine = s_pending;
+    ZeroMemory(&s_pending, sizeof(s_pending));
+    int handled = wzsh_check_signals();
+    abandon_pending();
+    s_pending = mine;
+    return handled;
+}
+
 /*
  * s_pending の応答を待つ。シグナルのハンドラを実行し、stop_on_signal が真ならそこで WSAEINTR を返す。
  * 応答の前に Broker が落ちたら WSASYSNOTREADY を返す。
@@ -89,7 +101,7 @@ static int call_broker(const wzsh_socket_req_t *req, wzsh_socket_resp_t *resp) {
 static int wait_pending(wzsh_socket_resp_t *resp, int stop_on_signal) {
     HANDLE pipe = s_pending.pipe;
     for (unsigned idle = 0;; idle++) {
-        int handled = wzsh_check_signals();
+        int handled = stop_on_signal ? wzsh_check_signals() : run_handlers_keeping_pending();
         if (s_pending.pipe != pipe || (handled > 0 && stop_on_signal)) return WSAEINTR;
         DWORD avail = 0;
         if (!PeekNamedPipe(pipe, NULL, 0, NULL, &avail, NULL) || avail > 0) break;
@@ -250,7 +262,12 @@ int wzsh_connect(int fd, const struct sockaddr *addr, int len) {
     if (bind_request_to_fd(fd, WZSH_SOCK_CONNECT, &req) != 0 || copy_address_in(&req, addr, len) != 0) return -1;
     HANDLE sock = wzsh_fd_get_handle(fd);
     int resumed = s_pending.pipe && s_pending.owner == g_real_pid && s_pending.sock == sock;
-    int err = resumed ? wait_pending(&resp, 1) : call_broker_slowly(&req, sock, &resp, 1);
+    /*
+     * 同じ機械の中で終わる UNIX ソケットへの接続は、中断を知らせずに終わりまで待つ。Linux ではまず中断されないため、
+     * 本家の zsocket は EINTR を接続の失敗とみなす。
+     */
+    int stop_on_signal = addr->sa_family != AF_UNIX;
+    int err = resumed ? wait_pending(&resp, stop_on_signal) : call_broker_slowly(&req, sock, &resp, stop_on_signal);
     if (err == 0) return 0;
     fail_with(err);
     /* UNIX ソケットでは、ファイルが無い場合と待ち受けが無い場合を Winsock が区別しない */

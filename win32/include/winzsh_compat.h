@@ -89,6 +89,7 @@ int wzsh_rename(const char *oldpath, const char *newpath);
 FILE *wzsh_fopen(const char *pathname, const char *mode);
 FILE *wzsh_fdopen(int fd, const char *mode);
 int wzsh_fclose(FILE *fp);
+FILE *wzsh_open_memstream(char **buf, size_t *size);
 
 /* 切断されたパイプへの出力を SIGPIPE に変換する stdio ラッパ (shim_stdio.c) */
 int wzsh_fflush(FILE *fp);
@@ -222,6 +223,7 @@ int wzsh_inet_aton(const char *cp, void *inp);
 #define fopen      wzsh_fopen
 #define fdopen     wzsh_fdopen
 #define fclose     wzsh_fclose
+#define open_memstream wzsh_open_memstream
 /* 属性指定 format(printf, ...) や関数ポインタとしての参照を壊さないよう、関数形式のマクロにする */
 #undef putc
 #undef putchar

@@ -52,7 +52,7 @@ index 08355d1b9..936f67119 100644
  	      (addwhat > 0 &&
  	       ((!(hn->flags & PM_UNSET) &&
 diff --git a/Src/builtin.c b/Src/builtin.c
-index 8329f59e3..30542381d 100644
+index 8329f59e3..99e82141d 100644
 --- a/Src/builtin.c
 +++ b/Src/builtin.c
 @@ -960,6 +960,18 @@ cd_get_dest(char *nam, char **argv, int hard, int func)
@@ -220,7 +220,7 @@ index 8329f59e3..30542381d 100644
  
  	    pushheap();
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..257cc7742 100644
+index 5b4370441..8d990a5cb 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -474,7 +485,7 @@ zexecve(char *pth, char **argv, char **newenvp)
@@ -312,7 +312,7 @@ index 5b4370441..257cc7742 100644
  	    s = buf;
  	    struncpy(&s, *pp, sizeof(buf) - 1);
  	    *s++ = '/';
-@@ -5696,7 +5753,7 @@ loadautofn(Shfunc shf, int fksh, int autol, int current_fpath)
+@@ -5696,7 +5784,7 @@ loadautofn(Shfunc shf, int fksh, int autol, int current_fpath)
      pushheap();
  
      noaliases = (shf->node.flags & PM_UNALIASED);
@@ -321,7 +321,7 @@ index 5b4370441..257cc7742 100644
  	(shf->node.flags & PM_LOADDIR))
      {
  	char *spec_path[2];
-@@ -6388,7 +6448,7 @@ cancd(char *s)
+@@ -6388,7 +6479,7 @@ cancd(char *s)
      (s[1] == '/' || !s[1] || (s[1] == '.' && (s[2] == '/' || !s[1])));
      char *t;
  
@@ -330,7 +330,7 @@ index 5b4370441..257cc7742 100644
  	char sbuf[MAXCMDLEN], **cp;
  
  	if (cancd2(s))
-@@ -6435,7 +6495,7 @@ cancd2(char *s)
+@@ -6435,7 +6526,7 @@ cancd2(char *s)
       * the physical path.  If either is set, we test the physical path.
       */
      if (!isset(CHASEDOTS) && !isset(CHASELINKS)) {

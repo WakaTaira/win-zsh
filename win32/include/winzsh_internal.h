@@ -214,6 +214,8 @@ typedef struct {
     volatile int id;                /* 0 = 未使用 */
     DWORD owner_pid;                /* マスターを開いたプロセス */
     volatile DWORD fg_pgid;
+    DWORD leader_pid;               /* この擬似端末を制御端末にしたプロセス (無ければ 0) */
+    uint64_t leader_start;          /* 上記の生成時刻。PID の再利用を見分ける */
     volatile LONG eof_count;        /* 空行での ^D により、スレーブへ報告すべき EOF の数 */
     struct termios tio;
     struct winsize ws;
@@ -601,6 +603,7 @@ BOOL wzsh_query_file_position(HANDLE h, LARGE_INTEGER *pos);
 
 /* 追記の FD (shim_append.c) */
 HANDLE wzsh_open_for_append(const wchar_t *path, int readable, DWORD disposition, DWORD attributes, HANDLE *writable);
+int wzsh_is_writable_handle(HANDLE h);
 void wzsh_append_release(int fd);
 HANDLE wzsh_append_adopt(int fd);
 void wzsh_append_give_to_msys(wzsh_broker_req_hdr_t *hdr);
@@ -653,14 +656,17 @@ HANDLE wzsh_create_named_pipe(const wchar_t *name, DWORD open_mode, DWORD pipe_m
 int wzsh_is_trusted_server(HANDLE pipe);
 int wzsh_make_pipe_token(char out[WZSH_PIPE_TOKEN_CHARS]);
 void wzsh_wait_poll_tick(unsigned idle);
+uint64_t wzsh_monotonic_100ns(void);
 
 /* --- 中断できるパイプ書き込み (shim_pipe.c) --- */
 #define WZSH_PIPE_UNIT 65536
 ssize_t wzsh_pipe_write_once(int fd, HANDLE h, const void *buf, size_t count);
 ssize_t wzsh_pipe_write(int fd, HANDLE h, const void *buf, size_t count);
 void wzsh_interrupt_pipe_write(DWORD pid);
+int wzsh_pipe_is_closing(HANDLE h);
 int wzsh_has_ready_signal(void);
 void wzsh_stdio_flush_before_fork(void);
+int wzsh_memstream_close(FILE *fp, int *rc);
 void wzsh_stdio_init_forked_child(void);
 void wzsh_stdio_flush_at_exit(void);
 void wzsh_exit_unflushed(int status) __attribute__((noreturn));
@@ -681,6 +687,9 @@ HANDLE wzsh_pty_dup_slave_handle(int fd, int for_write);
 void wzsh_pty_release_slaves_after_fork(void);
 void wzsh_pty_init_forked_child(void);
 void wzsh_pty_on_close(int fd);
+void wzsh_pty_set_leader(wzsh_pty_t *pty);
+void wzsh_pty_hang_up_owned_by(DWORD owner_pid);
+int wzsh_pty_take_repeated_hangup(pid_t pid, int sig);
 void wzsh_pty_adopt(void);
 void wzsh_pty_hand_over(void);
 ssize_t wzsh_pty_master_read(int fd, void *buf, size_t count);
@@ -688,6 +697,7 @@ ssize_t wzsh_pty_master_write(int fd, const void *buf, size_t count);
 ssize_t wzsh_pty_slave_read(int fd, void *buf, size_t count);
 ssize_t wzsh_pty_slave_write(int fd, const void *buf, size_t count);
 int wzsh_pty_readable(int fd);
+int wzsh_pty_is_closing(int fd);
 void wzsh_pty_discard_input(int fd);
 void wzsh_default_termios(struct termios *tio);
 

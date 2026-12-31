@@ -1,0 +1,75 @@
+0030-upstream-zsocket-path
+
+本家 master の修正の先取り。zsocket に日本語などを含むパスを渡すと、違う名前のソケットになる問題を直す。
+
+  Src/Modules/socket.c  +14 -9
+
+diff --git a/Src/Modules/socket.c b/Src/Modules/socket.c
+index 4f2a6ecbf..e70199367 100644
+--- a/Src/Modules/socket.c
++++ b/Src/Modules/socket.c
+@@ -82,16 +82,17 @@ bin_zsocket(char *nam, char **args, Options ops, UNUSED(int func))
+     }
+ 
+     if (OPT_ISSET(ops,'l')) {
+-	char *localfn;
++	char *sockname;
++	int socknamelen;
+ 
+ 	if (!args[0]) {
+ 	    zwarnnam(nam, "-l requires an argument");
+ 	    return 1;
+ 	}
+ 
+-	localfn = args[0];
+-	if (strlen(localfn) >= sizeof(soun.sun_path)) {
+-	    zwarnnam(nam, "socket path too long: %d > %d", strlen(localfn), sizeof(soun.sun_path) -1 );
++	sockname = unmetafy(args[0], &socknamelen);
++	if (socknamelen >= sizeof(soun.sun_path)) {
++	    zwarnnam(nam, "socket path too long: %d > %d", socknamelen, sizeof(soun.sun_path) -1 );
+ 	    return 1;
+ 	}
+ 
+@@ -103,11 +104,11 @@ bin_zsocket(char *nam, char **args, Options ops, UNUSED(int func))
+ 	}
+ 
+ 	soun.sun_family = AF_UNIX;
+-	strncpy(soun.sun_path, localfn, sizeof(soun.sun_path)-1);
++	memcpy(soun.sun_path, sockname, socknamelen);
+ 
+ 	if (bind(sfd, (struct sockaddr *)&soun, sizeof(struct sockaddr_un)))
+ 	{
+-	    zwarnnam(nam, "could not bind to %s: %e", soun.sun_path, errno);
++	    zwarnnam(nam, "could not bind to %s: %e", metafy(sockname, socknamelen, META_STATIC), errno);
+ 	    close(sfd);
+ 	    return 1;
+ 	}
+@@ -231,13 +232,17 @@ bin_zsocket(char *nam, char **args, Options ops, UNUSED(int func))
+     }
+     else
+     {
++	char *sockname;
++	int socknamelen;
++
+ 	if (!args[0]) {
+ 	    zwarnnam(nam, "zsocket requires an argument");
+ 	    return 1;
+ 	}
+ 
+-	if (strlen(args[0]) >= sizeof(soun.sun_path)) {
+-	    zwarnnam(nam, "socket path too long: %d > %d", strlen(args[0]), sizeof(soun.sun_path) -1 );
++	sockname = unmetafy(args[0], &socknamelen);
++	if (socknamelen >= sizeof(soun.sun_path)) {
++	    zwarnnam(nam, "socket path too long: %d > %d", socknamelen, sizeof(soun.sun_path) -1 );
+ 	    return 1;
+ 	}
+ 
+@@ -249,7 +254,7 @@ bin_zsocket(char *nam, char **args, Options ops, UNUSED(int func))
+ 	}
+ 
+ 	soun.sun_family = AF_UNIX;
+-	strncpy(soun.sun_path, args[0], sizeof(soun.sun_path)-1);
++	memcpy(soun.sun_path, sockname, socknamelen);
+ 	
+ 	if ((err = connect(sfd, (struct sockaddr *)&soun, sizeof(struct sockaddr_un)))) {
+ 	    zwarnnam(nam, "connection failed: %e", errno);

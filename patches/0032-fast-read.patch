@@ -1,0 +1,97 @@
+0032-fast-read
+
+read と $(...) が、小さな単位で何度も読むのをやめる。Windows では 1 回の読み取りが遅い。
+read は、区切りの文字を越えて読まない。
+
+  Src/builtin.c  +17 -3
+  Src/exec.c  +2 -2
+
+diff --git a/Src/builtin.c b/Src/builtin.c
+index 8329f59e3..99e82141d 100644
+--- a/Src/builtin.c
++++ b/Src/builtin.c
+@@ -6293,6 +6336,10 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+     struct ttyinfo saveti;
+     char d;
+     long izle_timeout = 0;
++    void *ahead = NULL;
++#ifdef _WIN32
++    struct wzsh_readahead ahead_state;
++#endif
+ #ifdef MULTIBYTE_SUPPORT
+     wchar_t delim = L'\n', wc;
+     int rawbyte = 0;
+@@ -6635,6 +6682,11 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+        onto the last parameter.  If an array is specified, all the words become
+        separate elements of the array. */
+ 
++#ifdef _WIN32
++    /* a delimiter that need not be exactly one byte is found bytewise */
++    ahead = &ahead_state;
++    wzsh_readahead_init(ahead, (!rawbyte && delim < 0x80) ? (int)delim : -1);
++#endif
+     zbuforig = zbuf = (!OPT_ISSET(ops,'z')) ? NULL :
+ 	(nonempty(bufstack)) ? (char *) getlinknode(bufstack) : ztrdup("");
+     first = 1;
+@@ -6648,7 +6700,7 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+ #endif
+ 	/* get input, a character at a time */
+ 	while (!gotnl) {
+-	    c = zread(izle, &readchar, izle_timeout);
++	    c = zread(izle, &readchar, izle_timeout, ahead);
+ 	    /* \ at the end of a line indicates a continuation *
+ 	     * line, except in raw mode (-r option)            */
+ #ifdef MULTIBYTE_SUPPORT
+@@ -6850,7 +6902,7 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+     if (!gotnl) {
+ 	sigset_t s = child_unblock();
+ 	for (;;) {
+-	    c = zread(izle, &readchar, izle_timeout);
++	    c = zread(izle, &readchar, izle_timeout, ahead);
+ #ifdef MULTIBYTE_SUPPORT
+ 	    if (c == EOF) {
+ 		/* not waiting to be completed any more */
+@@ -7000,7 +7052,7 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
+ 
+ /**/
+ static int
+-zread(int izle, int *readchar, long izle_timeout)
++zread(int izle, int *readchar, long izle_timeout, void *ahead)
+ {
+     char cc, retry = 0;
+     int ret;
+@@ -7028,7 +7080,12 @@ zread(int izle, int *readchar, long izle_timeout)
+     }
+     for (;;) {
+ 	/* read a character from readfd */
++#ifdef _WIN32
++	/* every read() is slow here: fetch up to the delimiter at once */
++	ret = wzsh_read_byte(readfd, &cc, ahead);
++#else
+ 	ret = read(readfd, &cc, 1);
++#endif
+ 	switch (ret) {
+ 	case 1:
+ 	    /* return the character read */
+diff --git a/Src/exec.c b/Src/exec.c
+index 5b4370441..8d990a5cb 100644
+--- a/Src/exec.c
++++ b/Src/exec.c
+@@ -4813,7 +4891,7 @@ static LinkList
+ readoutput(int in, int qt, int *readerror)
+ {
+     LinkList ret;
+-    char *buf, *bufptr, *ptr, inbuf[64];
++    char *buf, *bufptr, *ptr, inbuf[4096];
+     int bsiz, c, cnt = 0, readret;
+     int q = queue_signal_level();
+ 
+@@ -4829,7 +4907,7 @@ readoutput(int in, int qt, int *readerror)
+     dont_queue_signals();
+     child_unblock();
+     for (;;) {
+-	readret = read(in, inbuf, 64);
++	readret = read(in, inbuf, sizeof(inbuf));
+ 	if (readret <= 0) {
+ 	    if (readret < 0 && errno == EINTR)
+ 		continue;
