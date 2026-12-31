@@ -105,15 +105,8 @@ static int is_control(uint32_t cp) {
 
 /* 幅を実測できない右端で使う、文字の幅の近似 */
 static int guess_width(uint32_t cp) {
-    static const struct { uint32_t first, last; } wide[] = {
-        { 0x1100, 0x115F }, { 0x2E80, 0xA4CF }, { 0xAC00, 0xD7A3 }, { 0xF900, 0xFAFF }, { 0xFE30, 0xFE6F },
-        { 0xFF00, 0xFF60 }, { 0xFFE0, 0xFFE6 }, { 0x1F300, 0x1FAFF }, { 0x20000, 0x3FFFD },
-    };
-    if ((cp >= 0x300 && cp <= 0x36F) || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F)) return 0;
-    for (size_t i = 0; i < sizeof(wide) / sizeof(wide[0]); i++) {
-        if (cp >= wide[i].first && cp <= wide[i].last) return 2;
-    }
-    return 1;
+    int width = wzsh_wcwidth(cp);
+    return width < 0 ? 1 : width;
 }
 
 /* 幅 width の文字を p に表示した後の位置。入りきらない全角文字は次の行へ送られる */

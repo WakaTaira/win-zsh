@@ -46,6 +46,18 @@ static const cap_num_t s_nums[] = {
     { NULL, NULL,     0 }
 };
 
+/*
+ * terminfo の名前だけで引ける能力の印。
+ *
+ * 1 文字の削除 (dc / dch1) は、zsh の行編集に使わせない。zsh は全角文字を消すときに ESC[P を 2 回送る。
+ * conhost は、全角文字の片側だけを消すと残りの半分を空白にし、次の ESC[P で隣の文字まで壊す。
+ * tgetstr() が返さなければ、zsh は行の残りを書き直す。$terminfo[dch1] は今までどおり使える。
+ *
+ * 1 文字の挿入 (ic / ich1) は、表そのものに載せない。xterm-256color にも無い能力である。載せると、本家の
+ * 行編集がふだん使わない挿入の処理に入り、行末を 1 桁数え間違えて、次の行の先頭を消す。
+ */
+#define NO_TERMCAP ""
+
 static const cap_str_t s_strs[] = {
     /* カーソル移動 */
     { "up", "cuu1",  "\x1b[A" },
@@ -74,9 +86,8 @@ static const cap_str_t s_strs[] = {
     { "AL", "il",    "\x1b[%p1%dL" },
     { "dl", "dl1",   "\x1b[M" },
     { "DL", "dl",    "\x1b[%p1%dM" },
-    { "dc", "dch1",  "\x1b[P" },
+    { NO_TERMCAP, "dch1", "\x1b[P" },
     { "DC", "dch",   "\x1b[%p1%dP" },
-    { "ic", "ich1",  "\x1b[@" },
     { "IC", "ich",   "\x1b[%p1%d@" },
     { "im", "smir",  "\x1b[4h" },
     { "ei", "rmir",  "\x1b[4l" },
@@ -148,7 +159,7 @@ char *numnames[]  = { "colors", "pairs", "it", NULL };
 char *numcodes[]  = { "Co",     "pa",    "it", NULL };
 char *strnames[]  = {
     "cuu1","cud1","cub1","cuf1","cuu","cud","cuf","cub","cup","hpa","vpa","home","cr","sc","rc",
-    "clear","ed","el","el1","il1","il","dl1","dl","dch1","dch","ich1","ich","smir","rmir","csr","ind","ri",
+    "clear","ed","el","el1","il1","il","dl1","dl","dch1","dch","ich","smir","rmir","csr","ind","ri",
     "sgr0","bold","dim","sitm","ritm","smul","rmul","blink","rev","smso","rmso","invis","setaf","setab","op",
     "civis","cnorm","cvvis","smcup","rmcup","smkx","rmkx","bel","ht",
     "kcuu1","kcud1","kcuf1","kcub1","khome","kend","kich1","kdch1","kpp","knp","kbs","kcbt",
@@ -157,7 +168,7 @@ char *strnames[]  = {
 };
 char *strcodes[]  = {
     "up","do","le","nd","UP","DO","RI","LE","cm","ch","cv","ho","cr","sc","rc",
-    "cl","cd","ce","cb","al","AL","dl","DL","dc","DC","ic","IC","im","ei","cs","sf","sr",
+    "cl","cd","ce","cb","al","AL","dl","DL","DC","IC","im","ei","cs","sf","sr",
     "me","md","mh","ZH","ZR","us","ue","mb","mr","so","se","mk","AF","AB","op",
     "vi","ve","vs","ti","te","ks","ke","bl","ta",
     "ku","kd","kr","kl","kh","@7","kI","kD","kP","kN","kb","kB",
@@ -275,7 +286,7 @@ int tigetnum(char *capname) {
 }
 
 char *tgetstr(char *id, char **area) {
-    if (!id) return NULL;
+    if (!id || !*id) return NULL;
     if (s_is_dumb) {
         if (strcmp(id, "cr") == 0 || strcmp(id, "do") == 0 || strcmp(id, "bl") == 0) {
             /* dumb 端末でも最低限の改行・ベルのみ許可 */

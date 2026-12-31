@@ -31,7 +31,6 @@
 
 /* 言語・マルチバイト・Unicode 設定 */
 #define MULTIBYTE_SUPPORT 1
-#define ENABLE_UNICODE9 1
 #define CONFIG_LOCALE 1
 #define HAVE_SETLOCALE 1
 #define HAVE_NL_LANGINFO 1

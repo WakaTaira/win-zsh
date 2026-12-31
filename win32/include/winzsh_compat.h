@@ -123,6 +123,7 @@ int wzsh_iswpunct(uint32_t c);
 int wzsh_iswspace(uint32_t c);
 int wzsh_iswupper(uint32_t c);
 int wzsh_iswxdigit(uint32_t c);
+int wzsh_wcwidth(uint32_t c);
 size_t wzsh_wcslen(const uint32_t *s);
 uint32_t *wzsh_wcscpy(uint32_t *dst, const uint32_t *src);
 uint32_t *wzsh_wmemcpy(uint32_t *dst, const uint32_t *src, size_t n);
@@ -298,6 +299,8 @@ int wzsh_inet_aton(const char *cp, void *inp);
 #define iswupper   wzsh_iswupper
 #undef iswxdigit
 #define iswxdigit  wzsh_iswxdigit
+#undef wcwidth
+#define wcwidth    wzsh_wcwidth
 #undef wcslen
 #define wcslen     wzsh_wcslen
 #undef wcscpy

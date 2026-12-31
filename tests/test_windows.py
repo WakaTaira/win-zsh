@@ -2409,6 +2409,68 @@ def test_unprintable_time_in_history(exe: Path) -> None:
     check(lines[8:], [["1", "echo", "c"]])
 
 
+def character_class(exe: Path, text: str, name: str) -> str:
+    """text のうち、[[:name:]] に一致する文字だけを返す。"""
+    script = f"x={shlex.quote(text)}; print -rn -- ${{x//[^[:{name}:]]/}}"
+    return zsh(exe, "-fc", script).stdout
+
+
+def test_character_width(exe: Path) -> None:
+    """桁の計算が Linux と端末の表示に合うこと。"""
+    groups = {
+        # 重なる文字と書式文字。\u3099 は濁点、\ufe0f は絵文字の指定である
+        "0": "\u0301\u3099\u200d\ufe0f",
+        # 幅があいまいな文字、アイコンフォントの私用領域、1 桁で表示される絵文字、インド系の母音記号
+        "1": "aé→○─◯₿\ue0b0\U000f0001🗑🖥\u093e\u00ad",
+        # 新しい絵文字、令和、新しい漢字。国旗を作る文字は、Linux では 1 桁だが conhost に合わせる
+        "2": "あ😀🥺🧡🫠㋿鿖𰻞\U0001f1ef",
+    }
+    for width, characters in groups.items():
+        script = "for c in ${(s::)1}; do print -rn -- ${(m)#c}; done"
+        done = zsh(exe, "-fc", script, "zsh", characters)
+        check(done.stdout, width * len(characters))
+    done = zsh(
+        exe,
+        "-fc",
+        "print -r -- ${(q)1} ${(V)1}; print -P '%8>..>🥺🥺🥺🥺🥺%>>|'",
+        "zsh",
+        "🥺",
+    )
+    check(done.stdout, "🥺 🥺\n🥺🥺🥺..|\n")
+
+
+def test_character_classes(exe: Path) -> None:
+    """記号、英字、空白の分類が Linux と同じであること。"""
+    symbols, letters = "→★●€①「」※＋±〒🥺\ue0b0", "aéあ漢𰻞ªᅡ\u093e٣"
+    marks, spaces, no_break = "\u0301\u3099", " \t\u3000\u2003", "\u00a0\u2007\u202f"
+    unassigned = "\u0378"
+    text = symbols + letters + marks + spaces + no_break + unassigned
+    expected = {
+        "punct": symbols + marks + no_break,
+        "alpha": letters,
+        "alnum": letters,
+        "graph": symbols + letters + marks + no_break,
+        "print": symbols + letters + marks + " \u3000\u2003" + no_break,
+        "space": spaces,
+        "blank": spaces,
+        "cntrl": "\t",
+    }
+    for name, wanted in expected.items():
+        check(character_class(exe, text, name), wanted)
+    check(character_class(exe, "aAßǅªⅣΣ", "lower"), "aßǅª")
+    check(character_class(exe, "aAßǅªⅣΣ", "upper"), "AǅⅣΣ")
+    done = zsh(exe, "-fc", "print -r -- ${(U):-éǆᾀ} ${(L):-ÉΣᾈ}")
+    check(done.stdout, "ÉǄᾈ éσᾀ\n")
+
+
+def test_terminal_abilities(exe: Path) -> None:
+    """行編集の表示を崩す能力を、行編集に見せないこと。"""
+    script = """zmodload zsh/termcap zsh/terminfo
+print -r -- ${+termcap[dc]} ${+termcap[ic]} ${+terminfo[ich1]} ${(V)terminfo[dch1]} ${(V)termcap[DC]} ${+termcap[IC]}"""
+    done = zsh(exe, "-fc", script, TERM="xterm-256color")
+    check(done.stdout, "0 0 0 ^[[P ^[[%p1%dP 1\n")
+
+
 def test_build_scripts(exe: Path) -> None:
     """PCRE2 の取得、リソースの変換、cmake への指定、配布用の zip の作成、設置 (tests/windows_build.py)。"""
     for part in windows_build.CHECKS:

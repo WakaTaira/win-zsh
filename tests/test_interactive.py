@@ -19,11 +19,13 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 
 from conpty import Session
 from offscreen import ensure_offscreen
 from peer import until
+from screen import Screen, read_screen
 from skips import skipped
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1012,6 +1014,78 @@ def test_echo_erases_wide_characters(s: Session) -> None:
         f"プロンプトの直後へ戻らない: {s.raw()!r}"
     )
     s.send("\r")
+
+
+def wait_screen(
+    s: Session, wanted: Callable[[Screen], bool], timeout: float = 10
+) -> Screen:
+    """実際の画面が wanted を満たすまで待ち、その画面を返す。"""
+    deadline = time.monotonic() + timeout
+    while not wanted(screen := read_screen(s.pid)):
+        assert time.monotonic() < deadline, f"画面が違う: {screen}"
+    return screen
+
+
+def expect_line(s: Session, wanted: str) -> None:
+    """カーソルのある行が、右プロンプトを除いて wanted になるまで待つ。"""
+    wait_screen(s, lambda x: x.current().removesuffix("<RP>").rstrip() == wanted)
+
+
+def test_delete_inside_wide_text(s: Session) -> None:
+    """全角文字の並びの途中で消しても、離れた場所の文字が画面から消えないこと。"""
+    # 右プロンプトがあると、zsh は文字を詰めずに行の残りを書き直す
+    run(s, "RPROMPT=", "")
+    s.send("cd ~/ドキュメント/仕事/資料")
+    expect_line(s, "PROMPT> cd ~/ドキュメント/仕事/資料")
+    s.send("\x01" + "\x06" * 5)
+    s.send("\x04")
+    expect_line(s, "PROMPT> cd ~/キュメント/仕事/資料")
+    # 画面が正しければ、書き直しても変わらない
+    s.send("\x0c")
+    expect_line(s, "PROMPT> cd ~/キュメント/仕事/資料")
+
+
+def test_recent_characters_in_line(s: Session) -> None:
+    """2017 年以降に加わった文字も、番号ではなく文字のまま表示すること。"""
+    s.mark()
+    s.send("print a🥺b🫠c㋿d₿e")
+    expect(s, "a🥺b🫠c㋿d₿e")
+
+
+def test_narrow_emoji_keep_prompt(s: Session) -> None:
+    """1 桁で表示される絵文字を含む行を消しても、プロンプトが残ること。"""
+    s.mark()
+    s.send("echo 🗑 🖨 abcdef")
+    expect(s, "abcdef")
+    s.send("\x15")
+    expect_line(s, "PROMPT>")
+    s.send("ls")
+    expect_line(s, "PROMPT> ls")
+
+
+def test_emoji_prompt_position(s: Session) -> None:
+    """新しい絵文字をプロンプトに使っても、入力の始まる位置がずれないこと。"""
+    s.mark()
+    s.send("PROMPT='🥺🥺> '\r")
+    expect(s, "🥺🥺> .*<RP>")
+    wait_screen(s, lambda x: x.column == len("🥺🥺> ") + 2)
+
+
+def test_menu_search_keeps_heading(s: Session) -> None:
+    """補完メニューの中で検索しても、一覧の見出しが欠けないこと。"""
+    run(
+        s,
+        "mkdir menu; cd menu; touch n{01..40}; zstyle ':completion:*' format '-- %d --'",
+        "",
+    )
+    s.mark()
+    s.send("cat n\t\t")
+    expect(s, "-- file --.*n40")
+    s.send("\x123")
+    screen = wait_screen(
+        s, lambda x: any(line.endswith("isearch backward: 3") for line in x.lines)
+    )
+    assert "-- file --" in screen.lines, screen
 
 
 def test_escape_clears_line_of_read(s: Session) -> None:
