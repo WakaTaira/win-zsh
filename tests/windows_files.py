@@ -532,6 +532,17 @@ print x > nul; print $?"""
         check(run(exe, work, script), (want, ""))
 
 
+def test_append_after_truncation(exe: Path) -> None:
+    """sysopen で追記と切り詰めを併せて指定すると、空にしてから、書くたびに末尾へ足すこと。"""
+    script = """zmodload zsh/system
+for o in -a -wa -rwa; do for t in trunc creat,trunc; do
+  print old > f; sysopen $o -o $t -u fd f; print -n "$? "; print -u $fd one; print other >> f; print -u $fd two; exec {fd}>&-
+  print $(<f)
+done; done"""
+    with work_dir() as work:
+        check(run(exe, work, script), (["0 one other two"] * 6, ""))
+
+
 def test_nofollow_refuses_links(exe: Path) -> None:
     """sysopen の nofollow が、リンクを断り、リンク先にも触れないこと。リンクでなければ開けること。"""
     script = """zmodload zsh/system

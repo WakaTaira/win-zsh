@@ -37,6 +37,7 @@ import windows_build
 import windows_clipboard
 import windows_close
 import windows_files
+import windows_history
 import windows_mkfifo
 import windows_notify
 import windows_pipes
@@ -1337,6 +1338,11 @@ def test_file_operations(exe: Path) -> None:
 def test_poll_and_zpty(exe: Path) -> None:
     """poll と select による待機と、zpty (tests/windows_poll.py)。"""
     run_script(windows_poll, exe)
+
+
+def test_history_file(exe: Path) -> None:
+    """履歴ファイルの読み書き (tests/windows_history.py)。"""
+    run_script(windows_history, exe)
 
 
 def test_trace_log(exe: Path) -> None:
@@ -2754,6 +2760,45 @@ def test_modifiers_keep_history_backslashes(exe: Path) -> None:
                 check((path, use, got), (path, use, want))
 
 
+def test_named_folder_spellings(exe: Path) -> None:
+    r"""/c/dir や C:\dir と書いて登録したフォルダも %~ で短くなり、登録した値は書いたまま残ること。"""
+    with work_dir() as work:
+        folder = Path(work).resolve() / "漢字"
+        Path(folder, "sub").mkdir(parents=True)
+        path = folder.as_posix()
+        drive, rest = path[0].lower(), path[2:]
+        same = [path, f"/{drive}{rest}", str(folder), f"{drive}:{rest}"]
+        script = r"""hash -d w=$D; cd ~w/sub; print -rP '%~ %1~ %(4~.long.short)'
+print -rD -- $PWD; print -r -- ${(D)PWD}; dirs; [[ ~w == $D && $nameddirs[w] == $D ]]; print $?
+unhash -d w; HOME=$D; print -rP '%~'; print -r -- $HOME"""
+        script = f"zmodload zsh/parameter; {script}"
+        for value in same:
+            shown = zsh(exe, "-fc", script, D=value).stdout.splitlines()
+            want = ["~w/sub sub short"] + ["~w/sub"] * 3 + ["0", "~/sub", value]
+            check((value, shown), (value, want))
+    script = (
+        r"hash -d t=/tmp r=/; cd /tmp; print -rP '%~'; HOME=/; cd C:/; print -rP '%~'"
+    )
+    check(zsh(exe, "-fc", script).stdout.split(), ["~t", "C:/"])
+
+
+def test_named_folder_in_japanese(exe: Path) -> None:
+    """日本語のフォルダを指す変数を ~変数 と書いたとき、何度使っても同じ場所になり、%~ が短くなること。"""
+    lines = """cd ~D; print -P '1 %~'; cd ..; cd ~D; print -P '2 %~'
+[[ ~D == $D ]]; print 3 $?; D+=/x; [[ ~D == $D ]]; print 4 $?
+setopt auto_name_dirs; E=$F; cd ~E; print -P '5 %~'
+"""
+    for name in ("漢字", "あ", "plain"):
+        with work_dir() as work:
+            folder = Path(work).resolve() / name
+            folder.mkdir()
+            path = folder.as_posix()
+            head = f"D={shlex.quote(path)} F={shlex.quote(path)}\n"
+            done = zsh_stdin(exe, head + lines)
+            want = ["1 ~D", "2 ~D", "3 0", "4 0", "5 ~E"]
+            check((name, done.stdout.splitlines()), (name, want))
+
+
 def test_absolute_modifier_with_mixed_separators(exe: Path) -> None:
     r"""「\」と「/」が混じったパスに「..」があっても、:a が正しい場所を返すこと。「..」が無ければ「\」は残る。"""
     cases = {
@@ -2862,6 +2907,29 @@ def test_autoload_backslash_path(exe: Path) -> None:
     for path in (r"C:\nope\ff", r"\ff"):
         done = zsh(exe, "-fc", "autoload -Uz -- $F; print $?", F=path)
         check(done.stdout.split(), ["0"])
+
+
+def test_autoload_from_japanese_folder(exe: Path) -> None:
+    """日本語のフォルダの関数で、$functions_source と $funcsourcetrace が実際のパスになること。"""
+    body = 'print -r -- "$functions_source[ff]" "${funcsourcetrace[1]%:*}"\n'
+    # {} の後の ff は、fpath、絶対パス、-r で探しておく場合、.zwc の順に読み込む
+    scripts = ("fpath=($F)", "autoload -Uz $F/ff", "fpath=($F); autoload -r ff")
+    scripts += ("zcompile -U $F/ff; zf_rm $F/ff; fpath=($F)",)
+    for name in ("漢字", "a漢b", "あ"):
+        for script in scripts:
+            with work_dir() as work:
+                folder = Path(work).resolve() / name
+                folder.mkdir()
+                Path(folder, "ff").write_text(body, "utf-8", newline="\n")
+                script = (
+                    f"zmodload zsh/files; {script}; autoload -Uz ff; ff; whence -v ff"
+                )
+                done = zsh(exe, "-fc", script, F=folder.as_posix())
+                path = f"{folder.as_posix()}/ff"
+                want = f"{path} {path}\nff is a shell function from {path}\n"
+                check(
+                    (name, script, done.stdout, done.stderr), (name, script, want, "")
+                )
 
 
 def test_command_output_keeps_lone_cr(exe: Path) -> None:

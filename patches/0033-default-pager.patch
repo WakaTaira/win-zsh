@@ -5,7 +5,7 @@
   Src/exec.c  +31 -0
 
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..8d990a5cb 100644
+index 5b4370441..dec0e3365 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -2916,6 +2946,30 @@ execcmd_fork(Estate state, int how, int type, Wordcode varspc,

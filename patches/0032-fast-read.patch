@@ -7,7 +7,7 @@ read は、区切りの文字を越えて読まない。
   Src/exec.c  +2 -2
 
 diff --git a/Src/builtin.c b/Src/builtin.c
-index 8329f59e3..99e82141d 100644
+index 8329f59e3..15724e400 100644
 --- a/Src/builtin.c
 +++ b/Src/builtin.c
 @@ -6293,6 +6336,10 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
@@ -74,7 +74,7 @@ index 8329f59e3..99e82141d 100644
  	case 1:
  	    /* return the character read */
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..8d990a5cb 100644
+index 5b4370441..dec0e3365 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -4813,7 +4891,7 @@ static LinkList

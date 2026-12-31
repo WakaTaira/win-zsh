@@ -86,6 +86,11 @@ int wzsh_mkstemp(char *tmpl);
 char *wzsh_mktemp(char *tmpl);
 char *wzsh_realpath(const char *path, char *resolved_path);
 int wzsh_rename(const char *oldpath, const char *newpath);
+/* 履歴ファイルの保存 (shim_history.c) */
+void wzsh_history_save_begins(int may_wait);
+int wzsh_history_open(const char *path, int flags, ...);
+int wzsh_history_replace(const char *from, const char *to, int is_saved);
+void wzsh_copy_protection(const char *from, const char *to);
 FILE *wzsh_fopen(const char *pathname, const char *mode);
 FILE *wzsh_fdopen(int fd, const char *mode);
 int wzsh_fclose(FILE *fp);

@@ -1,0 +1,146 @@
+0034-double-metafy
+
+日本語を含むフォルダ名や単語を、zsh の内部の表し方へ 2 回変換しているのを直す。
+~変数名、print -D、HISTORY_IGNORE、autoload した関数の場所が化けていた。本家の master にもある。
+
+  Src/builtin.c  +5 -5
+  Src/exec.c  +3 -3
+  Src/hashnameddir.c  +2 -1
+  Src/hist.c  +1 -2
+  Src/utils.c  +11 -14
+
+diff --git a/Src/builtin.c b/Src/builtin.c
+index 8329f59e3..15724e400 100644
+--- a/Src/builtin.c
++++ b/Src/builtin.c
+@@ -4644,12 +4687,12 @@ bin_print(char *name, char **args, Options ops, int func)
+ 	    Nameddir d;
+ 
+ 	    queue_signals();
+-	    /* TODO: finddir takes a metafied file */
+-	    d = finddir(args[n]);
++	    d = finddir(metafy(args[n], len[n], META_HEAPDUP));
+ 	    if (d) {
+-		int dirlen = strlen(d->dir);
+-		char *arg = zhalloc(len[n] - dirlen + strlen(d->node.nam) + 2);
+-		sprintf(arg, "~%s%s", d->node.nam, args[n] + dirlen);
++		int dirlen = ztrlen(d->dir);
++		char *nam = unmetafy(dupstring(d->node.nam), NULL);
++		char *arg = zhalloc(len[n] - dirlen + strlen(nam) + 2);
++		sprintf(arg, "~%s%s", nam, args[n] + dirlen);
+ 		args[n] = arg;
+ 		len[n] = strlen(args[n]);
+ 	    }
+diff --git a/Src/exec.c b/Src/exec.c
+index 5b4370441..dec0e3365 100644
+--- a/Src/exec.c
++++ b/Src/exec.c
+@@ -6253,7 +6341,7 @@ getfpfunc(char *s, int *ksh, char **fdir, char **alt_path, int test_only)
+ 	}
+ 	if ((r = try_dump_file(ppu, s, buf, ksh, test_only))) {
+ 	    if (fdir)
+-		*fdir = ppu;
++		*fdir = *pp;
+ 	    return r;
+ 	}
+ 	if (!access(buf, R_OK) && (fd = open(buf, O_RDONLY | O_NOCTTY)) != -1) {
+@@ -6263,7 +6351,7 @@ getfpfunc(char *s, int *ksh, char **fdir, char **alt_path, int test_only)
+ 		if (test_only) {
+ 		    close(fd);
+ 		    if (fdir)
+-			*fdir = ppu;
++			*fdir = *pp;
+ 		    return &dummy_eprog;
+ 		}
+ 		d = (char *) zalloc(len + 1);
+@@ -6280,7 +6371,7 @@ getfpfunc(char *s, int *ksh, char **fdir, char **alt_path, int test_only)
+ 		    scriptname = oldscriptname;
+ 
+ 		    if (fdir)
+-			*fdir = ppu;
++			*fdir = *pp;
+ 
+ 		    zfree(d, len + 1);
+ 
+diff --git a/Src/hashnameddir.c b/Src/hashnameddir.c
+index bab7b64b2..6944e6eb0 100644
+--- a/Src/hashnameddir.c
++++ b/Src/hashnameddir.c
+@@ -104,7 +104,8 @@ fillnameddirtable(UNUSED(HashTable ht))
+ 	/* loop through the password file/database *
+ 	 * and add all entries returned.           */
+ 	while ((pw = getpwent()) && !errflag)
+-	    adduserdir(pw->pw_name, pw->pw_dir, ND_USERNAME, 1);
++	    adduserdir(metafy(pw->pw_name, -1, META_HEAPDUP),
++		       metafy(pw->pw_dir, -1, META_HEAPDUP), ND_USERNAME, 1);
+ 
+ 	endpwent();
+ #endif /* USE_GETPWENT */
+diff --git a/Src/hist.c b/Src/hist.c
+index 4be7ed75b..e927a2ffb 100644
+--- a/Src/hist.c
++++ b/Src/hist.c
+@@ -3028,8 +3082,7 @@ savehistfile(char *fn, int err, int writeflags)
+ 	     || (writeflags & HFILE_SKIPFOREIGN && he->node.flags & HIST_FOREIGN)
+ 	     || he->node.flags & HIST_TMPSTORE)
+ 		continue;
+-	    if (histpat &&
+-		pattry(histpat, metafy(he->node.nam, -1, META_HEAPDUP))) {
++	    if (histpat && pattry(histpat, he->node.nam)) {
+ 		continue;
+ 	    }
+ 	    if (writeflags & HFILE_SKIPOLD) {
+diff --git a/Src/utils.c b/Src/utils.c
+index 44ad6b9f9..00925f8e6 100644
+--- a/Src/utils.c
++++ b/Src/utils.c
+@@ -1179,7 +1215,7 @@ finddir(char *s)
+     return finddir_last;
+ }
+ 
+-/* add a named directory */
++/* Add a named directory.  s and t are metafied. */
+ 
+ /**/
+ mod_export void
+@@ -1229,13 +1265,13 @@ adduserdir(char *s, char *t, int flags, int always)
+ 	 * named directory, since these are sometimes used for
+ 	 * special purposes.
+ 	 */
+-	nd->dir = metafy(t, -1, META_DUP);
++	nd->dir = ztrdup(t);
+     } else
+-	nd->dir = metafy(t, eptr - t, META_DUP);
++	nd->dir = ztrduppfx(t, eptr - t);
+     /* The variables PWD and OLDPWD are not to be displayed as ~PWD etc. */
+     if (!strcmp(s, "PWD") || !strcmp(s, "OLDPWD"))
+ 	nd->node.flags |= ND_NOABBREV;
+-    nameddirtab->addnode(nameddirtab, metafy(s, -1, META_DUP), nd);
++    nameddirtab->addnode(nameddirtab, ztrdup(s), nd);
+ }
+ 
+ /* Get a named directory: this function can cause a directory name *
+@@ -1268,16 +1304,13 @@ getnameddir(char *name)
+     {
+ 	/* Retrieve an entry from the password table/database for this user. */
+ 	struct passwd *pw;
+-	if ((pw = getpwnam(name))) {
+-	    char *dir = isset(CHASELINKS) ? xsymlink(pw->pw_dir, 0)
+-		: ztrdup(pw->pw_dir);
+-	    if (dir) {
+-		adduserdir(name, dir, ND_USERNAME, 1);
+-		str = dupstring(dir);
+-		zsfree(dir);
+-		return str;
+-	    } else
+-		return dupstring(pw->pw_dir);
++	if ((pw = getpwnam(unmeta(name)))) {
++	    char *dir;
++	    str = metafy(pw->pw_dir, -1, META_HEAPDUP);
++	    if (isset(CHASELINKS) && (dir = xsymlink(dupstring(str), 1)))
++		str = dir;
++	    adduserdir(name, str, ND_USERNAME, 1);
++	    return str;
+ 	}
+     }
+ #endif /* USE_GETPWNAM */

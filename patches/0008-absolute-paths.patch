@@ -11,7 +11,7 @@
   Src/hist.c  +52 -21
   Src/prompt.c  +6 -0
   Src/subst.c  +7 -2
-  Src/utils.c  +45 -18
+  Src/utils.c  +71 -18
 
 diff --git a/Src/Modules/files.c b/Src/Modules/files.c
 index a3fec1daa..3d05a43b5 100644
@@ -52,7 +52,7 @@ index 08355d1b9..936f67119 100644
  	      (addwhat > 0 &&
  	       ((!(hn->flags & PM_UNSET) &&
 diff --git a/Src/builtin.c b/Src/builtin.c
-index 8329f59e3..99e82141d 100644
+index 8329f59e3..15724e400 100644
 --- a/Src/builtin.c
 +++ b/Src/builtin.c
 @@ -960,6 +960,18 @@ cd_get_dest(char *nam, char **argv, int hard, int func)
@@ -220,7 +220,7 @@ index 8329f59e3..99e82141d 100644
  
  	    pushheap();
 diff --git a/Src/exec.c b/Src/exec.c
-index 5b4370441..8d990a5cb 100644
+index 5b4370441..dec0e3365 100644
 --- a/Src/exec.c
 +++ b/Src/exec.c
 @@ -474,7 +485,7 @@ zexecve(char *pth, char **argv, char **newenvp)
@@ -384,10 +384,10 @@ index 75b06c4ad..38e77c8bc 100644
  			     "/", value);
  	    value = xsymlink(value, 1);
 diff --git a/Src/hist.c b/Src/hist.c
-index 4be7ed75b..b11979462 100644
+index 4be7ed75b..e927a2ffb 100644
 --- a/Src/hist.c
 +++ b/Src/hist.c
-@@ -928,7 +929,7 @@ histsubchar(int c)
+@@ -928,7 +938,7 @@ histsubchar(int c)
  		sline = casemodify(sline, CASMOD_UPPER);
  		break;
  	    case 'P':
@@ -396,7 +396,7 @@ index 4be7ed75b..b11979462 100644
  		    char *here = zgetcwd();
  		    if (here[strlen(here)-1] != '/')
  			sline = zhtricat(metafy(here, -1, META_HEAPDUP), "/", sline);
-@@ -1865,12 +1866,12 @@ hcomsearch(char *str)
+@@ -1865,12 +1875,12 @@ hcomsearch(char *str)
  int
  chabspath(char **junkptr)
  {
@@ -411,7 +411,7 @@ index 4be7ed75b..b11979462 100644
  	char *here = zgetcwd();
  	if (here[strlen(here)-1] != '/')
  	    *junkptr = zhtricat(metafy(here, -1, META_HEAPDUP), "/", *junkptr);
-@@ -1878,8 +1879,9 @@ chabspath(char **junkptr)
+@@ -1878,8 +1888,9 @@ chabspath(char **junkptr)
  	    *junkptr = dyncat(here, *junkptr);
      }
  
@@ -423,7 +423,7 @@ index 4be7ed75b..b11979462 100644
  
  #ifdef HAVE_SUPERROOT
      while (*current == '/' && current[1] == '.' && current[2] == '.' &&
-@@ -1894,41 +1896,44 @@ chabspath(char **junkptr)
+@@ -1894,41 +1905,44 @@ chabspath(char **junkptr)
      for (;;) {
  	if (*current == '/') {
  #ifdef __CYGWIN__
@@ -475,7 +475,7 @@ index 4be7ed75b..b11979462 100644
  		} else {
  		    return 0;
  		}
-@@ -1960,6 +1965,7 @@ chrealpath(char **junkptr, char mode, int use_heap)
+@@ -1960,6 +1974,7 @@ chrealpath(char **junkptr, char mode, int use_heap)
  {
      char *str;
  #ifdef HAVE_REALPATH
@@ -483,7 +483,7 @@ index 4be7ed75b..b11979462 100644
  # ifdef REALPATH_ACCEPTS_NULL
      char *lastpos, *nonreal, *real;
  # else
-@@ -1984,12 +1990,14 @@ chrealpath(char **junkptr, char mode, int use_heap)
+@@ -1984,12 +1999,14 @@ chrealpath(char **junkptr, char mode, int use_heap)
       * Notice that this means you cannot pass relative paths into this
       * function!
       */
@@ -499,7 +499,7 @@ index 4be7ed75b..b11979462 100644
      lastpos = strend(*junkptr);
      nonreal = lastpos + 1;
  
-@@ -2005,24 +2013,28 @@ chrealpath(char **junkptr, char mode, int use_heap)
+@@ -2005,24 +2022,28 @@ chrealpath(char **junkptr, char mode, int use_heap)
  	if (errno == EINVAL || errno == ENOMEM)
  	    return 0;
  
@@ -536,7 +536,7 @@ index 4be7ed75b..b11979462 100644
  
      use_heap = (use_heap ? META_HEAPDUP : META_DUP);
      if (real) {
-@@ -2045,6 +2057,26 @@ remtpath(char **junkptr, int count)
+@@ -2045,6 +2066,26 @@ remtpath(char **junkptr, int count)
  {
      char *str = strend(*junkptr);
  
@@ -615,7 +615,7 @@ index f45192622..9c1521117 100644
  			if (here[strlen(here)-1] != '/')
  			    *str = zhtricat(metafy(here, -1, META_HEAPDUP), "/", *str);
 diff --git a/Src/utils.c b/Src/utils.c
-index 44ad6b9f9..999dcd3f1 100644
+index 44ad6b9f9..00925f8e6 100644
 --- a/Src/utils.c
 +++ b/Src/utils.c
 @@ -792,7 +792,7 @@ findpwd(char *s)
@@ -703,7 +703,47 @@ index 44ad6b9f9..999dcd3f1 100644
  		} else {
  		    break;
  		}
-@@ -1207,7 +1217,7 @@ adduserdir(char *s, char *t, int flags, int always)
+@@ -1098,6 +1108,29 @@ static char *finddir_full;
+ static Nameddir finddir_last;
+ static int finddir_best;
+ 
++#ifdef _WIN32
++/*
++ * $PWD is always written as C:/dir.  If the directory of nd was given as
++ * /c/dir, C:\dir and so on, return a copy that has the same form.  The
++ * callers of finddir() cut strlen(nd->dir) characters off the path.
++ */
++static Nameddir
++native_nameddir(Nameddir nd)
++{
++    Nameddir ret;
++
++    if (!IS_ABSPATH(nd->dir) || !nd->dir[1] ||
++	(isupper((unsigned char)nd->dir[0]) && !strchr(nd->dir, '\\')))
++	return nd;
++    ret = (Nameddir) hcalloc(sizeof *ret);
++    *ret = *nd;
++    ret->dir = metafy((char *)wzsh_normalize_cd_path(unmeta(nd->dir)), -1,
++		      META_HEAPDUP);
++    ret->diff += strlen(ret->dir) - strlen(nd->dir);
++    return ret;
++}
++#endif
++
+ /* ScanFunc used by finddir(). */
+ 
+ /**/
+@@ -1106,6 +1139,9 @@ finddir_scan(HashNode hn, UNUSED(int flags))
+ {
+     Nameddir nd = (Nameddir) hn;
+ 
++#ifdef _WIN32
++    nd = native_nameddir(nd);
++#endif
+     if(nd->diff > finddir_best && !dircmp(nd->dir, finddir_full)
+        && !(nd->node.flags & ND_NOABBREV)) {
+ 	finddir_last=nd;
+@@ -1207,7 +1243,7 @@ adduserdir(char *s, char *t, int flags, int always)
  	    !nameddirtab->getnode2(nameddirtab, s))
  	return;
  
@@ -712,7 +752,7 @@ index 44ad6b9f9..999dcd3f1 100644
  	/* We can't use this value as a directory, so simply remove *
  	 * the corresponding entry in the hash table, if any.       */
  	HashNode hn = nameddirtab->removenode(nameddirtab, s);
-@@ -1258,7 +1268,7 @@ getnameddir(char *name)
+@@ -1258,7 +1294,7 @@ getnameddir(char *name)
       * return the new value.                                           */
      if ((pm = (Param) paramtab->getnode(paramtab, name)) &&
  	    (PM_TYPE(pm->node.flags) == PM_SCALAR) &&
@@ -721,7 +761,7 @@ index 44ad6b9f9..999dcd3f1 100644
  	pm->node.flags |= PM_NAMEDDIR;
  	adduserdir(name, str, 0, 1);
  	return str;
-@@ -2841,7 +2865,7 @@ checkrmall(char *s)
+@@ -2841,7 +2888,7 @@ checkrmall(char *s)
      int count = 0;
      if (!shout)
  	return 1;
@@ -730,7 +770,7 @@ index 44ad6b9f9..999dcd3f1 100644
  	if (pwd[1])
  	    s = zhtricat(pwd, "/", s);
  	else
-@@ -3624,7 +3653,11 @@ colonsplit(char *s, int uniq)
+@@ -3624,7 +3676,11 @@ colonsplit(char *s, int uniq)
      char *t, **ret, **ptr, **p;
  
      for (t = s, ct = 0; *t; t++) /* count number of colons */
@@ -742,7 +782,7 @@ index 44ad6b9f9..999dcd3f1 100644
  	    ct++;
      ptr = ret = (char **) zalloc(sizeof(char *) * (ct + 2));
  
-@@ -3632,7 +3665,11 @@ colonsplit(char *s, int uniq)
+@@ -3632,7 +3688,11 @@ colonsplit(char *s, int uniq)
      do {
  	s = t;
          /* move t to point at next colon */
@@ -754,7 +794,7 @@ index 44ad6b9f9..999dcd3f1 100644
  	if (uniq)
  	    for (p = ret; p < ptr; p++)
  		if ((int)strlen(*p) == t - s && ! strncmp(*p, s, t - s))
-@@ -4528,6 +4565,10 @@ spname(char *oldname)
+@@ -4528,6 +4588,10 @@ spname(char *oldname)
       * NULL is returned only if the first component cannot be corrected; *
       * otherwise a copy of oldname with a corrected prefix is returned.  *
       * Rationale for this, if there ever was any, has been forgotten.    */
@@ -765,7 +805,7 @@ index 44ad6b9f9..999dcd3f1 100644
      for (;;) {
  	while (*old == '/') {
              if (new >= newname + sizeof(newname) - 1)
-@@ -7376,10 +7417,10 @@ lchdir(char const *path, struct dirsav *d, int hard)
+@@ -7376,10 +7440,10 @@ lchdir(char const *path, struct dirsav *d, int hard)
  	d = &ds;
      }
  #ifdef HAVE_LSTAT
@@ -778,7 +818,7 @@ index 44ad6b9f9..999dcd3f1 100644
  #endif
  	level = -1;
  #ifndef HAVE_FCHDIR
-@@ -7414,11 +7458,16 @@ lchdir(char const *path, struct dirsav *d, int hard)
+@@ -7414,11 +7481,16 @@ lchdir(char const *path, struct dirsav *d, int hard)
      if (d->dirfd < 0) {
  	close_dir = 1;
          if ((d->dirfd = open(".", O_RDONLY | O_NOCTTY)) < 0 &&
@@ -797,7 +837,7 @@ index 44ad6b9f9..999dcd3f1 100644
  	if (chdir("/") < 0)
  	    zwarn("failed to chdir(/): %e", errno);
      for(;;) {
-@@ -7525,7 +7574,7 @@ restoredir(struct dirsav *d)
+@@ -7525,7 +7597,7 @@ restoredir(struct dirsav *d)
      int err = 0;
      struct stat sbuf;
  

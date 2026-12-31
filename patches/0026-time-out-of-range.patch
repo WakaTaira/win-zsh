@@ -5,10 +5,10 @@
   Src/utils.c  +5 -0
 
 diff --git a/Src/utils.c b/Src/utils.c
-index 44ad6b9f9..999dcd3f1 100644
+index 44ad6b9f9..00925f8e6 100644
 --- a/Src/utils.c
 +++ b/Src/utils.c
-@@ -3320,6 +3344,11 @@ ztrftime(char *buf, int bufsize, char *fmt, struct tm *tm, long nsec)
+@@ -3320,6 +3367,11 @@ ztrftime(char *buf, int bufsize, char *fmt, struct tm *tm, long nsec)
  #endif
      char *origbuf = buf;
  

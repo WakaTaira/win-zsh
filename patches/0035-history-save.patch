@@ -1,0 +1,78 @@
+0035-history-save
+
+履歴の保存で、ほかのプログラムが少しの間ファイルを開いていても待ってから書く。
+書き直すときに、元のファイルのアクセス権と属性を引き継ぐ。
+
+  Src/hist.c  +29 -1
+
+diff --git a/Src/hist.c b/Src/hist.c
+index 4be7ed75b..e927a2ffb 100644
+--- a/Src/hist.c
++++ b/Src/hist.c
+@@ -30,6 +30,15 @@
+ #include "zsh.mdh"
+ #include "hist.pro"
+ 
++#ifdef _WIN32
++/* Another program may be holding the history file for a moment. */
++# undef open
++# define open wzsh_history_open
++
++/* Shortening the file after appending to it: nothing is lost on failure. */
++static int trimming;
++#endif
++
+ /* Functions to call for getting/ungetting a character and for history
+  * word control. */
+ 
+@@ -2925,6 +2971,11 @@ savehistfile(char *fn, int err, int writeflags)
+     if (!interact || savehistsiz <= 0 || !hist_ring
+      || (!fn && !(fn = getsparam("HISTFILE"))))
+ 	return;
++#ifdef _WIN32
++    /* A fast write that fails is tried again before the next prompt. */
++    if (!trimming)
++	wzsh_history_save_begins(!(writeflags & HFILE_FAST));
++#endif
+     if (writeflags & HFILE_FAST) {
+ 	he = gethistent(lasthist.next_write_ev, GETHIST_DOWNWARD);
+ 	while (he && he->node.flags & HIST_OLD) {
+@@ -3004,6 +3055,9 @@ savehistfile(char *fn, int err, int writeflags)
+ 		if (fchown(fileno(out), sb.st_uid, sb.st_gid) < 0) {} /* IGNORE FAILURE */
+ #endif
+ 		if (fchmod(fileno(out), sb.st_mode) < 0) {} /* IGNORE FAILURE */
++#ifdef _WIN32
++		wzsh_copy_protection(unmeta(fn), tmpfile);
++#endif
+ 	    }
+ #endif
+ 	}
+@@ -3081,7 +3134,11 @@ savehistfile(char *fn, int err, int writeflags)
+ 	    ret = -1;
+ 	if (ret >= 0) {
+ 	    if (tmpfile) {
++#ifdef _WIN32
++		if (wzsh_history_replace(tmpfile, unmeta(fn), trimming) < 0) {
++#else
+ 		if (rename(tmpfile, unmeta(fn)) < 0) {
++#endif
+ 		    zerr("can't rename %s.new to $HISTFILE", fn);
+ 		    ret = -1;
+ 		    err = 0;
+@@ -3111,8 +3168,15 @@ savehistfile(char *fn, int err, int writeflags)
+ 		hist_ignore_all_dups = isset(HISTIGNOREALLDUPS);
+ 		if (errflag & ERRFLAG_INT)
+ 		    ret = -1;
+-		else if (histlinect)
++		else if (histlinect) {
++#ifdef _WIN32
++		    trimming = 1;
++#endif
+ 		    savehistfile(fn, err, 0);
++#ifdef _WIN32
++		    trimming = 0;
++#endif
++		}
+ 
+ 		pophiststack();
+ 		histactive = remember_histactive;

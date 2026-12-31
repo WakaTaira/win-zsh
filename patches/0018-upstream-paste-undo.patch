@@ -27,10 +27,10 @@ index 370ccceca..5342f6895 100644
  #ifdef DEBUG
  	    dputs("Bad command %d in zle_main_entry", cmd);
 diff --git a/Src/hist.c b/Src/hist.c
-index 4be7ed75b..b11979462 100644
+index 4be7ed75b..e927a2ffb 100644
 --- a/Src/hist.c
 +++ b/Src/hist.c
-@@ -226,6 +226,7 @@ static struct histsave {
+@@ -226,6 +235,7 @@ static struct histsave {
      HashTable histtab;
      Histent hist_ring;
      zlong curhist;
@@ -38,7 +38,7 @@ index 4be7ed75b..b11979462 100644
      zlong histlinect;
      zlong histsiz;
      zlong savehistsiz;
-@@ -3868,6 +3900,10 @@ pushhiststack(char *hf, zlong hs, zlong shs, int level)
+@@ -3868,6 +3932,10 @@ pushhiststack(char *hf, zlong hs, zlong shs, int level)
      h->histsiz = histsiz;
      h->savehistsiz = savehistsiz;
      h->locallevel = level;
@@ -49,7 +49,7 @@ index 4be7ed75b..b11979462 100644
  
      memset(&lasthist, 0, sizeof lasthist);
      if (hf) {
-@@ -3920,7 +3956,7 @@ pophiststack(void)
+@@ -3920,7 +3988,7 @@ pophiststack(void)
      hist_ring = h->hist_ring;
      curhist = h->curhist;
      if (zleactive)
